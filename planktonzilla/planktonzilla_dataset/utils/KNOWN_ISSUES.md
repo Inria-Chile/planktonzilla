@@ -48,7 +48,7 @@ from the table by default (KI-33).
 ## Index
 
 Entries are numbered in the order they were found, not the order they are read: KI-1..7 and
-KI-16..25 are **code behavior**, KI-8..13 and KI-31 are **data** defects in the taxonomy table,
+KI-16..25 are **code behavior**, KI-8..13 are **data** defects in the taxonomy table, KI-31 and
 KI-34..37 are **data** questions that the curation of the table on 2026-12-12 left for the
 taxonomists, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
 source's own sidecar tables; KI-27 through KI-30, KI-32 and KI-33 are decision logs like KI-24.
@@ -112,7 +112,7 @@ golden-diff harness (blocks every HIGH item above), and KI-16's discarded split 
 and not fixed by the archived KI-25). Two decisions have been pending since 2026-12-12 and are not
 ranked with them, because neither is engineering work: whether and when the maintainers re-sync the
 published dataset from the curated table (KI-33), a HIGH-risk change that by caveat 1 waits for the
-harness unless they decide otherwise and record it there, and the taxonomists' answers to the
+harness unless they decide otherwise and record it in KI-33; and the taxonomists' answers to the
 questions that KI-31 and KI-34 to KI-37 put to them.
 
 ---
@@ -871,8 +871,8 @@ so CI runs it on every push to `main` and every pull request against it. `uv run
 prints the findings no waiver covers and exits non-zero if there is one; `--all` adds the waived
 findings and `--json` prints them as JSON. A NEW disagreement (a CSV edit, or a new source dataset
 reusing an existing label for a different taxon) arrives unwaived and turns the suite red. A
-finding is a question for the taxonomists: it is waived, with its reason, until they settle it,
-and the waiver goes when the finding does.
+finding other than bucket naming is a question for the taxonomists: it is waived, with its
+reason, until they settle it, and the waiver goes when the finding does.
 
 **Frozen-output risk: data-side.** A correction changes the published label or lineage of the
 rows it touches at the next re-sync (KI-33).
@@ -911,8 +911,9 @@ row. It writes the table's own serialisation, so a row that no rule changes keep
 It does not check vocabularies: a `qualifier` or `root_class` value that the code does not know is
 written as the sheet gives it. Only the tests catch it, `test_ki11_qualifier_vocabulary_complete`
 on the whole table and `test_qualifiers_are_all_recognized` and
-`test_root_class_uses_the_existing_vocabulary` on the Tara Pacific block, and that is how the six
-new qualifiers below reached `constants.QUALIFIERS`.
+`test_root_class_uses_the_existing_vocabulary` on the Tara Pacific block (no test checks the
+`root_class` vocabulary of the other rows), and that is how the six new qualifiers below reached
+`constants.QUALIFIERS`.
 
 **To repeat it.** `uv run pz_apply_curation SHEET` is a dry run that reports what the sheet would
 change; `--changes log.tsv` also writes the cell-level change log, and `--write` rewrites the
@@ -988,8 +989,9 @@ on the table were re-measured and updated with the curation, in
 `tests/test_taxonomy_known_issues.py`, `test_taxonomy_label_consistency.py`,
 `test_taxonomy_authority_crosschecks.py`, `test_frepj_taxonomy_coverage.py` (with the digest in
 `tests/fixtures/frepj/pre_frepj_taxonomy.sha256`), `test_daplankton_taxonomy_coverage.py`,
-`test_tara_pacific_taxonomy.py` and `test_sankey.py`, the modules the tool's docstring lists. A
-later curated sheet is checked against all of them.
+`test_tara_pacific_taxonomy.py` and `test_sankey.py`. With `test_taxonomy_lookup_equivalence.py`,
+whose pins held unchanged, these are the modules the tool's docstring lists, and a later curated
+sheet is checked against all of them.
 
 **What was not done.** Nothing was re-synced, rebuilt or published. The datasets and models on
 HuggingFace Hub are still frozen and keep the pre-curation taxonomy. Because the golden-diff
@@ -1010,9 +1012,11 @@ and pushing it (`push_to_hub=true`; the default is `false`) publishes it. With `
 the run mixes the two tables instead: the sources it rebuilds take the curated values, and the rows
 it carries over keep the published ones, so one `proposed_label` can end up with two lineages, and
 under two class names in the plankton-only training set. Rebuilding only `medplanktonset` or only
-`planktoscope` does that to 4 labels, only `flowcamnet` to 3, any one of eight other published
-sources to 1, and `jedioceans`, `lensless`, `sykezooscan2024` or `zoolake` to none. Nothing in the
-build records or checks which table it used.
+`planktoscope` splits 4 labels over two class names, only `flowcamnet` 3, any one of eight other
+published sources 1, and `jedioceans`, `lensless`, `sykezooscan2024` or `zoolake` none; rebuilding
+only `planktoscope` also gives `ctenophora` two lineages, through its non-plankton row
+`part_Ctenophora`. Nothing in the build records or checks which table it used.
+
 `project-oceania/planktonzilla-frepj`, the FREPJ-Z dataset published on its own, was built from the
 table before the curation, which changed 189 of its 229 rows; checked against the curated table,
 that build fails the VAL-02 hard gate of `frepj_validate.py` (Overlap & Fidelity: 58 of 229 classes
@@ -1047,15 +1051,15 @@ it from the composite it downloads from the Hub, with no option for a local copy
 none of the following happens before the Hub serves curated data:
 
 - **The class vocabulary.** Over the 15 published sources the build has 566 classes instead of 599
-  (820 instead of 850 over all 21), and 507 of the 528 class names the two vocabularies share get
-  a new integer id (section 2.6 of `docs/TAXONOMY_REPRESENTATION.md`). A classifier trained on it
+  (820 instead of 850 over all 21; section 2.6 of `docs/TAXONOMY_REPRESENTATION.md`), and 507 of
+  the 528 class names the two vocabularies share get a new integer id. A classifier trained on it
   has 566 outputs, and its class ids are not those of the released models:
   `planktonzilla/dataset.py` builds `id2label` from the class names.
 - **The class with an empty name** (KI-37), which then holds 89 rows of the published sources
   instead of 4. The CLIP export writes an empty caption for its images, and the validation in
-  `clip_train/train.py` scores that empty text as one more class; the zero-shot evaluation in
-  `notebooks/01. Metrics_paper.ipynb` prompts it as "a photo of a " and counts it as one more
-  taxon at every rank; a classifier trained on the build has a class named "" at id 0.
+  `planktonzilla/clip_train/train.py` scores that empty text as one more class; the zero-shot
+  evaluation in `notebooks/01. Metrics_paper.ipynb` prompts it as "a photo of a " and counts it as
+  one more taxon at every rank; a classifier trained on the build has a class named "" at id 0.
 - **`scripts/train_clip.sh`**, which hardcodes the size of the CLIP export
   (`shard_{00000..01771}` and `--train-num-samples 1771611`). The plankton set changes: 37 rows of
   the published sources enter it and 6 leave it.
@@ -1090,7 +1094,7 @@ only where they share a label with the sheet: 132 of them do (25 labels), and 32
 | 164 | `planktoscope` / `frustule` | `bacillariophyceae` | |
 | 618 | `global_uvp5` / `Echidnophaga` | `echidnophaga` | a flea genus (… > siphonaptera > pulicidae) |
 | 636 | `global_uvp5` / `like<egg` | `egg` | `plankton=False`; `ecotaxa_ID` a legacy list |
-| 774 | `global_uvp5` / `helix` | `helix` | the land-snail genus (mollusca > gastropoda > stylommatophora > helicidae); the reviewed `Helix aspersa` row beside it (775) is now `unclassified`, with no lineage |
+| 774 | `global_uvp5` / `helix` | `helix` | the land-snail genus (mollusca > gastropoda > stylommatophora > helicidae) |
 | 891 | `jedioceans` / `LClass_multiple` | `mix` | `plankton=False` |
 | 1095, 1096, 1985 | `planktoscope`, `whoi`, `tara_pacific_decknet` / `pollen` | `pollen` | `plankton=False`, no lineage |
 | 1248 | `jedioceans` / `LClass_shell` | `shelleyomorpha` | a millipede genus (diplopoda > polydesmida > paradoxosomatidae), `plankton=False` |
@@ -1145,7 +1149,7 @@ the 85 rows on the seven labels should carry. The question differs by label:
   one of 13 labels for `chromista`), or keep the one they have?
 - The 4 living rows (115, 1339, 1348 and 1349) are among the 14 above.
 
-Either decision changes the two pins in the same change.
+Each answer changes the table, the pin on the rows it concerns and this entry, in one change.
 
 **Frozen-output risk: data-side.** These rows publish what they published before, apart from the
 32 the label rule moved; a decision on them changes their published values at the next re-sync
@@ -1202,9 +1206,9 @@ before the curation none did (9 if a blank counts).
   compares a FREPJ class's identifiers with those the other datasets give its label, and only when
   they give exactly one set; otherwise it skips the class without saying so. On the curated table
   177 labels have more than one set in the other datasets (none before), all through `ecotaxa_ID`.
-  Part B checks 19 FREPJ classes (28 before), skips 8 for that reason, under `calanoida`,
-  `copepoda`, `cyclopoida`, `harpacticoida` and `ostracoda`, and still reports 229 of 229 classes
-  consistent.
+  On a build from the curated table, Part B skips 8 FREPJ classes for that reason, under
+  `calanoida`, `copepoda`, `cyclopoida`, `harpacticoida` and `ostracoda` (it skipped none before
+  the curation), and checks 19 (28 before); the gate still reports 229 of 229 classes consistent.
 - **Readers that guess the column's type.** `generate_planktonzilla.build_taxonomy_lookup`,
   `frepj_validate._build_taxonomy_lookup` and `extract_taxon_ids.load_unique_taxa` read the table
   with polars' type inference, which looks at the first 100 data rows. They read `ecotaxa_ID` as
@@ -1319,8 +1323,8 @@ is a question for the taxonomists, not a correction to make here.
   `lobosa` on 1; `daphniidae` under the order `anomopoda` on 21 rows and `diplostraca` on 1; and
   `chydoridae` under `anomopoda` on 17 and `diplostraca` on 1. The odd row is a `frepj` row each
   time: `centropyxis discoides` (row 1710), `scapholeberis smirnovi` (row 1527) and
-  `leydigia cliata` (row 1505). Each has the parent its source label spells out, but so do the rows
-  beside it: the `frepj` genus row `centropyxis` (row 1711), which the curation moved to
+  `leydigia cliata` (row 1505). Each has the parent its source label spells out, but the rows beside
+  it spell it out too: the `frepj` genus row `centropyxis` (row 1711), which the curation moved to
   `tubulinea`, spells out Lobosa, and all 50 `frepj` rows of `chydoridae`, `daphniidae`,
   `bosminidae` and `sididae` spell out Diplostraca, 48 of them under `anomopoda` or `ctenopoda`.
   Should the three rows follow the other rows of their taxon? `chydoridae` is new with the curation:
@@ -1340,9 +1344,9 @@ is a question for the taxonomists, not a correction to make here.
   like a binomial. Elsewhere the same kind of folder is labelled by its host: the four
   `Rhizosolenia inter. Richelia` rows and `tara_pacific_bongo/rhizosolenia inter richelia tmp i` are
   `rhizosolenia`, and `planktoscope/Chaetoceros inter epibiont` is `chaetoceros`. Which convention
-  the table follows is the question: the host's label alone, as for `rhizosolenia` and
+  should the table follow: the host's label alone, as for `rhizosolenia` and
   `chaetoceros`; an association label with the lineage and identifiers of one partner, and then
-  which partner; or an association label with no identifiers. And is `climacodium crocosphaera` the
+  which partner; or an association label with no identifiers? And is `climacodium crocosphaera` the
   label meant for `Climacodium inter. Crocosphaera` (rows 385 and 2004)?
 - **Look-alike labels.** 18 labels ending in `_like`, on 25 rows, are new. Each stands for a
   look-alike: its rows have the qualifier `like`, no lineage and, one row apart, no authority
@@ -1367,8 +1371,8 @@ is a question for the taxonomists, not a correction to make here.
   1444, `frepj` row 1485), the water mites, a suborder in WoRMS, with a lineage down to the order
   `trombidiformes` and aphia 738272 as its only identifier; `bdelloidea` (`frepj` row 1583), a
   subclass, with a lineage down to the class `eurotatoria`; and `thermocyclops crassus crassus`
-  (`frepj` row 1571), the nominal subspecies, with `Species` holding `crassus`. How such a taxon is
-  recorded is the question; for `alciopini` in particular, should row 2202 keep the family item
+  (`frepj` row 1571), the nominal subspecies, with `Species` holding `crassus`. How should such a
+  taxon be recorded? For `alciopini` in particular, should row 2202 keep the family item
   Q3920721, take a Wikidata item for the tribe if there is one, or carry no `wikidata_ID`?
 - **One source class, two taxa.** `syke_ifcb_2022/Cryptophyceae-Teleaulax` (row 1313) is now the
   class `cryptophyceae`, and `daplankton/Cryptophyceae_Teleaulax` (row 1724), which copied that row,

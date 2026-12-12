@@ -75,10 +75,10 @@ given:
   corrected is the table in the repository, which is therefore no longer frozen. The
   artifacts published on HuggingFace Hub, the dataset `project-oceania/planktonzilla-17M` and
   the models trained on it, are still frozen: nothing was rebuilt, and the published dataset
-  keeps the old values until a build that took them from the table is pushed to the Hub; any
-  `pz_planktonzilla` run with a `base` takes them from the table by default (**KI-33**).
-  `samples.json`, the scan of that dataset bundled with the repository, still counts 49,209
-  `zoocamnet` images as `clupeiformes` and 32 `planktoscope` images as
+  keeps the old values until a build that took its taxonomy from the table is pushed to the Hub;
+  any `pz_planktonzilla` run with a `base` takes its taxonomy from the table by default
+  (**KI-33**). `samples.json`, the scan of that dataset bundled with the repository, still
+  counts 49,209 `zoocamnet` images as `clupeiformes` and 32 `planktoscope` images as
   `neomoelleria cornuta`, two labels the table no longer contains.
 - **KI-8** — three of its four rows were repaired by emptying a rank cell, so they skip a
   rank now: **KI-36**.

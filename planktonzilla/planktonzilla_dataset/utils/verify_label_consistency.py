@@ -55,8 +55,8 @@ and its waiver go (the curation of 2026-12-12 settled 16 of the 20 findings then
 introduced three). Adding a waiver is a reviewed act: a NEW disagreement — a CSV edit, or a
 new source dataset reusing an existing label for a different taxon — arrives unwaived and
 turns ``tests/test_taxonomy_label_consistency.py`` red. The datasets already published on
-HuggingFace Hub are a separate matter: they stay frozen, and a correction reaches them only
-when a maintainer re-syncs them on purpose.
+HuggingFace Hub are a separate matter: they stay frozen, and a correction reaches them when a
+build that took its taxonomy from the table is pushed to the Hub (KI-33).
 
 Usage:
     python -m planktonzilla.planktonzilla_dataset.utils.verify_label_consistency
