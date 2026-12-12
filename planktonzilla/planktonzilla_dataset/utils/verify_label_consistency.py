@@ -20,10 +20,11 @@ one of them mislabels its images — and no vertical check can see it, because e
 independently defensible: it groups by ``proposed_label``, which files the disagreeing rows
 under *different* taxa and so never puts them side by side.
 
-The concrete case that motivated this (KI-31): ``Raw_Labels=Harpacticoida`` is published as
+The concrete case that motivated this (KI-31): ``Raw_Labels=Harpacticoida`` was published as
 the order ``harpacticoida`` (aphia 1102) by five datasets and as the genus ``euterpina``
-(aphia 115348) by three. Both rows pass every authority check, because aphia 115348 genuinely
-*is* Euterpina — it is simply attached to a class directory that says Harpacticoida.
+(aphia 115348) by three. Both rows passed every authority check, because aphia 115348 genuinely
+*is* Euterpina — it was simply attached to a class directory that says Harpacticoida. The
+team's manual curation of 2026-12-12 (KI-33) settled it: all eight rows now publish the order.
 
 What is reported
 ----------------
@@ -45,13 +46,17 @@ all publish the same taxon yields exactly one finding, classified by how they di
 Network-free BY CONSTRUCTION: one pass over the committed CSV, no snapshot, no HTTP, and no
 import of anything that speaks HTTP. That is the whole cost of the check.
 
-Frozen table, so findings are waived rather than corrected
-----------------------------------------------------------
-The published table and the datasets derived from it are frozen on HuggingFace Hub under the
-zero-behavioural-drift rule, so every finding standing today is adjudicated in
-``LABEL_CONSISTENCY_WAIVERS.json`` with its reason. Adding a waiver is a reviewed act: a NEW
-disagreement — a CSV edit, or a new source dataset reusing an existing label for a different
-taxon — arrives unwaived and turns ``tests/test_taxonomy_label_consistency.py`` red.
+A finding is a question for the taxonomists, waived until they settle it
+------------------------------------------------------------------------
+The table is curated by hand, so which of two taxa a folder really holds is for the
+taxonomists to say. Until they do, every finding standing today is adjudicated in
+``LABEL_CONSISTENCY_WAIVERS.json`` with its reason; once they correct the table, the finding
+and its waiver go (the curation of 2026-12-12 settled 16 of the 20 findings then standing and
+introduced three). Adding a waiver is a reviewed act: a NEW disagreement — a CSV edit, or a
+new source dataset reusing an existing label for a different taxon — arrives unwaived and
+turns ``tests/test_taxonomy_label_consistency.py`` red. The datasets already published on
+HuggingFace Hub are a separate matter: they stay frozen, and a correction reaches them only
+when a maintainer re-syncs them on purpose.
 
 Usage:
     python -m planktonzilla.planktonzilla_dataset.utils.verify_label_consistency

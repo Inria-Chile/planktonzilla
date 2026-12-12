@@ -19,10 +19,21 @@ real archive. Same guard, same shape, as ``test_frepj_taxonomy_coverage.py``.
 
 The reuse tests below pin the other half of the contract. DAPlankton_SEA follows the
 label scheme of SYKE-plankton_IFCB_2022 — its 31 classes are a strict subset of that
-dataset's 50 — so those rows reuse the syke taxonomy and IDs VERBATIM rather than being
-looked up a second time. That is not tidiness: ``test_forward_id_mapping_is_clean`` fails
-if one ``proposed_label`` ends up carrying two different values in any ID column, so an
-independent re-lookup that disagreed by one digit would break the suite.
+dataset's 50 — so those rows were written by reusing the syke taxonomy and IDs VERBATIM
+rather than by looking them up a second time. That is not tidiness:
+``test_forward_id_mapping_is_clean`` (tests/test_taxonomy_known_issues.py) fails if one
+``proposed_label`` carries two different values in an authority-ID column, or a value on
+some of its rows and a blank on others, so an independent re-lookup that disagreed by one
+digit would break the suite.
+
+Status, 2026-12-12. The 44 rows were added on 2026-08-27. The team's manual curation of
+2026-12-12 (KI-33) then edited the table by hand: it changed 37 of the 44 rows, and every
+one of the 33 rows of other sources that this block copies. The tests pin the curated
+block. 33 rows still reuse a row of another source: 32 are verbatim copies of it and one
+has a pinned exception. The other 11 carry a label and IDs of their own, which are pinned
+here. Two rows changed sides with the curation (``Levanderina_fissa`` and
+``Cryptophyceae_Teleaulax``); the reason is given where each literal is defined. Wherever
+the curation changed what a test asserts, a comment at the assertion says what changed.
 
 Reads only committed files. No network.
 """
@@ -45,10 +56,15 @@ from planktonzilla.planktonzilla_dataset import constants
 DATASET = "daplankton"
 CLASS_DIRS_TSV = Path(__file__).parent / "fixtures" / "daplankton" / "daplankton_class_dirs.tsv"
 
-# The four DAPlankton class dirs whose name differs from the syke Raw_Labels they reuse:
-# DAPlankton writes an underscore where SYKE writes a hyphen. Spelled out rather than
+# The four DAPlankton class dirs whose name differs from the syke Raw_Labels of the same
+# class: DAPlankton writes an underscore where SYKE writes a hyphen. Spelled out rather than
 # derived, so a silent re-spelling upstream shows up here as a failure and not as a rule
 # quietly matching something new.
+#
+# Three of the four still reuse the row they name. Cryptophyceae_Teleaulax does not, since the
+# team's manual curation of 2026-12-12 (KI-33): it is in _RESOLVED below, with the reason.
+# It stays in this table because the correspondence of the two NAMES still holds, and
+# test_the_sea_classes_are_a_subset_of_syke_ifcb_2022 needs it.
 _SEA_TO_SYKE = {
     "Cryptophyceae_Teleaulax": "Cryptophyceae-Teleaulax",
     "Dolichospermum_Anabaenopsis": "Dolichospermum-Anabaenopsis",
@@ -57,35 +73,76 @@ _SEA_TO_SYKE = {
 }
 
 # LAB classes that reuse a row already in the file rather than a fresh lookup.
-# Levanderina_fissa is the interesting one: WoRMS and NCBI give Levanderina fissa no
-# family, so the file's contiguous-prefix rule stops it at class — which makes its
-# proposed_label `dinophyceae`, a label the file already carries. It therefore has to
-# reuse THAT row's IDs, or one label would end up with two id sets.
+#
+# There were four of them. The fourth, Levanderina_fissa, was the interesting one: WoRMS and
+# NCBI give Levanderina fissa no family, so the file's contiguous-prefix rule stopped it at
+# class, which made its proposed_label `dinophyceae`, a label the file already carried. It
+# therefore had to reuse THAT row's IDs, or one label would have ended up with two id sets.
+# The curation set the rule aside for this row: it is now the species `levanderina fissa`,
+# with Order and Family left blank above the genus (one of the rank gaps of KI-36) and with
+# IDs of its own, and `syke_ifcb_2022/Dinophyceae` is no longer its source. It moved to
+# _RESOLVED.
 _LAB_REUSE = {
     "Diatoma_tenuis": ("zoocamnet", "Diatoma tenuis"),
     "Melosira_arctica": ("syke_ifcb_2022", "Melosira_arctica"),
     "Peridiniella_catenata": ("syke_ifcb_2022", "Peridiniella_catenata_chain"),
-    "Levanderina_fissa": ("syke_ifcb_2022", "Dinophyceae"),
 }
 
-# The nine taxa with no prior row anywhere in the file, resolved against WoRMS, NCBI,
-# Wikidata (exact P225) and BOLD on 2026-08-27. A blank ID means the authority could not
-# confirm one, which is the correct outcome rather than a gap to fill later: blanks are
-# skipped by the forward-ID test, a wrong value is not.
-_RESOLVED = {
-    "Apocalathium_malmogiense",
-    "Chrysotila_roscoffensis",
-    "Gymnodinium_corollarium",
-    "Kryptoperidium_foliaceum",
-    "Nephroselmis_pyriformis",
-    "Rhinomonas_nottbecki",
-    "Rhodomonas_salina",
-    "Teleaulax_acuta",
-    "Tetraselmis_sp",
+# The reused rows that are no longer verbatim copies of their source: label -> {column: (the
+# DAPlankton value, the source's value)}. The comparison is exact, so every other reused row is
+# still asserted verbatim: a divergence that is not listed here turns
+# test_reused_rows_are_verbatim_copies_of_their_source red, and so does a listed one that has
+# gone away.
+#
+# One entry. Both rows said `full_body` until the curation gave the SOURCE row the new
+# qualifier `chain` and left the qualifier of the DAPlankton row as it was. (SYKE has a second
+# row for the species, `Peridiniella_catenata_single`. It is `full_body`, and the DAPlankton
+# row still equals it in every column.)
+_REUSE_EXCEPTIONS = {
+    "Peridiniella_catenata": {"qualifier": ("full_body", "chain")},
 }
+
+# The rows that carry a label and IDs of their own. They are pinned here instead of being
+# checked against a source row: label -> (proposed_label, wikidata_ID, aphia_ID, NCBI_ID).
+# BOLD_ID and ecotaxa_ID are blank on all eleven, which
+# test_resolved_rows_leave_unconfirmed_ids_blank_rather_than_guessed asserts.
+#
+# Nine are the taxa that had no row anywhere in the file when the block was written. They were
+# resolved against WoRMS, NCBI, Wikidata (exact P225) and BOLD on 2026-08-27. A blank ID meant
+# that the authority could not confirm one, which is the correct outcome rather than a gap to
+# fill later.
+#
+# The curation changed this list in three places. (The values were not pinned before it, only
+# the nine names.)
+#   * Kryptoperidium_foliaceum, one of the nine, was moved to another species and carries that
+#     species' IDs: see test_source_spelling_is_kept_in_raw_labels_even_where_it_is_wrong.
+#   * Levanderina_fissa came over from _LAB_REUSE: see there.
+#   * Cryptophyceae_Teleaulax came over from the sea rows, and here it is the SOURCE that moved.
+#     The curation took `syke_ifcb_2022/Cryptophyceae-Teleaulax` from the genus to the class
+#     (`cryptophyceae`, with the IDs of the class) and left this row at the genus, with the IDs
+#     of the genus, which it had copied from that row. The two spellings of one source class
+#     therefore publish two different taxa. That is an open known issue (KI-37), pinned from the
+#     other side in tests/test_taxonomy_known_issues.py. Until the taxonomists settle it, this
+#     row is a copy of nothing, so its values are pinned here.
+_RESOLVED = {
+    "Apocalathium_malmogiense": ("apocalathium malmogiense", "", "1380043.0", "3098606.0"),
+    "Chrysotila_roscoffensis": ("chrysotila roscoffensis", "Q68398131", "1327470.0", "418908.0"),
+    "Cryptophyceae_Teleaulax": ("teleaulax", "Q23070355", "106285.0", "77930.0"),
+    "Gymnodinium_corollarium": ("gymnodinium corollarium", "Q68454893", "623645.0", "614669.0"),
+    "Kryptoperidium_foliaceum": ("kryptoperidinium triquetrum", "Q68466630", "1346683.0", "66468.0"),
+    "Levanderina_fissa": ("levanderina fissa", "Q68409106", "840689.0", "1573495.0"),
+    "Nephroselmis_pyriformis": ("nephroselmis pyriformis", "Q69727928", "134541.0", "156128.0"),
+    "Rhinomonas_nottbecki": ("rhinomonas nottbeckii", "Q68393149", "", "1326783.0"),
+    "Rhodomonas_salina": ("rhodomonas salina", "Q21308196", "106316.0", "3034.0"),
+    "Teleaulax_acuta": ("teleaulax acuta", "Q23055863", "106305.0", "195071.0"),
+    "Tetraselmis_sp": ("tetraselmis", "Q7706731", "134526.0", "3164.0"),
+}
+_RESOLVED_COLS = ("proposed_label", "wikidata_ID", "aphia_ID", "NCBI_ID")
 
 _ID_COLS = ("wikidata_ID", "aphia_ID", "NCBI_ID", "BOLD_ID", "ecotaxa_ID")
 _TAXONOMY_COLS = ("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "proposed_label")
+# What a reused row has to share with its source: everything but the two key columns.
+_REUSED_COLS = (*_TAXONOMY_COLS, *_ID_COLS, "plankton", "living", "root_class", "qualifier")
 
 
 def _read_csv_rows():
@@ -123,33 +180,75 @@ def test_coverage_matches_the_frozen_class_dirs():
 
 
 def test_every_row_is_accounted_for_as_reused_or_resolved():
-    """Each of the 44 rows is one or the other — no third, undocumented category."""
-    labels = {row["Raw_Labels"] for row in _daplankton_rows()}
-    sea_or_lab_reuse = (labels - _RESOLVED) - set(_LAB_REUSE)
+    """Each of the 44 rows is one or the other — no third, undocumented category.
 
-    assert _RESOLVED <= labels
+    The counts were 9 resolved, 4 LAB reuses and 31 sea reuses. The team's manual curation
+    of 2026-12-12 (KI-33) moved one LAB row and one sea row over to the resolved rows, which
+    makes them 11, 3 and 30. The reason for each move is given at ``_LAB_REUSE`` and at
+    ``_RESOLVED``.
+    """
+    labels = {row["Raw_Labels"] for row in _daplankton_rows()}
+    sea_or_lab_reuse = (labels - set(_RESOLVED)) - set(_LAB_REUSE)
+
+    assert set(_RESOLVED) <= labels
     assert set(_LAB_REUSE) <= labels
+    # Changed by the curation: 11 resolved rows and 3 LAB reuses, where there were 9 and 4. No row is both.
+    assert (len(_RESOLVED), len(_LAB_REUSE)) == (11, 3)
+    assert not set(_RESOLVED) & set(_LAB_REUSE)
     # Whatever is left reuses a syke_ifcb_2022 row under its own name or the hyphen variant.
-    assert len(sea_or_lab_reuse) == 31
-    assert set(_SEA_TO_SYKE) <= sea_or_lab_reuse
+    # Changed by the curation: 30 rows, where there were 31. The one that left is the hyphen
+    # variant Cryptophyceae_Teleaulax; the other three hyphen variants are still here.
+    assert len(sea_or_lab_reuse) == 30
+    assert set(_SEA_TO_SYKE) - sea_or_lab_reuse == {"Cryptophyceae_Teleaulax"}
+    # A pinned exception belongs to a row that is still reused, never to a resolved one.
+    assert set(_REUSE_EXCEPTIONS) <= labels - set(_RESOLVED)
 
 
 def test_reused_rows_are_verbatim_copies_of_their_source():
-    """Taxonomy and IDs are copied, never re-derived — a one-digit drift would fail the suite."""
+    """Taxonomy and IDs are copied, never re-derived — a one-digit drift would fail the suite.
+
+    The team's manual curation of 2026-12-12 (KI-33) changed every one of the 33 reused rows
+    and every one of the 33 rows they copy, and on 32 of those pairs it made the same change
+    to both, so 32 rows are still verbatim copies. The 33rd is pinned in
+    ``_REUSE_EXCEPTIONS``. The divergences found are compared with that table as a whole, so
+    a new one turns this red, and so does a pinned one that is no longer there.
+    """
     by_key = _rows_by_key()
 
-    for row in _daplankton_rows():
+    reused = [row for row in _daplankton_rows() if row["Raw_Labels"] not in _RESOLVED]
+    # Changed by the curation: 33 reused rows, where there were 35 (see the test above).
+    assert len(reused) == 33
+
+    divergences = {}
+    for row in reused:
         label = row["Raw_Labels"]
-        if label in _RESOLVED:
-            continue
         source_key = _LAB_REUSE.get(label) or ("syke_ifcb_2022", _SEA_TO_SYKE.get(label, label))
         source = by_key.get(source_key)
         assert source is not None, f"«{label}» claims to reuse {source_key}, which is not in the CSV"
 
-        for column in (*_TAXONOMY_COLS, *_ID_COLS, "plankton", "living", "root_class", "qualifier"):
-            assert row[column] == source[column], (
-                f"«{label}» diverges from {source_key} on {column}: {row[column]!r} != {source[column]!r}"
-            )
+        differing = {column: (row[column], source[column]) for column in _REUSED_COLS if row[column] != source[column]}
+        if differing:
+            divergences[label] = differing
+
+    # Changed by the curation: this was "no divergence at all". It is now "exactly the pinned ones", each given
+    # as {column: (the DAPlankton value, the source's value)}.
+    assert divergences == _REUSE_EXCEPTIONS
+
+
+def test_resolved_rows_carry_the_label_and_ids_pinned_for_them():
+    """A resolved row has no source row to be checked against, so its label and IDs are pinned.
+
+    New with the team's manual curation of 2026-12-12 (KI-33). Until then the resolved rows
+    were pinned by name only, and the curation showed what that leaves open: it rewrote the
+    label and three IDs of one of them, and it turned two reused rows into rows with values
+    of their own. The blanks are part of the pin (``Apocalathium_malmogiense`` has no
+    Wikidata id, ``Rhinomonas_nottbecki`` no AphiaID), so filling one in turns this red as
+    surely as changing a value does.
+    """
+    rows = {row["Raw_Labels"]: row for row in _daplankton_rows()}
+
+    found = {label: tuple(rows[label][column] for column in _RESOLVED_COLS) for label in _RESOLVED}
+    assert found == _RESOLVED
 
 
 def test_the_sea_classes_are_a_subset_of_syke_ifcb_2022():
@@ -158,6 +257,12 @@ def test_the_sea_classes_are_a_subset_of_syke_ifcb_2022():
     DAPlankton_SEA follows SYKE-plankton_IFCB_2022's label scheme, which is WHY its rows
     can be reused. If a re-release added a sea class SYKE does not have, that reuse would
     stop being valid and this fails before a wrong row is copied.
+
+    This is a relationship between NAMES, and the team's manual curation of 2026-12-12
+    (KI-33) did not touch it: each of the 31 sea classes still has its syke counterpart.
+    Whether the two rows still carry the same taxon is what the verbatim test checks. For
+    30 of the 31 they do; for ``Cryptophyceae_Teleaulax`` they no longer do (see
+    ``_RESOLVED``).
     """
     by_key = _rows_by_key()
     sea_classes = {
@@ -183,18 +288,30 @@ def test_resolved_rows_leave_unconfirmed_ids_blank_rather_than_guessed():
     hit. Two such values were caught during resolution: EcoTaxa ids that came from a
     different id space than the one this column uses. A wrong ID breaks
     test_forward_id_mapping_is_clean the moment the same taxon appears under another
-    source; a blank never does.
+    source. A blank used never to break it. Since the team's manual curation of 2026-12-12
+    (KI-33) that test is stricter, and a blank breaks it too if another row of the same
+    label has the ID filled in: a blank must now be blank on every row of its label.
+
+    What the curation changed in the claims below is said at each of them. In short: the
+    BOLD and AphiaID blanks are as they were, and the one EcoTaxa id that resolution had
+    kept is gone, together with every other EcoTaxa id of the block.
     """
     rows = {row["Raw_Labels"]: row for row in _daplankton_rows()}
 
-    # BOLD was unreachable for every resolved taxon (Cloudflare 403 on every endpoint).
+    # BOLD was unreachable for every taxon resolved on 2026-08-27 (Cloudflare 403 on every endpoint), and the
+    # curation left those nine cells blank. The two rows that joined _RESOLVED with the curation are blank as
+    # well, for a different reason: Levanderina_fissa no longer carries the BOLD id of the `dinophyceae` row it
+    # used to copy (317011.0), and the curation removed 99300.0 from Cryptophyceae_Teleaulax.
     assert all(rows[label]["BOLD_ID"] == "" for label in _RESOLVED)
-    # WoRMS holds no record for Rhinomonas nottbeckii under any spelling.
+    # WoRMS holds no record for Rhinomonas nottbeckii under any spelling. Unchanged by the curation.
     assert rows["Rhinomonas_nottbecki"]["aphia_ID"] == ""
-    # Only Apocalathium malmogiense got a species-level EcoTaxa node that round-trips to
-    # its own AphiaID; the rest are blank rather than coarsened to a clade id.
-    assert rows["Apocalathium_malmogiense"]["ecotaxa_ID"] == "58496"
-    assert all(rows[label]["ecotaxa_ID"] == "" for label in _RESOLVED - {"Apocalathium_malmogiense"})
+    # Changed by the curation. Apocalathium malmogiense was the only resolved taxon with a species-level EcoTaxa
+    # node that round-trips to its own AphiaID, and carried its id (58496); the rest were blank rather than
+    # coarsened to a clade id. The curation emptied `ecotaxa_ID` on every row of the block (26 of the 44 had a
+    # value), 58496 included: the column no longer holds the legacy crosswalk on the rows the curation went
+    # through (KI-35). So the pin is no longer "58496 and eight blanks" but "blank on all 44 rows".
+    assert len(rows) == 44
+    assert all(row["ecotaxa_ID"] == "" for row in rows.values())
 
 
 def test_source_spelling_is_kept_in_raw_labels_even_where_it_is_wrong():
@@ -204,9 +321,32 @@ def test_source_spelling_is_kept_in_raw_labels_even_where_it_is_wrong():
     *Kryptoperidinium*, so the archive's own dir name drops the ``-in-``. The label keeps
     the source's spelling (it has to match the folder) while the taxonomy columns carry
     the accepted one. Verified against the real archive listing on 2026-08-27.
+
+    The team's manual curation of 2026-12-12 (KI-33) went further than the spelling of the
+    genus: it changed the species. The row was ``kryptoperidinium foliaceum`` and is now
+    ``kryptoperidinium triquetrum``, with AphiaID 1346683, which
+    ``utils/authority_snapshot.json`` records as the accepted species *Kryptoperidinium
+    triquetrum*. The snapshot holds no record of *Kryptoperidinium foliaceum* (the AphiaID
+    the row used to carry is on no row any more), so it does not say how the two names
+    relate, and neither does this test. The folder name is what it was, which is the point
+    of the test: it now differs from the taxonomy columns in the species as well as in the
+    spelling of the genus.
     """
-    row = {r["Raw_Labels"]: r for r in _daplankton_rows()}["Kryptoperidium_foliaceum"]
+    rows = {r["Raw_Labels"]: r for r in _daplankton_rows()}
+    row = rows["Kryptoperidium_foliaceum"]
 
     assert row["Genus"] == "kryptoperidinium"
-    assert row["proposed_label"] == "kryptoperidinium foliaceum"
+    # Changed by the curation: the species was `foliaceum` and the label `kryptoperidinium foliaceum`.
+    assert row["Species"] == "triquetrum"
+    assert row["proposed_label"] == "kryptoperidinium triquetrum"
     assert "Kryptoperidium_foliaceum" in _frozen_class_dirs()
+
+    # New with the curation: the sea class Heterocapsa_triquetra publishes this label too. (The curation moved
+    # `syke_ifcb_2022/Heterocapsa_triquetra`, which that row copies, to the same species; the snapshot's NCBI
+    # record 66468, the one both rows carry, lists "Heterocapsa triquetra" among the other names of
+    # Kryptoperidinium triquetrum.) Two of the 44 class dirs, a field class and a lab culture, therefore share
+    # one label and one set of IDs. Pinned so that giving them two labels again shows up here.
+    assert sorted(label for label, r in rows.items() if r["proposed_label"] == row["proposed_label"]) == [
+        "Heterocapsa_triquetra",
+        "Kryptoperidium_foliaceum",
+    ]

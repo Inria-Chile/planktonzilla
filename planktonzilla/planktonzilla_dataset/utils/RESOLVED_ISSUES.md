@@ -1,15 +1,46 @@
 # Resolved Issues — dataset generation (`planktonzilla/planktonzilla_dataset`)
 
-Entries from [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) that are **fixed and verified**, moved here
-so that file lists only what is still true. Nothing is deleted: each entry is reproduced
-verbatim, including its caveats, because the record of *why* a fix was made is what stops it
-being undone.
+Entries from [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) that are **resolved and verified**, moved
+here so that file lists only what is still true. An entry is resolved in one of two ways: a
+defect of the code is **fixed** in the code, and a defect in the values of the taxonomy table,
+`planktonzilla_taxonomy.csv`, is **corrected** in the table by a curation of the data. Nothing
+is deleted: each entry is reproduced verbatim, including its caveats, because the record of
+*why* a fix or a correction was made is what stops it being undone.
 
 **KI numbers are never reused or renumbered.** Commits, code comments and tests cite them —
-`generate_planktonzilla.py` carries a `# KNOWN ISSUE:` block naming KI-16,
-`tests/test_taxonomy_known_issues.py` names KI-8..KI-13, and
-`tests/test_dataset_import_configs.py` names KI-16 and KI-25. A number appearing here rather
-than in `KNOWN_ISSUES.md` means *resolved*, not *withdrawn*.
+`generate_planktonzilla.py` carries the `# KNOWN ISSUE` block that KI-16 records,
+`tests/test_dataset_import_configs.py` names KI-16 above the five tests that pin the fix of
+KI-25, and `tests/test_taxonomy_known_issues.py` names KI-8 to KI-13 and KI-34 to KI-37 in
+its tests. A number appearing here rather than in `KNOWN_ISSUES.md` means *resolved*, not
+*withdrawn*.
+
+The tests that file holds for a known issue are of two kinds, and the entries below use both
+words. A **pin** asserts a defect that is still open exactly as it stands, so that the table
+cannot change under it unnoticed: KI-12 and KI-34 to KI-37 are pinned. A **regression guard**
+asserts that a resolved defect has not come back: KI-8, KI-9, KI-10, KI-11 and KI-13 are
+guarded.
+
+**Four entries were moved here on 2026-12-12: KI-8, KI-9, KI-10 and KI-13.** They are the
+first that a curation of the data resolved. In *the team's manual curation of 2026-12-12* the
+project's taxonomists reviewed and corrected by hand a spreadsheet that held 2,006 of the
+table's 2,358 rows, and the spreadsheet's values were applied to the table as they stand. The
+other 352 rows were not reviewed; 32 of them changed all the same, in lineage or identifiers
+only, because an unreviewed row takes those from the reviewed rows of its label.
+`KNOWN_ISSUES.md` records the curation and its rules as **KI-33**, and what it left open as
+KI-34 to KI-37. How to read the four:
+
+- Each entry is copied from `KNOWN_ISSUES.md` byte for byte. A horizontal rule ends the copy;
+  the note below it was written on 2026-12-12 and says what the curation did to every row the
+  entry names, what is left and where that is recorded, and which test keeps the entry closed.
+- **Today:** in these entries is 2026-07-13, the day they were recorded, when the table had
+  1,485 rows. Their row numbers count data rows from 0, so row *n* is line *n* + 2 of the CSV.
+  The curation added, removed and moved no row, so the numbers still address the same rows;
+  the notes give each row's key as well, `Dataset/Raw_Labels`.
+- The notes report many `BOLD_ID` and `ecotaxa_ID` cells as emptied. That is not particular
+  to these rows: the table had 1,858 filled `BOLD_ID` cells and 1,523 filled `ecotaxa_ID`
+  cells before the curation, and has 625 and 599 now.
+- *Resolved* has a limit for these four. It is stated once, under *Live follow-ups that
+  survived their entry*, the next section.
 
 ## Live follow-ups that survived their entry
 
@@ -28,7 +59,207 @@ Two obligations outlived the fixes they belong to. They are **open**, and are li
   not have. Deriving them is safe; **re-pushing** the artifact from that schema is the part
   still gated.
 
+The four entries that the team's manual curation of 2026-12-12 (KI-33) resolved leave more
+behind. All of it is **open**; where `KNOWN_ISSUES.md` has an entry for it, the number is
+given:
+
+- **KI-8, KI-9, KI-10, KI-13 — resolved in the repository's table, not in the published
+  dataset.** Each of the four carries the verdict *Document only*. The section of
+  `KNOWN_ISSUES.md` they stood in closed with the condition for anything more: "Fixing any
+  KI-8..KI-13 data item changes frozen output — gate on a golden-output diff against the
+  published HuggingFace reference (`HARDEN-01` / `HARDEN-02`)." *Frozen output* there is the
+  dataset published on HuggingFace Hub, the two identifiers are the project's requirement
+  numbers for that gate, and KI-8 repeats the gate in its last line. The condition was not
+  met. The golden-output diff, a harness that would compare a build of the dataset with the
+  published one, still does not exist, and the values were corrected without it. What was
+  corrected is the table in the repository, which is therefore no longer frozen. The
+  artifacts published on HuggingFace Hub, the dataset `project-oceania/planktonzilla-17M` and
+  the models trained on it, are still frozen: nothing was rebuilt, and the published dataset
+  keeps the old values until a maintainer re-syncs it from the table on purpose (**KI-33**).
+  `samples.json`, the scan of that dataset bundled with the repository, still counts 49,209
+  `zoocamnet` images as `clupeiformes` and 32 `planktoscope` images as
+  `neomoelleria cornuta`, two labels the table no longer contains.
+- **KI-8** — three of its four rows were repaired by emptying a rank cell, so they skip a
+  rank now: **KI-36**.
+- **KI-10** — four groups of rows still carry both values of `plankton`. The entry's note
+  lists them and `test_ki10_residual_plankton_flag_splits` pins them; two of the four hinge
+  on rows the taxonomists did not review, **KI-34**.
+- **KI-13** — ten identifiers still sit on two labels each: nine on the three association
+  labels of **KI-37**, one on rows of **KI-34**. And `ecotaxa_ID` no longer holds one value
+  per label: **KI-35**.
+
 ---
+
+## KI-8 — Rank-column contamination: a taxon in a rank slot its suffix contradicts
+
+**Where:** rows 945 (`neomoelleria cornuta`), 153 (`azadinium caudatum`), 1126
+(`pseudochattonella farcimen`), 817 (`katablepharis remigera`).
+
+**Today:** a taxon name is placed in a rank column that its own name-suffix contradicts,
+disagreeing with the same name's placement in dozens–hundreds of other rows:
+
+- row 945: `bacillariophyceae` (a `-phyceae` **class**, correctly in `Class` in 225 other
+  rows) is duplicated into both `Order` **and** `Family`.
+- row 153: `dinophyceae` (**class**) appears in `Order` as well as `Class`.
+- row 1126: `florenciellales` (an `-ales` **order**) appears in `Family` as well as `Order`.
+- row 817: `cryptophyta` (a **phylum**) appears in `Class` (should be `cryptophyceae`).
+
+**Frozen-output risk: data-side.** Correcting the slot changes that row's lineage in the
+published table. Document only. → data fix gated on a golden diff (`HARDEN-01`).
+
+---
+
+**Resolved in the repository's table by the team's manual curation of 2026-12-12 (KI-33 in
+`KNOWN_ISSUES.md`) — a correction of the data, not of code.** What *resolved* does not cover
+is stated once, under *Live follow-ups that survived their entry*. The curation relabelled
+one of the four rows and repaired the other three by emptying the cell that held the stray
+name:
+
+- row 945 (`planktoscope/Eucampia cornuta`): `proposed_label` `neomoelleria cornuta` →
+  `eucampia cornuta`, the species the source label names. `Order` and `Family`, both
+  `bacillariophyceae`, are now `hemiaulales` and `hemiaulaceae`; `Genus` `neomoelleria` →
+  `eucampia`. The identifiers follow the label: `wikidata_ID` `Q2878349` → `Q68377307`,
+  `aphia_ID` `1324082.0` → `248058.0`, `NCBI_ID` `33849.0` → `1527828.0`; `BOLD_ID`
+  `74456.0` and `ecotaxa_ID` `711` were emptied. The row now equals row 664
+  (`medplanktonset/Eucampia_cornuta`), the only other row of that label, in every cell
+  outside its key.
+- row 153 (`medplanktonset/Azadinium_caudatum`): `Order` `dinophyceae` → empty; `Class` keeps
+  `dinophyceae`. `BOLD_ID` `706282.0` and `ecotaxa_ID` `240` were emptied.
+- row 1126 (`whoi/Pseudochattonella_farcimen`): `Family` `florenciellales` → empty; `Order`
+  keeps `florenciellales`. `BOLD_ID` `603954.0` was emptied.
+- row 817 (`syke_ifcb_2022/Katablepharis_remigera`): `Class` `cryptophyta` → empty, not
+  `cryptophyceae` as the entry proposed, and `Order` `kathablepharidacea` → empty as well;
+  `Phylum` keeps `cryptophyta`. `BOLD_ID` `99173.0` was emptied.
+
+A fifth row had the defect of row 817 and received the same correction, cell for cell: row
+1739 (`daplankton/Katablepharis_remigera`). The entry does not name it because the
+`daplankton` rows were appended to the table after it was written.
+
+**What is left: three of the four rows now skip a rank — KI-36.** Rows 153, 817 and 1126, and
+row 1739 with them, leave a rank empty above a populated one: `Order` on row 153, `Class` and
+`Order` on rows 817 and 1739, `Family` on row 1126. No row of the table did before the
+curation; 49 rows under 23 labels do now. `KNOWN_ISSUES.md` records them as **KI-36**, and
+`test_ki36_rank_gaps` pins them.
+
+**Guard.** `tests/test_taxonomy_known_issues.py::test_ki8_no_rank_column_contamination` keeps
+the entry closed. It asserts that each of the four names sits only in the column its suffix
+calls for — `bacillariophyceae` and `dinophyceae` in `Class` (267 and 224 rows),
+`florenciellales` in `Order` (1 row), `cryptophyta` in `Phylum` (10 rows) — that no name
+ending in `-phyceae`, `-ales`, `-phyta` or `-idae` sits outside `Class`, `Order`, `Phylum` or
+`Family` respectively, and that the only names in two rank columns are `porpita` and `tripos`,
+each a genus name that is also a species epithet (*Porpita porpita*, *Dinophysis tripos*).
+Eight names stood in more than one rank column before the curation.
+
+## KI-9 — Uppercase value in a normalized column
+
+**Where:** row 671 (Dataset=`global_uvp5`, Raw_Labels=`Eukaryota`).
+
+**Today:** `proposed_label='Eukaryota'` — the *only* value with an uppercase letter across
+every normalized column (Kingdom..Species, `proposed_label`, `root_class`, `qualifier`) in all
+1,485 rows; the convention is lowercase. (`Raw_Labels` legitimately preserves source casing.)
+Should read `eukaryota`.
+
+**Frozen-output risk: data-side.** A case-sensitive consumer keying on `proposed_label` treats
+this as a distinct class; changing it alters the label set. Document only.
+
+---
+
+**Resolved in the repository's table by the team's manual curation of 2026-12-12 (KI-33 in
+`KNOWN_ISSUES.md`) — a correction of the data, not of code.** What *resolved* does not cover
+is stated once, under *Live follow-ups that survived their entry*. The curation changed one
+cell of row 671 (`global_uvp5/Eukaryota`): `proposed_label` `Eukaryota` → `eukaryota`. No
+other cell of the row changed. No cell of a normalized column holds an uppercase letter in
+any of the table's 2,358 rows now; before the curation this one did.
+
+**What is left:** nothing in the table. In the published dataset the label is on one image,
+by `samples.json`, the scan of that dataset bundled with the repository; the scan folds case,
+so it cannot show how that image spells it.
+
+**Guard.** `tests/test_taxonomy_known_issues.py::test_ki9_no_uppercase_in_normalized_columns`
+keeps the entry closed: it fails on any cell of a normalized column that is not lowercase.
+
+## KI-10 — Contradictory `plankton` flag for identical fish-egg taxa
+
+**Where:** rows 389/390 (`clupeiformes`, qualifier `egg`) and 645/646 (`engraulidae`,
+qualifier `egg`).
+
+**Today:** within each pair the rows are identical in `proposed_label`, `qualifier`, `living`,
+`root_class`, and every `*_ID` column, yet one is `plankton=True` and the other `False`. Both
+are fish eggs (ichthyoplankton), so no axis justifies the split. *Secondary (semantic, softer):*
+for `teleostei`, adult `full_body` rows are `plankton=True` while `larvae` rows are `False` —
+backwards, since larvae are the planktonic stage; this is a judgement call, not a strict
+same-key contradiction.
+
+**Frozen-output risk: data-side.** Correcting either flag changes the `plankton` column.
+Document only.
+
+---
+
+**Resolved in the repository's table by the team's manual curation of 2026-12-12 (KI-33 in
+`KNOWN_ISSUES.md`) — a correction of the data, not of code.** What *resolved* does not cover
+is stated once, under *Live follow-ups that survived their entry*. The curation gave the four
+rows four different labels and set the two that were `plankton=False` to `True`, so neither
+pair is a pair any more:
+
+- row 389 (`zoocamnet/egg_Engraudilae`): `proposed_label` `clupeiformes` → `engraulidae`;
+  `Family` empty → `engraulidae`; `wikidata_ID` `Q193389` → `Q192662`, `aphia_ID`
+  `10297.0` → `125465.0`, `NCBI_ID` `32446.0` → `43062.0`, `BOLD_ID` `253.0` → `1264.0`.
+  `plankton` stays `True`.
+- row 390 (`zoocamnet/egg_Sardina`): `proposed_label` `clupeiformes` → `sardina`; `Family`
+  empty → `alosidae`, `Genus` empty → `sardina`; `plankton` `False` → `True`; `aphia_ID`
+  `10297.0` → `125720.0`; `wikidata_ID` `Q193389`, `NCBI_ID` `32446.0` and `BOLD_ID` `253.0`
+  were emptied.
+- row 645 (`global_uvp5/egg unkn temp<Engraulidae temp`): `proposed_label` `engraulidae` →
+  `actinopterygii`; `Class` `teleostei`, `Order` `clupeiformes` and `Family` `engraulidae`
+  were emptied, which leaves the lineage `animalia` > `chordata`; `wikidata_ID` `Q192662` →
+  `Q127282`, `aphia_ID` `125465.0` → `10194.0`, `NCBI_ID` `43062.0` → `7898.0`; `BOLD_ID`
+  `1264.0` was emptied. `plankton` stays `True`.
+- row 646 (`global_uvp5/egg 1 temp`): `proposed_label` `engraulidae` → `egg`, a label that
+  names no taxon, so the row's five rank cells and four identifiers were emptied; `plankton`
+  `False` → `True`.
+
+No row is labelled `clupeiformes` any more, and row 389 is the only row labelled
+`engraulidae`.
+
+The softer second point went with it. The four `teleostei` rows with qualifier `larvae` —
+rows 1315 to 1318, `planktonset1.0/fish_larvae_deep_body`, `…_medium_body`, `…_thin_body`
+and `…_very_thin_body` — changed in the same cells: `proposed_label` `teleostei` →
+`chordata`, `Class` `teleostei` → empty, `plankton` `False` → `True`, and the identifiers
+`Q204861`, `293496.0`, `32443.0` and `2676441.0` → `Q10915`, `1821.0`, `7711.0` and `18.0`,
+those of every `chordata` row. The one `teleostei` row with qualifier `full_body` (row 1314,
+`global_uvp5/Teleostei`) is unchanged and `plankton=True`. No row with qualifier `larvae` is
+`plankton=False` now; nine were.
+
+**What is left: four groups of rows still carry both values of `plankton`.** Group the rows
+by `proposed_label`, `qualifier` and `root_class`, which is the shape of this entry. Four
+groups held both `True` and `False` before the curation: the two pairs above, `chordata` /
+`full_body` and `hexapoda` / `full_body`. Four do now, the `chordata` group and three that
+the curation created:
+
+- `chordata` / `full_body` (3 rows): `False` on `jedioceans/LClass_32.1Adult_Fish` and
+  `zoolake/fish`, as before the curation.
+- `cnidaria` / `full_body` (9 rows): `False` on `jedioceans/LClass_31.Polyp` and
+  `jedioceans/LClass_Polyp`. Both were `True` before the curation, which set them to `False`.
+- `egg` / `egg` (18 rows): `False` on `global_uvp5/like<egg` alone. All 17 rows labelled `egg`
+  were `False` before; the curation set 16 of them to `True` and added row 646.
+- `mix` / `mix` (3 rows): `False` on `jedioceans/LClass_multiple` alone. All three were
+  `False` before; the curation set the other two to `True`.
+
+The first two are the taxonomists' own values on rows they reviewed: fish and polyps are
+flagged as not plankton while the other rows of their group are, which reads as a statement
+about the specimen rather than a contradiction about the taxon. The last two exist because
+of what the review covered: `global_uvp5/like<egg` and `jedioceans/LClass_multiple` were not
+in the reviewed spreadsheet, so they kept the old flag while every reviewed row of their
+label changed. They are two of the fourteen living rows the spreadsheet left out, which
+`KNOWN_ISSUES.md` records as **KI-34**. The `hexapoda` group is gone because its one `True`
+row is labelled `chaeteessa` now; its three `False` rows are labelled `insecta` and are
+still `False`. All four groups are pinned, row by row, by
+`test_ki10_residual_plankton_flag_splits`.
+
+**Guard.**
+`tests/test_taxonomy_known_issues.py::test_ki10_no_fish_egg_plankton_flag_contradiction` keeps
+the entry closed: among the rows with qualifier `egg`, none may be labelled `clupeiformes`,
+and those labelled `engraulidae` (row 389 alone) must all be `plankton=True`.
 
 ## KI-11 — `qualifier` values outside the documented enumeration
 
@@ -51,6 +282,105 @@ was added to `planktonzilla_dataset/constants.py`; an empty cell means "unqualif
 data changed** — this is documentation/validation only. Conformance (every CSV `qualifier` ∈
 `QUALIFIERS`) is now pinned by `tests/test_taxonomy_known_issues.py`, which will fail if a
 future CSV introduces an unrecognized qualifier without updating the constant.
+
+*Superseded detail (2026-12-12):* `QUALIFIERS` no longer has the 14 values counted above. The
+team's manual curation of 2026-12-12 (KI-33 in `KNOWN_ISSUES.md`) brought six qualifiers into
+the table — `juvenile` (19 rows), `chain` (19), `colony` (10), `brooding` (4), `poor_focus`
+(3) and `resting_stage` (2) — and the constant was widened with them in the same change, to
+20 values, every one of which the table uses. That is the case the conformance test exists
+for: without the widening, `test_ki11_qualifier_vocabulary_complete` fails on the curated
+table. The four rows named above keep their `qualifier`, `root_class`, `plankton` and
+`living`; they are among the 338 non-living rows, none of which the taxonomists reviewed.
+The empty cell is no longer confined to non-living rows: 253 rows had one before the
+curation, all of them non-living, and 246 non-living rows and 11 living rows have one now.
+The eleven are an item of KI-37 in `KNOWN_ISSUES.md`, pinned by
+`test_ki37_living_rows_with_a_blank_qualifier`.
+
+## KI-13 — External ID reused across distinct taxa
+
+**Where:** `NCBI_ID` `418941.0` (`discosphaera tubifera` + `rhabdosphaera clavigera`),
+`418932.0` (`calciopappus caudatus` + `ophiaster`), `2723146.0` (`gonyaulax verior` +
+`sourniaea diacantha`); `wikidata_ID` `Q25364681` (1 genuine collision).
+
+**Today:** these taxid / QID values are stamped on genuinely different taxa (their other ID
+columns differ, confirming distinctness). A larger bucket — ~25 NCBI, 5 aphia, 6 wikidata
+cases — is **coarse-rank propagation**: a parent's ID reused on descendant/species rows (e.g.
+the genus `chaetoceros` taxid on `chaetoceros dadayi`), an ID-**precision** limitation rather
+than a hard error; and a few apparent collisions are real taxonomic **synonyms** correctly
+sharing one taxid (e.g. `ceratoneis closterium` ≡ `cylindrotheca closterium`). The **forward**
+direction is clean — no taxon carries two IDs in any column.
+
+**Frozen-output risk: data-side.** Correcting an ID changes the published `*_ID` columns.
+Document only.
+
+---
+
+**Resolved in the repository's table by the team's manual curation of 2026-12-12 (KI-33 in
+`KNOWN_ISSUES.md`) — a correction of the data, not of code.** What *resolved* does not cover
+is stated once, under *Live follow-ups that survived their entry*. The curation ended each of
+the four collisions the entry names, either by emptying the cell or by giving the two rows
+one label:
+
+- `NCBI_ID` `418941.0` — emptied on both rows, so it is on no row now. Row 602
+  (`medplanktonset/Discosphaera_tubifera`) also lost `wikidata_ID` `Q23059044` and `BOLD_ID`
+  `730257.0`; row 1175 (`medplanktonset/Rhabdosphaera_clavigera`) lost `BOLD_ID` `546920.0`.
+- `NCBI_ID` `418932.0` — emptied on both rows, so it is on no row now: row 231
+  (`medplanktonset/Calciopappus_caudatus`) and row 983 (`medplanktonset/Ophiaster_spp`). So
+  was `BOLD_ID` `163626.0`, which the two rows shared as well.
+- `NCBI_ID` `2723146.0` — kept on both rows, which carry one label now. Row 738
+  (`syke_ifcb_2022/Gonyaulax_verior`) was relabelled `gonyaulax verior` →
+  `sourniaea diacantha`: `Family` `gonyaulacaceae` → `lingulodiniaceae`, `Genus`
+  `gonyaulax` → `sourniaea`, `Species` `verior` → `diacantha`, `aphia_ID` `110045.0` →
+  `1760858.0`. It now equals row 1281 (`medplanktonset/Sourniaea_diacantha`) in every cell
+  outside its key. Both rows lost their `wikidata_ID` (`Q68447632`, `Q106456471`), their
+  `BOLD_ID` (`317053.0`, `317024.0`) and `ecotaxa_ID` `240`.
+- `wikidata_ID` `Q25364681` — the collision the entry counts without naming it was between
+  `kapelodinium vestifici` (row 813, `medplanktonset/Kapelodinium_vestifici`) and `torodinium`
+  (row 1366, `medplanktonset/Torodinium_spp`). The cell was emptied on row 813 and kept on
+  row 1366. Both rows lost their `BOLD_ID` (`317011.0`, `317016.0`) and `ecotaxa_ID` `240`.
+
+On these eight rows no label and no `aphia_ID` changed other than row 738's.
+
+The larger bucket the entry describes went the same way. Counted over the whole table, 47
+`NCBI_ID`, 22 `aphia_ID`, 26 `wikidata_ID` and 73 `BOLD_ID` values sat on more than one
+`proposed_label` before the curation; 3, 3, 3 and 1 do now. (The entry's own figures are
+smaller because the table had 1,485 rows when it was written; on those rows the four counts
+were 28, 5, 7 and 57.) Its two examples: `chaetoceros dadayi` (row 284,
+`planktoscope/Chaetoceros dadayi`) no longer carries the identifiers of the genus —
+`aphia_ID` `148985.0` → `465390.0`, the species' own, and `NCBI_ID` `49237.0` and `BOLD_ID`
+`87566.0` emptied; the row also lost `ecotaxa_ID` `734` and its `Order` cell,
+`chaetocerotanae`, which makes it one of the rows of KI-36. And `NCBI_ID` `2856.0`, which
+the synonyms `ceratoneis closterium` and `cylindrotheca closterium` shared, is on no row: it
+was emptied on row 263 (`syke_ifcb_2022/Ceratoneis_closterium`), with `BOLD_ID` `74458.0`
+and `ecotaxa_ID` `711`, and row 501 (`medplanktonset/Cylindrotheca_closterium-like`) became
+the label `cylindrotheca_closterium_like`, with no lineage and no identifier.
+
+**What is left: ten identifiers that still sit on two labels each.**
+
+- Nine belong to three *association labels*: labels that name two organisms found together
+  rather than one taxon, and that carry the lineage and identifiers of one of the two.
+  `chaetoceros inter. calothrix` carries those of the diatom genus `chaetoceros` (`Q1761179`,
+  `148985.0`, `49237.0`), `chaetoceros inter ciliate` those of `ciliophora` (`Q106345`, `11.0`,
+  `5878.0`), and `climacodium crocosphaera` those of the diatom genus `climacodium`
+  (`Q25366289`, `196803.0`, `2022333.0`). The third label shared its identifiers before the
+  curation; the first two had none, and the curation entered them. `KNOWN_ISSUES.md` records
+  the three as an item of **KI-37**.
+- The tenth is `BOLD_ID` `20.0`, on `arthropoda` (15 rows) and `hexapoda` (2 rows), the two
+  labels it was on before the curation. None of those 17 rows was in the reviewed
+  spreadsheet: **KI-34**.
+
+The entry's last sentence, that no taxon carries two IDs in any column, still holds for
+`wikidata_ID`, `aphia_ID`, `NCBI_ID` and `BOLD_ID`, and more strictly than before: no label is
+filled on some of its rows and empty on others, where six labels were in each of the four
+columns. It no longer holds for `ecotaxa_ID`, in which 43 labels now carry more than one
+value: **KI-35**.
+
+**Guard.**
+`tests/test_taxonomy_known_issues.py::test_ki13_no_id_shared_by_two_labels_beyond_the_residue`
+keeps the entry closed: `418941.0` must be on no row, and the identifiers that sit on two
+labels must be exactly the ten above, so an eleventh turns the suite red.
+`test_forward_id_mapping_is_clean` guards the last sentence in the four columns where it
+holds, and `test_ki35_ecotaxa_id_mixes_two_id_spaces` pins `ecotaxa_ID`.
 
 ## KI-17 — Two `dataset_import` configs named classes that do not exist
 
@@ -320,5 +650,8 @@ second bullet. Both sources now load, with their upstream split boundary still d
 ---
 
 *KI-11 resolved 2026-07-13. KI-17..KI-23 resolved 2026-08-01 during the `pz_planktonzilla`
-consolidation. KI-25 resolved 2026-08-04. Archived here 2026-08-04, from a full re-audit of
-every entry against the code as it stands.*
+consolidation. KI-25 resolved 2026-08-04. Those nine were archived here 2026-08-04, from a
+full re-audit of every entry against the code as it stands. KI-8, KI-9, KI-10 and KI-13 were
+resolved by the team's manual curation of 2026-12-12 (KI-33) and archived here the same day,
+from a re-measurement of every row they name on the table before the curation and on the
+table after it.*

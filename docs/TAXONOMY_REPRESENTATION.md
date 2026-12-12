@@ -5,6 +5,90 @@ table that maps every source dataset's class directory onto the shared planktonz
 document changes the CSV, the published dataset, or any code; it is the case for a change, the evidence behind it,
 and a recommended design with a migration plan.*
 
+> **Update 2026-12-12: the taxonomy table has since been curated by hand.** The project's taxonomists corrected
+> the table in a spreadsheet, and their corrections were applied to the repository's `planktonzilla_taxonomy.csv`
+> on 2026-12-12: the team's manual curation of 2026-12-12 (KI-33), recorded in
+> [`KNOWN_ISSUES.md`](../planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md). Every measurement of the
+> report describes the file as it was before that (sha256 `95de6c49…`, still in the git history). The curated file
+> (sha256 `a3849a72…`) has the same 2,358 rows, 19 columns, row order and serialisation, and differs in 5,545
+> cells on 1,953 rows. The published dataset and the released models were not touched: they still carry the
+> taxonomy measured here. The report is left as written. Where a passage states as a present fact something that
+> no longer holds and that a reader could act on, a note headed **Update 2026-12-12.** is placed next to it.
+>
+> The headline figures of §1 that changed, each measured the same way on both files:
+>
+> | Figure in §1 | Before the curation (this report) | After the curation |
+> | --- | --- | --- |
+> | Distinct rank-path nodes | 1,297 | 1,243 |
+> | Living rows by deepest populated rank | 7→472, 6→599, 5→224, 4→238, 3→240, 2→160, 1→35, 0→45 | 7→448, 6→567, 5→223, 4→229, 3→214, 2→195, 1→25, 0→119 |
+> | Rows that leave a rank blank above a populated one (rank gaps) | 0 | 49, on 23 labels (KI-36) |
+> | Distinct `proposed_label` values | 907 | 945 |
+> | Labels used by two or more sources, and the rows they cover | 319 labels, 1,735 rows (74 %) | 329 labels, 1,709 rows (72 %) |
+> | `root_class`: living / detritus / artefact / inert | 2,013 / 165 / 158 / 22 | 2,020 / 165 / 151 / 22 |
+> | Terms in the `qualifier` vocabulary | 14 | 20 |
+> | `ecotaxa_ID` cells holding a `;`-joined list | 598 | 106 |
+> | Id spaces in `ecotaxa_ID` | one, a legacy crosswalk (1,523 filled cells, every value but one below 1,000) | two: EcoTaxa's current taxon numbering on 472 rows (five of them hold a WoRMS id instead), the legacy crosswalk on 127 (KI-35) |
+>
+> The other figures of that table still hold: 21 sources, every `Raw_Labels` count, one lineage per
+> `proposed_label`, `living` ⇔ `root_class == living`, and the `X.0` form of the three numeric ids.
+>
+> **What the curation confirms.** One decision still has to be written once per row (§2.1): moving the comb
+> jellies from the diatom genus to the phylum *Ctenophora* rewrote all 12 rows that carried the label, withdrawing
+> one BOLD id from `copepoda` blanked 39 cells, and the curation as a whole rewrote 1,953 of the 2,358 data lines.
+> Edits still reach only part of a taxon's rows (§2.1): the spreadsheet held 2,006 rows, all of them living, and
+> 132 of the 352 rows it did not hold share a label with rows it did. The merge therefore needed a rule the format
+> cannot state, that lineage and the four authority ids follow the label onto those rows; the rule changed 32 of
+> them, and without it `ctenophora` would have two lineages and 13 labels two sets of ids. Another 85 of the 352
+> rows keep a label that every reviewed row left: 15 rows, 14 of them parts of organisms, are still `arthropoda`
+> where the 20 reviewed rows of that label became `crustacea`, and nothing in the spreadsheet says whether they
+> should follow (KI-34). Vocabularies and guards still sit outside the data (§2.5, §8): the taxonomists needed six
+> new `qualifier` terms, for which `constants.QUALIFIERS` had to be widened in code; the authority snapshot, keyed
+> to the whole-file sha256, had to be harvested again; and 16 of the 20 waivers of §2.5 lapsed on their own, as
+> value-keyed waivers should, because the values they covered changed. And the columns still cannot hold what a
+> curator means (requirements S2, S5, S7 and S8 of §4): 1,243 BOLD ids were blanked with nowhere to say why, the
+> new EcoTaxa ids share a column with the legacy crosswalk, and 119 living rows now have no lineage at all (45
+> before), 28 of their 69 labels being `like` or `cf.` names such as `copepoda_like` and
+> `asterionellopsis cf. glacialis`, for which seven rank columns offer only blanks.
+>
+> **Which premises changed.** The report treats the table and the dataset published from it as one frozen
+> thing. They are now two. The published dataset and the released models are still frozen; the table in the
+> repository is curated by hand, and its base was deliberately re-baselined: the curation changed 1,249 of the
+> 1,485 rows behind v1.0 and 704 of the 873 rows of the six pending sources. §3 therefore describes the
+> pre-curation file and the artifacts published from it, and requirement M1 of §4, lossless reproduction of the
+> legacy file, has two targets: the curated table, which is what a build now reads, and the pre-curation file,
+> which holds the rows v1.0 was published from. The small legacy layer of §7.2 and §8 (13 id overrides, five
+> concept pins) was sized to regenerate the pre-curation file from a store built on it; the curated table
+> differs from that file in 3,614 cells of the 16 published columns on those 1,249 rows. Ids are no longer all
+> properties of the label: the four authority ids are, now without exception, but on the curated rows
+> `ecotaxa_ID` identifies the EcoTaxa category of one source class (458 of the 464 curated Tara Pacific rows
+> carry the id that `planktonzilla/dataset_import/tara_pacific_classes.tsv` records for their class; the value
+> 840627, on five rows, is those rows' `aphia_ID` and not an EcoTaxa taxon id, see KI-35), and the legacy
+> values survive only on rows the review did not cover. The column therefore differs between rows of the same
+> label on 178 labels: 43 carry two or more different ids, the other 135 an id on some rows and none on the
+> rest. "Zero rank gaps" no longer holds, and each of the 49 gaps is a rank at which WoRMS, as harvested in the
+> committed authority snapshot, has no name or only an *incertae sedis* placeholder; 39 are the Order above
+> family `chaetocerotaceae`, a slot the superorder `chaetocerotanae` used to fill. Whether each gap stays is
+> for the taxonomists to say (KI-36), but a no-gap rule, which is how requirement M6's "a rank without its
+> ancestors" reads on seven slots, would today reject rows that follow WoRMS. Finally, the three modules that
+> write their own block of the table (§1) are now the record of how those blocks were first drafted, not their
+> source: the curation changed 189 of the 229 FREPJ rows and 478 of the 600 Tara Pacific rows, and the modules
+> are kept but not re-run against the table. The curation itself was applied with a new tool,
+> `utils/apply_taxonomy_curation.py`: a dry run by default, with a cell-level change log on request, as
+> requirement M5 asks, and one more module that parses and rewrites the file on its own.
+>
+> **Which numbers are no longer current.** Every count of rows, labels, ids, findings and waivers in §§1–5, and
+> each repeat of one in §§6–10, measures the pre-curation file. Those most likely to be reused, with their value
+> on the curated table: id overrides in the §5 split, 416 instead of 13; the training-label vocabulary, 820 names
+> over the 21 sources and 566 over the 15 published ones instead of 850 and 599; `(label, root_class, qualifier)`
+> class concepts, 1,057 instead of 999; `Raw_Labels` disagreements (KI-31), 7 instead of 20; authority ERROR
+> findings, 18 instead of the 59 waived, with one coarse-id finding left of 270 and 1,137 expected NCBI-vs-WoRMS
+> differences instead of 1,335; blank cells per authority id column, 399–1,733 instead of 369–500; taxa with two
+> parents, three instead of four. Not affected: every figure about the `Raw_Labels` strings themselves, the
+> sources and the shape of the file; the image counts, which describe the published dataset; and §7, which records
+> experiments run on the pre-curation file. The `path:line` citations into code were not re-checked for this
+> update; the tests that pin the table and some of the cited modules were edited with the curation, so several of
+> the cited lines have moved.
+
 Method, in one paragraph. The committed CSV and every code path that reads or writes it were audited from five
 independent angles (data model, curation workflow, consumers and migration surface, scientific taxonomy, ML
 labels and downstream artifacts), producing 53 findings. Four external surveys covered biodiversity data
@@ -37,6 +121,12 @@ wikidata_ID, aphia_ID, NCBI_ID, BOLD_ID, ecotaxa_ID
 | `proposed_label` | the harmonised class name | 907 distinct; each has exactly one lineage; 319 are used by two or more sources and cover 1,735 rows (74 %) |
 | `plankton`, `living`, `root_class`, `qualifier` | what kind of object the image shows and whether it counts as plankton | `root_class` ∈ living 2,013 / detritus 165 / artefact 158 / inert 22; `living` ⇔ `root_class == living` with zero exceptions; 14-term `qualifier` vocabulary |
 | five `*_ID` columns | crosswalks to Wikidata, WoRMS, NCBI, BOLD and a legacy EcoTaxa id space | the three numeric ids are float-serialised in every non-empty cell (`135336.0`); `ecotaxa_ID` holds `;`-joined lists in 598 cells |
+
+> **Update 2026-12-12.** Three statements of this table no longer hold: 49 rows (23 labels) now leave a rank blank
+> above a populated one (KI-36); the `qualifier` vocabulary has 20 terms; and `ecotaxa_ID` holds two id spaces,
+> values in EcoTaxa's current taxon numbering on 472 rows (five of them hold a WoRMS id instead) and the legacy
+> crosswalk on 127, with `;`-joined lists in 106 cells (KI-35). Several of its counts changed as well: the update
+> at the top of this report lists every figure of the table that changed.
 
 The single reader of record is `generate_planktonzilla.build_taxonomy_lookup`
 (`planktonzilla/planktonzilla_dataset/generate_planktonzilla.py:154-172`, over the cached implementation
@@ -82,6 +172,11 @@ the dependency *does* break: 10 labels (97 rows, all FREPJ) carry a different id
 other sources, because ids were blanked per row instead of per taxon (commit 7262085). A normalised model makes
 that state unrepresentable; the frozen artifact, however, has to keep reproducing it (§4).
 
+> **Update 2026-12-12.** The FREPJ divergence is gone: in the four authority id columns every label now has one
+> value on all of its rows, and FREPJ is not in the published dataset, so no frozen artifact reproduces the old
+> state. The dependency now breaks in `ecotaxa_ID` instead, on 178 labels, chiefly because the ids the curation
+> wrote there identify the EcoTaxa category of one source class, not the label (§5 has the numbers).
+
 ### 2.2 Three different things share one row
 
 The row fuses *which organism* (the taxon), *what the image shows* (a whole organism, a part, an egg, a
@@ -118,6 +213,11 @@ There is no identifier for a taxon other than its lowercase name. Consequences, 
   flat row cannot say which system it follows, so contradictions are indistinguishable from errors, and 1,335
   expected NCBI-vs-WoRMS differences have to be waived to keep the authority check green.
 
+> **Update 2026-12-12.** Not all of this is still present in the repository table: the curation corrected the
+> three homonyms, the `Heterocapsa_triquetra` split and the four KI-8 rows, which the published dataset still
+> carries. The `tripos` / `neoceratium` split remains (56 rows against 11), as do three taxa with two parents
+> (`arcellinida`, `daphniidae`, `chydoridae`).
+
 ### 2.4 Seven fixed rank columns lose precision
 
 Subphylum *Crustacea* (31 rows across 12 sources) collapses to *Arthropoda*; *Rhizaria*, *Retaria* and *SAR*
@@ -128,6 +228,11 @@ curated labels are not the deepest node of their own lineage and 10 training-lab
 finer labels (`animalia arthropoda malacostraca decapoda` ← *decapoda*, *brachyura*, *achelata*). The training
 vocabulary built from these columns has 849 non-empty class strings, 850 once §2.6's empty-string class is
 counted, where the curated table has 861 concepts.
+
+> **Update 2026-12-12.** "The curated table" in this paragraph is the pre-curation file. On the table as curated
+> on 2026-12-12, 32 labels are not the deepest node of their own lineage, 20 training-label strings merge 43
+> labels between them (10 strings merged 22), and the vocabulary has 819 non-empty class strings, 820 with the
+> empty-string class, where the table has 842 `plankton=True` labels with a lineage.
 
 ### 2.5 The process, not the format, provides the safety
 
@@ -151,6 +256,12 @@ three departures now compares all seven ranks and sees seven. The authority snap
 the whole CSV, so correcting a spelling that involves no id forces a network re-harvest
 and an 86,618-line JSON diff in the same PR.
 
+> **Update 2026-12-12.** The first 1,486 lines did not stay frozen: the curation rewrote 1,249 of those 1,485 rows
+> in place, so their sha256 is not the one pinned when this was written, and they are no longer sorted (111
+> adjacent pairs of rows are out of `proposed_label` order). It also changed 189 of the 229 FREPJ rows and 478 of
+> the 600 Tara Pacific rows, so those blocks are no longer what their builders wrote and the provenance reports
+> describe a first draft.
+
 The horizontal ledger PR #35 landed shows the alternative already working in this repository, and is worth
 copying rather than replacing. Its twenty adjudications are keyed by a hash of the finding's own values,
 `sha256(check|raw_label|labels)` (`utils/verify_label_consistency.py:106-115`), explicitly not by row count or
@@ -168,9 +279,22 @@ class at index 0; four are in v1.0 (516 images) and the fifth is in the pending 
 stage and morphology (87,031 images with a non-`full_body` qualifier) never reach the caption. The Sankey,
 the training label and the caption are three separate code-defined derivations of the same seven columns.
 
+> **Update 2026-12-12.** The released models keep their 599-name vocabulary, but the table no longer projects to
+> it: the same rule now gives 566 names over the 15 published sources, 528 of them among the 599, and 820 over all
+> 21. The empty-string class would collect 106 `plankton=True` rows that have no Kingdom (89 of them in the
+> published sources) instead of five.
+
 ---
 
 ## 3. What has to survive: the frozen contract
+
+> **Update 2026-12-12.** This section now describes the pre-curation file and the artifacts published from it: the
+> repository table was deliberately re-baselined by the curation (1,249 of the 1,485 rows behind v1.0 changed), so
+> "today's column values" below are those of the pre-curation file (sha256 `95de6c49…`, in the git history). In
+> the repository table the defects recorded as KI-8, KI-9, KI-10 and KI-13, the Harpacticoida / Creseidae /
+> Cladocera mislabels and the *Ctenophora* homonym are corrected, the 13 FREPJ rows no longer diverge from their
+> label's ids, and KI-31 is down from 20 findings to 7; the published dataset still carries the uncorrected values
+> of its 15 sources.
 
 `planktonzilla-17M` v1.0, the paper and the four released models are pinned to today's column values, defects
 included, under the repository's zero-behavioural-drift rule (KNOWN_ISSUES KI-8, KI-9, KI-10, KI-12 and KI-13
@@ -206,6 +330,10 @@ taxa (WoRMS is marine); the legacy `ecotaxa_ID` space that no longer resolves ag
 it); the lookup's duplicate-key last-wins and missing-key all-`None` behaviour (guard at the store, not in the
 mapper); test fixtures that fabricate 18-column CSVs with capitalised ranks and `root_class: zoo` (the loader
 must keep accepting them).
+
+> **Update 2026-12-12.** One of these conventions was overtaken. On the rows it reviewed, the curation blanked the
+> legacy `ecotaxa_ID` values and wrote values in EcoTaxa's current taxon numbering on 472 of them (on five, a
+> WoRMS id instead), so the legacy crosswalk survives only on 127 rows the review did not cover (KI-35).
 
 ---
 
@@ -310,6 +438,13 @@ all-blank while 3–14 other sources carry the full id set, four where only `eco
 for FREPJ by design). The implied tree has 1,297 nodes (Kingdom 5, Phylum 30, Class 65, Order 164, Family 288,
 Genus 381, Species 364); 230 concept lineages are also ancestors of other concepts, so "class = leaf" is false
 and internal nodes must be labelled.
+
+> **Update 2026-12-12.** Re-run on the curated table, the split is still byte-identical (945 concepts, 2,358
+> mappings), but it needs 416 id-override rows instead of 13, and every one differs in `ecotaxa_ID` only. For 60
+> labels the most frequent id set is not unique, so which rows are the overrides depends on the set the concept
+> takes. With the first in file order, the choice that makes all 13 rows above FREPJ rows, none of the 416 is
+> FREPJ, 358 are Tara Pacific rows, and the three tables total 295 KB against 350 KB. The implied tree has 1,243
+> nodes, and 222 concept lineages are ancestors of other concepts.
 
 So the question is not *whether* the table can be normalised without loss, but which container, schema and
 tooling the normalised form should use.
@@ -613,6 +748,13 @@ planktonzilla/planktonzilla_dataset/planktonzilla_taxonomy.csv   GENERATED until
 .gitattributes                 merge=union on taxon.tsv, identifier.tsv, merged.tsv; eol=lf on *.tsv
 ```
 
+> **Update 2026-12-12.** The counts in this layout are pre-curation: the table now has 20 `qualifier` terms, 7
+> `Raw_Labels` disagreements and 18 authority ERROR findings to waive (not 20 and 59), and its `ecotaxa_ID` column
+> mixes the two id spaces this design keeps apart as `ecotaxa_legacy` and `ecotaxa` (KI-35). A store with one id
+> set per concept reproduces the curated table only with 416 `ecotaxa_ID` overrides, and `release/v1.0/` as sized
+> here (13 id rows, five concept pins) reproduces the published values only if it is generated from the
+> pre-curation file.
+
 Why this and not the alternatives, in one line each. TSV/CSV is the only container that is line-diffable,
 spreadsheet-editable and read natively by polars, HF `datasets` and DuckDB; design C's YAML is eight times the
 lines with no table view, and design E's SQL model is invisible in git — E tied for the highest score and was
@@ -704,6 +846,16 @@ figures are the panel's own; the refuters judged every estimate a floor (a 1,019
 resolver are being replaced, and that builder gained 82 lines of rule table during this report's own review),
 so treat the total as four to six weeks of one engineer.
 
+> **Update 2026-12-12.** "The committed CSV" in the steps below is now the curated table, which no longer
+> reproduces the values v1.0 published: its label vocabulary is 820 / 566 names, not 850 / 599, so the gate on the
+> published values and the `v1.0_taxpath` snapshot of step 6 have to be generated from the pre-curation file
+> (sha256 `95de6c49…`, in the git history). The other counts are pre-curation too: step 2 has 18 authority ERROR
+> findings and 7 `Raw_Labels` disagreements to carry over, not 59 and 20, and one coarse-id finding left of the
+> 270; and the FREPJ and Tara Pacific blocks, which steps 4 and 5 treat as builder output, have since been changed
+> by the curation on 189 of their 229 and 478 of their 600 rows, so the existing reports explain a first draft
+> only. The Tara Pacific "rebuild equals committed block" test that step 4 re-expresses was retired with the
+> curation, because the committed block is no longer what the builder produces.
+
 1. **Golden gate and one-shot migration (≈4 days).** Write the id-preserving migration script, generate the
    package from the committed CSV, and land the loader, model and legacy renderer with tests that assert:
    rendered bytes equal the committed CSV; the first 1,486 lines equal the sha pin; the 16-column lookup built
@@ -745,6 +897,13 @@ row, run `release`, and the diff shows exactly the published rows that move.
 ## 10. Decisions for the maintainers
 
 Each with the default the recommendation assumes.
+
+> **Update 2026-12-12.** Decisions 2 and 3 are overtaken for the repository table: the curation corrected the
+> *Ctenophora* homonym, the Harpacticoida / Creseidae labels (their Tara Pacific copies included) and the KI-10
+> fish-egg rows there, without a data release, so publishing the corrections is the decision that remains. The
+> figures in decisions 8 and 9 are pre-curation: the rank-string rule now gives 819 classes plus an empty-string
+> class that absorbs 66 labels, against 842 `plankton=True` labels with a lineage (`achelata` and `gammaridea` are
+> no longer labels), and three parent conflicts remain, each a single FREPJ row against the rest (KI-37).
 
 1. **Id style**: opaque numbered CURIE with a display-name column (default) vs readable slug.
 2. **Frozen-defect policy**: keep the pin layer until a golden diff against the Hub artefact exists (default),

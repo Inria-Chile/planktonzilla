@@ -102,8 +102,8 @@ NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 # client and gives a contact point. https://w.wiki/4wJS
 USER_AGENT = "planktonzilla-taxonomy-verifier/1.0 (+https://github.com/Inria-Chile/planktonzilla)"
 
-# Politeness. WoRMS is a single-record REST service with no batch endpoint, so the 746 distinct
-# AphiaIDs cost two requests each; a small thread pool keeps that to a few minutes without
+# Politeness. WoRMS is a single-record REST service with no batch endpoint, so the several hundred
+# distinct AphiaIDs cost two requests each; a small thread pool keeps that to a few minutes without
 # hammering the host. Wikidata and NCBI both batch, so they need no concurrency at all.
 WORMS_WORKERS = 4
 WORMS_MAX_RETRIES = 4
@@ -1331,9 +1331,9 @@ def crosscheck(rows: list[dict], snapshot: dict, authorities: tuple[str, ...] = 
 def load_waivers(path: Path = DEFAULT_WAIVERS_PATH) -> dict[str, dict]:
     """Load the waiver file keyed by ``finding_id``.
 
-    A waiver records a finding that has been reviewed and accepted — most of them because the
-    published table is frozen under the zero-behavioural-drift rule, so a real defect is
-    documented rather than corrected.
+    A waiver records a finding that has been reviewed and adjudicated, with its category and
+    reason: a difference between registers that is not an error of the table, a label that is
+    not a taxon, or a defect that stands, on record, until the taxonomists correct the table.
 
     Args:
         path: Waiver JSON file. A missing file means "no waivers".

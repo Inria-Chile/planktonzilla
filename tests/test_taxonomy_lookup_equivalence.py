@@ -89,7 +89,7 @@ def test_polars_reader_reproduces_the_deleted_pandas_reader_on_the_real_csv():
     """The surviving reader is byte-equivalent to the deleted one on the shipped CSV.
 
     This is the zero-drift evidence for removing pandas from the re-sync path: over
-    all 2358 rows (1485 frozen + 229 appended frepj + 44 appended daplankton + 600
+    all 2358 rows (1485 base + 229 appended frepj + 44 appended daplankton + 600
     appended tara_pacific) and all
     16 synced columns, keys, values AND Python types match.
     """

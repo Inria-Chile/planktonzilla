@@ -3,6 +3,54 @@
 
 resolve_frepj_ids.py
 ====================
+STATUS, 2026-12-12 — A RECORD OF HOW THE IDS WERE DRAFTED, NOT A STEP TO RE-RUN.
+
+The external IDs this module drafted for the 229 ``frepj`` rows on 2026-07-10 were revised
+by hand in the team's manual curation of 2026-12-12 (KI-33). The curation changed 189 of
+the 229 rows, 170 of them in the four ID columns this module filled (422 cells). The
+committed ``planktonzilla_taxonomy.csv`` is the source of truth. The module is kept, with
+its behaviour unchanged, as the record of how the IDs were first derived, and
+``FREPJ_DRAFTED_IDS.md`` as the record of what it derived. Nothing in the pipeline calls
+it; only ``tests/test_frepj_id_resolution.py`` imports it, and that test feeds it in-memory
+rows and a temporary file.
+
+* NEVER run ``--backfill``, and never call :func:`backfill_csv` on the committed CSV with
+  the committed summary. It writes the drafted IDs of ``FREPJ_DRAFTED_IDS.md`` back over
+  the curated ones. Measured on a copy of the committed table on 2026-12-12, 422 cells on
+  170 rows return to their values of before the curation (120 ``BOLD_ID``, 118
+  ``aphia_ID``, 94 ``wikidata_ID``, 90 ``NCBI_ID``). The mode needs no network, has no
+  option that redirects it (:data:`CSV_PATH` is fixed) and logs "Backfilled 229 frepj rows"
+  whatever it changed. It leaves every other byte of the file alone, so the byte pin of
+  the lines above the block in ``tests/test_frepj_taxonomy_coverage.py`` stays green; the
+  whole-file digest that ``tests/test_taxonomy_authority_crosschecks.py`` checks is what
+  turns red. If it has been run by mistake, restore the table from git.
+* Do not run the default mode or ``--finalize`` either. Neither writes the table, but both
+  rewrite ``FREPJ_DRAFTED_IDS.md`` (:data:`SUMMARY_PATH` is fixed too). That would replace
+  the record of the draft, drop the status note the file now carries, and leave a mapping
+  for ``--backfill`` to apply. The default mode would also compute its overlap from the
+  curated rows of the other sources. Both modes need the network.
+* To read the drafted IDs, call :func:`parse_summary`. It reads the machine-readable block
+  of ``FREPJ_DRAFTED_IDS.md`` and writes nothing. That block equals the four ID columns of
+  the ``frepj`` rows as they stood before the curation, row for row.
+
+Everything below this note describes the draft, and the IDs it calls "verified", "DRAFT"
+or "shipping" are those of 2026-07. Measured against the committed block on 2026-12-12, by
+the provenance that ``FREPJ_DRAFTED_IDS.md`` records for each row:
+
+* ``reused`` (74 rows, the overlap path). 72 took the IDs of a GENUS row of another
+  source, and 56 of those 72 are species rows. None of the 56 carries an ID of its genus
+  any more: 54 have IDs of their own and two are blank in all four columns. Ten of the 16
+  genus rows changed, eight of them only by losing their ``BOLD_ID``. The two rows that
+  matched a species row are unchanged.
+* ``draft:wikidata`` (134 rows). 84 changed, 41 of them only by losing their ``BOLD_ID``.
+* ``blanked`` (21 rows). 20 now carry at least one ID.
+
+Six rows of the block are blank in all four columns, against 21 in the draft.
+
+What follows is the module's description as it was written for the draft, apart from the
+second half of the overlap paragraph and the sentence that introduces the three entry
+modes.
+
 One-time CURATION that fills the four external-ID columns
 (``wikidata_ID`` / ``aphia_ID`` / ``NCBI_ID`` / ``BOLD_ID``) for the 229 ``frepj``
 rows appended to ``planktonzilla_taxonomy.csv`` by Plan 18-01 (TAX-02).
@@ -12,8 +60,12 @@ Two resolution paths:
 Overlap (network-free):
     A ``frepj`` taxon whose species-binomial or Genus already exists in a
     non-``frepj`` row REUSES that row's verified IDs VERBATIM (byte-identical,
-    keeping the ``.0`` float format). These cross the no trust boundary — they are
-    trusted in-repo values already published on HuggingFace Hub.
+    keeping the ``.0`` float format). When the IDs were drafted these crossed no
+    trust boundary: they were in-repo values already published on HuggingFace Hub.
+    Nothing has changed what is published there. The table in the repository has
+    changed: the curation rewrote at least one of these four IDs on 924 of the
+    1,485 rows of the sources that precede ``frepj``, so an ID read from the table
+    today is a hand-curated value and may differ from the published one.
 
 Draft (network, one-time):
     The remaining new-to-FREPJ taxa are DRAFT-resolved by re-running the existing
@@ -41,7 +93,9 @@ Finalization (``--finalize``, network — needs NCBI_EMAIL):
 
 This module is a CURATION script, exactly like the Phase-15 download and Phase-17
 crosswalk — the committed tests stay network-free. Three entry modes keep the
-network steps and the CSV write separate and auditable:
+network steps and the CSV write separate and auditable. They are listed as they
+were run for the draft; none is to be run against the committed files now (see the
+status note at the top):
 
     # Resolve + write the drafted-ID summary (Wikidata network; no CSV write):
     python -m planktonzilla.planktonzilla_dataset.utils.resolve_frepj_ids
@@ -145,11 +199,13 @@ def _register_existing(index: dict, key, ids: tuple[str, ...], source: str) -> N
     """Record an existing (verified) id set for reuse, failing LOUD on a conflict.
 
     WR-02: two sources that disagree on the IDs for the same species/genus key must
-    not be silently tie-broken by insertion order. The first-seen set is kept (it is
-    a trusted, already-published value), but any DIFFERENT later set is logged as a
-    loud warning so the conflict surfaces at the 18-03 checkpoint instead of being
-    swallowed. No current overlap key triggers this; it guards the next import that
-    shares a genus with FREPJ.
+    not be silently tie-broken by insertion order. The first-seen set is kept (when
+    this was written it was a trusted, already-published value; since the team's
+    manual curation of 2026-12-12, KI-33, it is a hand-curated one), but any DIFFERENT
+    later set is logged as a loud warning so the conflict surfaces at the 18-03
+    checkpoint instead of being swallowed. No current overlap key triggers this, in
+    the curated table either; it guards the next import that shares a genus with
+    FREPJ.
     """
     prev = index.get(key)
     if prev is None:
@@ -873,10 +929,18 @@ def parse_summary() -> dict:
 def backfill_csv(csv_path: Path, mapping: dict) -> int:
     """Fill the four ID cells of every frepj row from ``mapping`` (idempotent).
 
+    DO NOT CALL THIS ON THE COMMITTED TABLE WITH THE COMMITTED SUMMARY: it would write
+    the drafted IDs back over the curated ones on 170 rows (see the status note in the
+    module docstring).
+
     Edits ONLY lines beginning ``frepj,`` and, within them, ONLY the last-but-one
     through last-but-four fields (wikidata/aphia/NCBI/BOLD). ``ecotaxa_ID`` (the
-    final field) and all non-frepj lines stay byte-identical, so the append-only
-    sha256 of the first 1486 lines is preserved. Re-running is a no-op.
+    final field) and all non-frepj lines stay byte-identical, so the sha256 of the
+    first 1486 lines that ``tests/test_frepj_taxonomy_coverage.py`` pins is preserved.
+    When this was written that digest pinned an append-only base. Since the team's
+    manual curation of 2026-12-12 (KI-33) it pins the curated base, and by
+    construction it cannot see what this function does to the frepj block.
+    Re-running with the same mapping is a no-op.
 
     Returns:
         The number of frepj rows rewritten.
@@ -1003,7 +1067,12 @@ def finalize() -> tuple[list[str], list[str], dict[str, str]]:
 
 
 def main() -> None:
-    """CLI: resolve (default) | --finalize (COX + blank) | --backfill (CSV write)."""
+    """CLI: resolve (default) | --finalize (COX + blank) | --backfill (CSV write).
+
+    This is how the IDs were drafted on 2026-07-10. None of the three modes is to be run
+    now: each writes a committed file at a fixed path, and the status note in the module
+    docstring says what it would overwrite.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()

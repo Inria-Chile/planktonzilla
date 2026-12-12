@@ -35,6 +35,10 @@ EXTRA_COLS = ("proposed_label", "plankton", "root_class", "qualifier")
 # generation pipeline never validates against this set (it only casts the column to
 # string), so this constant does not affect generated output. Conformance of the CSV
 # to this vocabulary is pinned by ``tests/test_taxonomy_known_issues.py`` (KI-11).
+#
+# The last six terms (``juvenile`` .. ``poor_focus``) were introduced by the team's manual
+# curation of the table on 2026-12-12 (KI-33): life stage, colony form and image quality
+# that the earlier vocabulary folded into ``full_body``.
 QUALIFIERS = (
     "full_body",
     "larvae",
@@ -50,6 +54,12 @@ QUALIFIERS = (
     "part_carapace",
     "part_skin",
     "part_trunk",
+    "juvenile",
+    "brooding",
+    "resting_stage",
+    "chain",
+    "colony",
+    "poor_focus",
 )
 
 # External-database ID columns, grouped by how the CSV stores them.
