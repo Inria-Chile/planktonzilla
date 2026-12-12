@@ -833,6 +833,435 @@ rows it touches at the next re-sync (KI-33).
 
 ---
 
+## KI-33 — the team's manual curation of 2026-12-12: 2,006 of the 2,358 rows reviewed by hand
+
+**Where:** `planktonzilla_taxonomy.csv`, 1,953 of whose 2,358 rows changed;
+`utils/apply_taxonomy_curation.py` (console script `pz_apply_curation`), the tool that applied
+the curation, tested by `tests/test_apply_taxonomy_curation.py`; the README section *Curating the
+taxonomy table*, which lists the steps that follow a curation.
+
+**Change (2026-12-12, decision of the project team).** The project's taxonomists reviewed the
+table as a spreadsheet and handed back a corrected copy, the *curation sheet*. It holds 2,006 rows,
+every one of them living, from all 21 datasets, in 20 columns: the table's 19 and an `instrument`
+column. Its values were applied as they stand, with nothing guessed, by four rules. The tool's
+module docstring states them and is the authoritative version; in short:
+
+- a sheet row replaces the table row with the same `(Dataset, Raw_Labels)` key, every cell taken
+  from the sheet, except that `Raw_Labels` keeps the table's bytes (it is the class-directory name
+  the build joins on) and a no-break space in the sheet's key matches a plain space;
+- a table row that the sheet does not contain keeps its row-level cells: the key,
+  `proposed_label`, `plankton`, `living`, `root_class`, `qualifier` and `ecotaxa_ID`;
+- the lineage (`Kingdom` to `Species`) and the four authority identifiers belong to the
+  `proposed_label`, not to the row, so a row outside the sheet whose label the sheet contains
+  takes the sheet's lineage and identifiers for that label, blanks included;
+- a column that only the sheet has is reported and not written.
+
+The tool refuses a sheet it would have to guess at (a duplicate key, a key the table does not
+have, a missing table column, a row without a label, a flag or a `root_class`, a label given two
+lineages or two sets of identifiers, among other things), and it never adds, drops or reorders a
+row. It writes the table's own serialisation, so a row that no rule changes keeps its bytes
+(KI-12).
+
+**To repeat it.** `uv run pz_apply_curation SHEET` is a dry run that reports what the sheet would
+change; `--changes log.tsv` also writes the cell-level change log, and `--write` rewrites the
+table in place. `SHEET` is a UTF-8 CSV export of the sheet, which needs nothing extra, or the
+`.xlsx` workbook itself, which needs `openpyxl` from the `dev` dependency group. The sheet is not
+in the repository. Applied to the table as it stood before (sha256 `95de6c49…`), it reproduces the
+committed table byte for byte (sha256 `a3849a72…`), and applying it a second time changes nothing.
+Without the sheet, `tests/test_apply_taxonomy_curation.py` checks the committed table from the
+other side: it is written in the tool's serialisation, and applying it to itself changes nothing.
+
+**What changed.** 5,545 cells on 1,953 rows. The sheet changed 5,478 cells on 1,921 of its rows
+(the other 85 were already identical); the label rule changed 67 cells on 32 rows outside it. By
+block, 1,249 of the 1,485 base rows changed, 189 of the 229 `frepj` rows, 37 of the 44
+`daplankton` rows and 478 of the 600 Tara Pacific rows. By column: `ecotaxa_ID` 1,528 cells,
+`BOLD_ID` 1,278, `NCBI_ID` 563, `wikidata_ID` 488, `aphia_ID` 439, `proposed_label` 336, the seven
+rank columns 707 together, `qualifier` 138, `plankton` 54, `living` 7 and `root_class` 7.
+
+- **Flags.** Seven artefact rows became living: the `gelatinous` rows of `global_uvp5`,
+  `zoocamnet` and `tara_pacific_hsn` (from the bucket `other`), and four `flowcamnet` rows that are
+  now `other_living` (`ball_bearing_like`, `contrasted_blob`, `crumple sphere` and
+  `dinophyceae_shape`, from `shape`). That makes 2,020 living rows and 338 non-living (2,013 and 345
+  before); `root_class` reads living 2,020, detritus 165, artefact 151 and inert 22 (artefact 158
+  before) and still agrees with `living` on every row. 1,999 rows are `plankton=True` (1,957
+  before), and 21 living rows are `plankton=False` (56 before).
+- **Labels.** 945 distinct `proposed_label` values (907 before). The 1,622 distinct source labels
+  are unchanged.
+- **Identifiers.** Filled cells: `wikidata_ID` 1,923 (1,947 before), `aphia_ID` 1,959 (1,989),
+  `NCBI_ID` 1,730 (1,886), `BOLD_ID` 625 (1,858) and `ecotaxa_ID` 599 (1,523). The team removed
+  `BOLD_ID` from 1,216 of its rows and kept it on 528; the label rule removed it from 27 more.
+  `ecotaxa_ID` now mixes two id spaces (KI-35).
+- **Qualifiers.** Six new values — `juvenile` (19 rows), `chain` (19), `colony` (10), `brooding`
+  (4), `poor_focus` (3) and `resting_stage` (2) — were added to `constants.QUALIFIERS`, which now
+  holds 20.
+- **Resolved.** KI-8, KI-9, KI-10 and KI-13, now in `RESOLVED_ISSUES.md`; the `ctenophora` homonym
+  of KI-29; and 16 of the 20 label disagreements of KI-31.
+
+**Decisions the sheet did not make, and how they were taken.**
+
+- The `instrument` column is not written: the table has no such column. It names one instrument
+  per dataset — IFCB for `medplanktonset`, `syke_ifcb_2022` and `whoi`; FlowCAM for `flowcamnet`
+  and the Bongo and DeckNet deposits of Tara Pacific; ZooScan for `sykezooscan2024`, `zooscan` and
+  the HSN and Manta deposits; IFCB/CytoSense/FlowCAM for `daplankton`; and Intelligent microscope
+  (`frepj`), UVP5 (`global_uvp5`), UVP6 (`uvp6net`), ISIIS (`isiisnet`), ISIIS-2
+  (`planktonset1.0`), microCPICS/CPICS (`jedioceans`), Lensless microscope (`lensless`),
+  PlanktoScope (`planktoscope`), ZooCAM (`zoocamnet`) and DSPC (`zoolake`) — so it can be derived
+  from `Dataset` if the published schema ever wants it.
+- The label rule moved 32 rows outside the sheet along with the label they share with it, and it
+  carried removals as well as corrections: 28 of those rows lost an identifier (27 `BOLD_ID` and 4
+  `NCBI_ID` cells). Four of the 32 are the `ctenophora` rows the team did not review
+  (`planktoscope/part_Ctenophora`, `global_uvp5/tentacle<Ctenophora` and `part<Ctenophora` of the
+  HSN and Manta deposits), which moved with the ten reviewed ones from the diatom genus to the
+  comb-jelly phylum (KI-29).
+- `ecotaxa_ID` of the rows outside the sheet was kept, as the second rule says, so 106 `;`-lists
+  and 21 single ids from the legacy crosswalk remain beside the modern ids (KI-35).
+- The sheet's key for the `lensless` class `PARAMECIUM  BURSARIA` has a no-break space where the
+  table's key has the first of its two plain spaces. The tool matches the two, and the table keeps
+  its own bytes.
+- The 352 rows outside the sheet were not reviewed; what that leaves open is KI-34.
+
+**What was checked.** The authority snapshot was re-harvested on 2026-12-12 (818 WoRMS, 706 NCBI
+and 786 Wikidata identifiers, all resolved) and the findings regenerated: 1,530 findings, 18 ERROR,
+205 WARN and 1,307 INFO, against 2,331 (59, 718 and 1,554) on the snapshot of 2026-08-29.
+`AUTHORITY_WAIVERS.json` was re-adjudicated the same day and holds 18 waivers, one per ERROR,
+against 59 before. The label-consistency check finds 7 disagreements on 17 rows, against 20 on 80
+(KI-31), and `LABEL_CONSISTENCY_WAIVERS.json` was re-adjudicated with it. The values the tests pin
+on the table were re-measured and updated with the curation.
+
+**What was not done.** Nothing was re-synced, rebuilt or published. The datasets and models on
+HuggingFace Hub are still frozen and keep the pre-curation taxonomy. Because the golden-diff
+harness does not exist (caveat 1 at the top of this file), the curation re-baselined the values
+the tests pin without a diff against the published reference. A re-sync is step 4 of the README
+section: `uv run pz_planktonzilla base=hub sources=[]`, pushed to a new `push_revision`, and then
+the Sankey counts regenerated with
+`uv run pz_sankey --dataset-repo project-oceania/planktonzilla-17M --save-samples samples.json`,
+which reads the Hub repository's default branch and so returns curated labels only once that
+branch serves the re-synced data.
+
+What a re-sync would change, weighted by the committed `samples.json` (1,135 count entries and
+17,404,047 images of the 15 published sources): 1,953 rows change at least one of the 16 published
+columns (`living` is not one of them), and 441 rows their label or lineage. A count entry is keyed
+by dataset, label and `root_class` and can stand for several rows, so the share of images is a
+range: between 21.6% (3,760,648 images) and 29.5% (5,129,935) get at least one new published value
+— the lower bound counts the entries all of whose rows change, the upper one those with at least
+one — and between 3.8% (667,884) and 15.4% (2,686,677) a new label or lineage. Until the re-sync,
+`pz_sankey` run on the curated table skips 76 entries (302,182 images, 1.74%) with a warning,
+because no row has their label and `root_class` any more, and draws 61 more (272,638 images,
+1.57%) under their pre-curation label, with the lineage that label has in another dataset. On the
+pre-curation table it skips none.
+
+**Frozen-output risk: none (17M) / HIGH at re-sync.** Nothing published has changed. A re-sync
+changes the published labels, lineages, flags and identifiers of the rows above at once, and the
+golden-output diff meant to gate such a change does not exist yet; whether and when to re-sync is
+the maintainers' decision.
+
+*Recorded 2026-12-12 with the curation.*
+
+---
+
+## KI-34 — 352 rows the curation did not review; 85 still carry a label the reviewed rows left
+
+**Where:** the 352 rows of `planktonzilla_taxonomy.csv` that the curation sheet of KI-33 does not
+contain: 338 non-living rows, left out because the sheet held living rows only, and 14 rows that
+the table marks living. Pinned by `test_ki34_living_rows_the_curation_sheet_omits` and
+`test_ki34_labels_the_reviewed_rows_left_live_on_outside_the_sheet`.
+
+**Today:** these rows kept their row-level values, and they took a new lineage or new identifiers
+only where they share a label with the sheet: 132 of them do (25 labels), and 32 of those changed
+(KI-33). The other 220 carry labels the sheet does not have. Two things follow.
+
+*The 14 living rows nobody reviewed.* The sheet held every other living row.
+
+| row | `Dataset` / `Raw_Labels` | `proposed_label` | note |
+| --- | --- | --- | --- |
+| 86 | `uvp6net` / `dead<house` | `appendicularia` | `ecotaxa_ID` a legacy list (KI-35) |
+| 115 | `jedioceans` / `LClass_crus_doubt` | `arthropoda` | qualifier `like` |
+| 164 | `planktoscope` / `frustule` | `bacillariophyceae` | |
+| 618 | `global_uvp5` / `Echidnophaga` | `echidnophaga` | a flea genus (… > siphonaptera > pulicidae) |
+| 636 | `global_uvp5` / `like<egg` | `egg` | `plankton=False`; `ecotaxa_ID` a legacy list |
+| 774 | `global_uvp5` / `helix` | `helix` | the land-snail genus (mollusca > gastropoda > stylommatophora > helicidae) |
+| 891 | `jedioceans` / `LClass_multiple` | `mix` | `plankton=False` |
+| 1095, 1096, 1985 | `planktoscope`, `whoi`, `tara_pacific_decknet` / `pollen` | `pollen` | `plankton=False`, no lineage |
+| 1248 | `jedioceans` / `LClass_shell` | `shelleyomorpha` | a millipede genus (diplopoda > polydesmida > paradoxosomatidae), `plankton=False` |
+| 1339 | `global_uvp5` / `unknown` | `thecofilosea` | a cercozoan class under the bucket name `unknown` (KI-31) |
+| 1348, 1349 | `jedioceans` / `LClass_Barnacle_exuviae`, `LClass_Pa.37.Barnacle_exuviae` | `thecostraca` | the reviewed barnacle rows are `cirripedia` |
+
+*Labels the reviewed rows left.* A row outside the sheet keeps its own `proposed_label`, so a label
+the team moved every reviewed row away from lives on in the rows it did not review. Seven labels
+do, on 85 rows (52 artefact, 29 detritus, 4 living); `pz_apply_curation` lists them when it applies
+the sheet to the pre-curation table.
+
+| label | rows outside the sheet | `root_class` | what the reviewed rows became |
+| --- | --- | --- | --- |
+| `other` | 36 | 28 artefact, 8 detritus | `other_living` (9), `gelatinous` (3) |
+| `shape` | 24 | artefact | `other_living` (4) |
+| `arthropoda` | 15 | 14 detritus, 1 living | `crustacea` (20) |
+| `chromista` | 5 | detritus | `rhizaria` (13), `benthic_algae` (4), `harosa` (3), `rhizaria_like` (2), nine others (1 each) |
+| `hexapoda` | 2 | detritus | `insecta` (3), `chaeteessa` (1) |
+| `thecostraca` | 2 | living | `cirripedia` (10) |
+| `thecofilosea` | 1 | living | `phaeodaria` (3), `phaeodaria_like` (1) |
+
+*Also on these rows.*
+
+- `BOLD_ID` 20 is on the 15 `arthropoda` rows and the 2 `hexapoda` rows (`wing` of the HSN and
+  Manta deposits); it is the one identifier still shared by two labels (`IDS_ON_TWO_LABELS` in
+  `tests/test_taxonomy_known_issues.py`). In the authority snapshot BOLD 20 is claimed by the
+  Wikidata item of the phylum Arthropoda, and the item of the class Hexapoda claims no BOLD id.
+- `echidnophaga` (row 618) has an `aphia_ID`, 112045, that WoRMS gives to a foraminiferan genus
+  named Siphonaptera, a homonym of the flea order; the authority check reports 5 lineage
+  contradictions on it, waived as a wrong identifier (`defect_wrong_identifier`).
+- `like<egg` and `LClass_multiple` are living rows flagged `plankton=False`, the shape KI-10 was
+  about; `test_ki10_residual_plankton_flag_splits` pins them (KI-10 itself is in
+  `RESOLVED_ISSUES.md`).
+- `crumple sphere` is `other_living` on its reviewed row and `shape` on three rows here (KI-31).
+- The `ecotaxa_ID` values here are legacy ones (KI-35).
+
+**Exit condition.** The taxonomists review the 14 living rows, or mark them non-living, and decide
+for each of the seven labels whether its rows follow the reviewed rows to the new label. Either
+decision changes the two pins in the same change.
+
+**Frozen-output risk: data-side.** These rows publish what they published before, apart from the
+32 the label rule moved; a decision on them changes their published values at the next re-sync
+(KI-33).
+
+---
+
+## KI-35 — `ecotaxa_ID` mixes two id spaces and is no longer one value per label
+
+**Where:** the `ecotaxa_ID` column of `planktonzilla_taxonomy.csv`. Pinned by
+`test_ki35_ecotaxa_id_mixes_two_id_spaces`.
+
+**Today:** before the team's manual curation of 2026-12-12 (KI-33) the column held one id space, a
+legacy crosswalk: 1,523 filled cells (925 single ids and 598 `;`-lists), 264 distinct values, all
+between 21 and 766 except 58496 on `daplankton/Apocalathium_malmogiense` (row 1715, blank now), and
+one value per `proposed_label`. On the rows it reviewed the team blanked the legacy values and
+wrote new ones on 472 rows, today's EcoTaxa taxon ids but for one value (840627, below): the 464
+Tara Pacific rows of the sheet and eight others, the `tripos furca` and `tripos fusus` rows of
+`flowcamnet`, `medplanktonset` and `planktoscope`, `planktoscope/Neoceratium geniculatum` (93068)
+and `flowcamnet/Neoceratium pentagonum` (92617). No reviewed row kept its legacy value. The 352
+rows outside the sheet kept theirs, 106 lists and 21 single ids. The column now holds 1,759
+blanks, 493 single ids and 106 lists.
+
+The two spaces cannot be told apart by value. The legacy ids still in the table run from 111 to
+750 (47 distinct values); the modern ones from 5 to 840627 (290 distinct), four of them below 1000
+(5, 233, 342 and 849). No value occurs in both. A modern id names an EcoTaxa taxon, not a
+`proposed_label`, so 43 labels now carry more than one id (178 if a blank counts as a value);
+before the curation none did.
+
+- **Against the Tara Pacific class map.** 458 of the 464 Tara Pacific ids equal the EcoTaxa taxon
+  id from which the committed `tara_pacific_classes.tsv` names the row's class directory. The six
+  that differ: Bongo `Acantharea`, 93382 (map 11762); Bongo `Neoceratium pentagonum`, 92617 (map
+  31583); `Neoceratium fusus<Neoceratium` of Bongo and DeckNet, 92600 (map 31593); and
+  `Neoceratium furca<Neoceratium` of Bongo and DeckNet, 840627 (map 31594). A lookup in EcoTaxa on
+  2026-12-12 found 93382 to be Acantharia, which replaces the deprecated 11762, and 92617 (Tripos
+  pentagonus) and 92600 (Tripos fusus) to be the active names for the deprecated Neoceratium taxa
+  31583 and 31593; 31594 is the deprecated Neoceratium furca.
+- **840627 is not an EcoTaxa taxon id.** The same lookup found no EcoTaxa taxon 840627. It is on
+  all five `tripos furca` rows (`flowcamnet`, `medplanktonset`, `planktoscope` and the Bongo and
+  DeckNet deposits), and it is the WoRMS id of Tripos furca, which their `aphia_ID` cell holds as
+  840627.0. The legacy value of those rows, 459, is no EcoTaxa taxon either.
+- **One taxon, three values.** `tripos pentagonus` carries 92617 on `flowcamnet` (row 1430) and
+  Bongo (row 1806), 31583 on DeckNet (row 1946), and nothing on `medplanktonset` (row 1431) and
+  `planktoscope` (row 1432).
+- None of the 136 Tara Pacific rows outside the sheet (135 non-living rows and the DeckNet
+  `pollen` row) carries the id the class map gives its class directory: they kept legacy values.
+
+**Exit condition.** The team decides what the column holds: today's EcoTaxa taxon id on every row,
+which needs the 352 rows outside the sheet converted and 840627 replaced, or one value per label,
+as before. Until then a consumer cannot tell from a value which space it comes from.
+
+**Frozen-output risk: data-side.** `ecotaxa_ID` is a published column; the published dataset still
+carries the legacy values of its 15 sources until the next re-sync (KI-33).
+
+---
+
+## KI-36 — 49 rows leave a rank blank above a populated one
+
+**Where:** 49 rows under 23 labels, all living and all reviewed by the team, 8 of them Tara Pacific
+rows. Pinned by `test_ki36_rank_gaps` (`RANK_GAPS`).
+
+**Today:** before the team's manual curation of 2026-12-12 (KI-33) every lineage filled the rank
+columns from `Kingdom` down without a gap. Now 49 rows skip at least one rank:
+
+- **`Order` only, 41 rows.** 39 rows under the family `chaetocerotaceae` have no `Order`, where the
+  superorder `chaetocerotanae` used to sit in that column: 33 `chaetoceros` rows (the genus on 16,
+  eleven species on 16, and the association label `chaetoceros inter. calothrix` on 1) and 6
+  `bacteriastrum` rows. `azadinium caudatum` (row 153) had `dinophyceae` there, and
+  `branchiostoma lanceolatum` (row 2221, Manta) had `amphioxiformes`.
+- **`Order` and `Family`.** `levanderina fissa` (row 1741, `daplankton`) and `lithoptera` (row 5).
+- **`Class` and `Order`.** `katablepharis remigera` (rows 817 and 1739), which had `cryptophyta`
+  and `kathablepharidacea` there.
+- **`Class`, `Order` and `Family`.** `mediopyxis` (row 874) and `pseliodinium fusus` (row 1124).
+- **`Family` only.** `pseudochattonella farcimen` (row 1126), which had `florenciellales` there,
+  and `sticholonche` (row 1296).
+
+Rows 153, 817 and 1126 are three of the four rows of the resolved KI-8, and row 1739 is the
+`daplankton` row of the species of row 817: the team repaired them by blanking the slot the stray
+name sat in.
+
+**What the authorities show.** In the authority snapshot WoRMS has a placeholder or nothing at
+every gap: *Chaetocerotanae incertae sedis* as the order of Chaetoceros and Bacteriastrum,
+*Dinophyceae incertae sedis* as the order of Azadinium and of Levanderina (which has no family
+either), *Acantharia incertae sedis* as the order of Lithoptera (no family), *Cryptophyta
+incertae sedis* as the class of Katablepharis (no order), *Dinoflagellata incertae sedis* as the
+class of Pseliodinium (no order or family) and *Florenciellales incertae sedis* as the family of
+Pseudochattonella; it gives Branchiostoma no order, Sticholonche no family, and Mediopyxis only its
+phylum, Bacillariophyta. NCBI fills several of them: the order Chaetocerotales for Chaetoceros and
+Bacteriastrum, Gonyaulacales for Azadinium, Amphioxiformes for Branchiostoma, Cryptophyceae and
+Kathablepharidacea for Katablepharis, Thalassiosirophyceae, Lithodesmiales and Lithodesmiaceae for
+Mediopyxis, Dinophyceae and Gymnodiniales for Pseliodinium; it gives Levanderina a class only and
+Pseudochattonella no family.
+So the blanks match WoRMS. The question for the taxonomists is whether a blank is how they want
+"no accepted taxon at this rank" recorded, or whether the column should hold the WoRMS
+placeholder or the NCBI name.
+
+**What a gap does downstream.** The training label of `gen_planktonzilla_only_plankton.py` joins
+the populated ranks of a row, so a gap drops a rank from the label rather than failing. The Sankey
+diagram draws a ribbon that skips the empty column and continues at the next populated rank;
+`tests/test_sankey.py` pins the bundled table at 38 such ribbons under 22 lineages, carrying the 49
+rows (`RIBBONS_WITH_A_HOLE`, in `test_the_bundled_taxonomy_builds_a_consistent_payload`), and
+`test_a_rank_gap_is_encoded_as_absent_in_the_middle_of_a_ribbon` covers the generator's side.
+
+**Frozen-output risk: data-side.** Filling a gap changes the lineage, and the training label, of
+its rows at the next re-sync (KI-33).
+
+---
+
+## KI-37 — Open questions in the reviewed rows
+
+**Where:** rows the team reviewed in its manual curation of 2026-12-12 (KI-33): what the curation
+left or introduced there. Pinned by the four `test_ki37_*` tests, by `IDS_ON_TWO_LABELS` and
+`test_ki10_residual_plankton_flag_splits` in `tests/test_taxonomy_known_issues.py`, and by waivers
+in `AUTHORITY_WAIVERS.json` and `LABEL_CONSISTENCY_WAIVERS.json`, as each item says.
+
+**Today:** the sheet's values were applied as they stand, with nothing guessed, so each item below
+is a question for the taxonomists, not a correction to make here.
+
+- **Three taxa under two parents.** `arcellinida` is under the class `tubulinea` on 2 rows and
+  `lobosa` on 1; `daphniidae` under the order `anomopoda` on 21 rows and `diplostraca` on 1; and
+  `chydoridae` under `anomopoda` on 17 and `diplostraca` on 1. The odd row is a `frepj` row each
+  time, whose source label spells that parent out. Nine names had two parents before the
+  curation; `chydoridae` is new. Pinned by `test_ki37_three_taxa_have_two_parents`.
+- **Association labels.** Three labels name a diatom with its epibiont or symbiont and carry one
+  partner's identifiers and lineage: `chaetoceros inter. calothrix` and `climacodium crocosphaera`
+  the diatom's, `chaetoceros inter ciliate` the ciliate's. Each therefore shares three identifiers
+  with another label (`IDS_ON_TWO_LABELS`), and the authority check reports nine name mismatches,
+  waived as `association_label`. Two of the three sharings are new: the two `chaetoceros` labels
+  had no identifiers before, while `climacodium crocosphaera` had them and lost its `BOLD_ID`. Its
+  label also drops the `inter.` of its source label, `Climacodium inter. Crocosphaera`, and reads
+  like a binomial. Elsewhere the same kind of folder is labelled by its host: the four
+  `Rhizosolenia inter. Richelia` rows and `tara_pacific_bongo/rhizosolenia inter richelia tmp i`
+  are `rhizosolenia`, and `planktoscope/Chaetoceros inter epibiont` is `chaetoceros`. Which
+  convention the table follows is the question.
+- **Look-alike labels.** 18 labels ending in `_like`, on 25 rows, are new. Each stands for a
+  look-alike: its rows have the qualifier `like`, no lineage and, one row apart, no identifier.
+  The exception is `medplanktonset/Tripos_muelleri-like`, labelled `tripos_muelleri_like`, which
+  carries the identifiers of *Tripos muelleri* itself (Q2185166, aphia 495363, NCBI 2283694) and no
+  rank; the authority check reports three name mismatches on it, waived as a defect of the row's
+  own cells (`defect_csv_cell`). Pinned by `test_ki37_one_label_has_identifiers_but_no_lineage`.
+  Four rows have the qualifier `like` without such a label: `isiisnet/Appendicularia_like_body`,
+  `zoolake/maybe_cyano`, `planktonset1.0/shrimp-like_other`, and `jedioceans/LClass_crus_doubt`
+  outside the sheet (KI-34).
+- **Taxa whose rank has no column.** `alciopini` (row 2202, Manta) is the tribe Alciopini (WoRMS
+  932, inside the family Phyllodocidae): its lineage stops at the family `phyllodocidae`, and its
+  Wikidata item, Q3920721, is the family Alciopidae, the name and rank Wikidata keeps for that same
+  WoRMS record; the authority check reports the name mismatch, waived as `nomenclature_drift`. The
+  `global_uvp5` folder `Alciopidae` (row 1070) is `phyllodocidae`. The same shape recurs:
+  `megalopa` as `brachyura`, an infraorder (KI-31); `hydrachnidia` (`jedioceans` rows 1443 and
+  1444, `frepj` row 1485), the water mites, a suborder in WoRMS, with a lineage down to the order
+  `trombidiformes` and aphia 738272 as its only identifier; `bdelloidea` (`frepj` row 1583), a
+  subclass, with a lineage down to the class `eurotatoria`; and `thermocyclops crassus crassus`
+  (`frepj` row 1571), the nominal subspecies, with `Species` holding `crassus`. How such a taxon is
+  recorded is the question.
+- **One source class, two taxa.** `syke_ifcb_2022/Cryptophyceae-Teleaulax` (row 1313) is now the
+  class `cryptophyceae`, and `daplankton/Cryptophyceae_Teleaulax` (row 1724), which copied that row,
+  is still the genus `teleaulax`; both rows were reviewed. The two spellings are not one
+  `Raw_Labels` group, so the check of KI-31 does not compare them. Pinned by
+  `test_ki37_two_spellings_of_one_source_label_publish_two_taxa`.
+- **Eleven living rows have no qualifier;** every living row had one before. The three
+  `gelatinous` and four `other_living` rows that became living (KI-33) kept the blank qualifier of
+  a non-living row, and four `seaweed` rows were `full_body`. Pinned by
+  `test_ki37_living_rows_with_a_blank_qualifier`.
+- **`filament`** is a living, plankton, `full_body` row in `zoolake` (row 489, reviewed) and a
+  detritus row in `global_uvp5` and `uvp6net` (outside the sheet). It is the only source label
+  published under one `proposed_label` with two values of `root_class`; none was before.
+- **Fish eggs.** The four rows of the resolved KI-10 and the egg row beside them are all
+  `plankton=True` with the qualifier `egg` now, and read five ways: `zoocamnet/egg_Engraudilae`
+  (row 389) is the family `engraulidae` with a full lineage; `zoocamnet/egg_Sardina` (row 390) the
+  genus `sardina`, family `alosidae`, with an aphia id and no other identifier;
+  `global_uvp5/egg unkn temp<Engraulidae temp` (row 645) is labelled `actinopterygii` and carries
+  that class's identifiers (Q127282, aphia 10194, NCBI 7898) but a lineage that stops at the phylum
+  `chordata`; `global_uvp5/egg 1 temp` (row 646) is `egg`, with no lineage; and
+  `global_uvp5/egg unkn temp<Sardina temp` (row 388), the family `clupeidae` before, has no lineage
+  and the label `egg unkn temp<sardina temp`, the only `proposed_label` in the table with a
+  character other than a lowercase letter, a digit, a blank, `_`, `.` or `-`.
+- **Fish larvae.** The `planktonset1.0` fish larvae are now the phylum `chordata` on five rows,
+  the leptocephali among them, where four were `teleostei` and one `leptocephalus` before, and the
+  family `myctophidae` on one; all six are `plankton=True` now, and were `plankton=False` before.
+  Whether the phylum is the rank meant for the five is the question.
+- **Diatoms under two readings of the phylum.** 267 rows have the diatom class `bacillariophyceae`
+  under the phylum `heterokontophyta`; 19 rows have the phylum `bacillariophyta` and no class (18
+  labelled `bacillariophyta`, and `mediopyxis`, KI-36). 4 such rows existed before.
+- **Living rows flagged `plankton=False`:** 21 (56 before): `benthic_algae` 4, `seaweed` 4,
+  `insecta` 3, `pollen` 3, `chordata` 2, `cnidaria` 2, and `egg`, `mix` and `shelleyomorpha` 1
+  each. On two labels the flag splits living rows of one qualifier: adult fish (`chordata`:
+  `jedioceans/LClass_32.1Adult_Fish` and `zoolake/fish`) and polyps (`cnidaria`:
+  `jedioceans/LClass_31.Polyp` and `jedioceans/LClass_Polyp`), which reads as a statement about the
+  specimen; `test_ki10_residual_plankton_flag_splits` pins them with the two rows of KI-34.
+- **AphiaIDs that WoRMS does not mark accepted.** The authority check reports 34
+  (`worms_status_not_accepted`, WARN). WoRMS has not assessed 27 of the names, among them
+  `eucampia cornuta`: row 945 of the resolved KI-8 was relabelled to it from
+  `neomoelleria cornuta`, which is the current name in WoRMS. Of the other seven, WoRMS records
+  `eurytemora affinis` (104872), `megacyclops viridis` (157736) and `sinocalanus tenellus`
+  (355664), three `frepj` species, as alternative representations of their nominal subspecies;
+  `sessilia` (106033), `tripos geniculatus` (841242, two rows) and `tripos horridus` (837453) as
+  uncertain; and `echidnophaga` (112045) as unaccepted, outside the sheet (KI-34).
+- **Plankton rows with no kingdom.** 106 rows flagged `plankton=True` have no `Kingdom`, and in
+  fact no rank at all (5 rows before), under 66 labels; all are living rows the team reviewed,
+  `egg` (17 rows) and `other_living` (14) the largest. The plankton-only training set of
+  `gen_planktonzilla_only_plankton.py` filters on `Kingdom != ""`, but the published dataset
+  stores a blank as `None`, which passes that filter, so these rows would form one class with an
+  empty name, as section 2.6 of `docs/TAXONOMY_REPRESENTATION.md` records; 89 of them are rows of
+  the 15 published sources.
+- **Smaller questions.**
+  - `frepj/…Chaoborus,Sp._unk_larva_stage` (row 1707) is the order `diptera`, with the identifiers
+    of the order, while `zoolake/chaoborus` stays the genus.
+  - Six `frepj` rows have a full lineage and no authority identifier: `leydigia cliata` (row 1505),
+    `diaphanosoma nipponica` (1540), `diacyclops biscuspidatus` (1561), `asplanchna sieboldi`
+    (1605), `diurella dixon-nuttalli` (1692) and `centropyxis discoides` (1710). Five of them lost
+    their identifiers in the curation.
+  - `cyphonautes`, the larva of several bryozoan genera (HSN and Manta rows 2105 and 2262), is the
+    genus `electra` (`larvae`), and `phyllosoma`, the larva of spiny and slipper lobsters (HSN row
+    2115), is the genus `panulirus` (`full_body`); they were `bryozoa` and `achelata` before.
+  - `tara_pacific_bongo/Odontella sp.` (row 1819) is `odontella_sp.`, with no lineage, while the
+    other `odontella` rows sit under the family `triceratiaceae` (KI-29).
+  - The genus `tripos` holds 56 rows, 55 of them species, those whose source label says
+    *Neoceratium* included. 11 rows are the genus `neoceratium`: the folders named `Neoceratium` in
+    seven datasets, `part_Neoceratium`, two `planktoscope` mixes, and the species folder
+    `Neoceratium praeolongum`, labelled at the genus. Both genera are accepted in WoRMS in the
+    snapshot.
+  - `Heterocapsa_triquetra` (`syke_ifcb_2022` row 783, `whoi` row 822, `daplankton` row 1737) and
+    `daplankton/Kryptoperidium_foliaceum` (row 1740) are all `kryptoperidinium triquetrum`: two
+    source classes now publish one taxon.
+  - `daplankton/Peridiniella_catenata` is `full_body`, while the `syke_ifcb_2022` row it copies,
+    `Peridiniella_catenata_chain`, is now `chain` (pinned in
+    `tests/test_daplankton_taxonomy_coverage.py`).
+  - The rows of the resolved KI-13 lost identifiers and got none in their place: row 602 its
+    Wikidata, NCBI and BOLD ids, rows 1175, 231 and 983 their NCBI and BOLD ids, row 813 its
+    Wikidata and BOLD ids.
+  - `lensless/ACTINOSPHAERIUM NUCLEOFILUM` (row 24) lost aphia 590589, the family Actinophryidae in
+    the snapshot of the time, and BOLD 99195, and has no aphia id now.
+  - Of the 205 distinct pairs of a label and a `BOLD_ID`, 67 are not claimed by the row's Wikidata
+    item in the snapshot; no other register in it confirms a BOLD id.
+
+**Exit condition.** Each item closes when the taxonomists answer it. The answer changes the table,
+the pin or waiver named with the item, and this entry, in one change.
+
+**Frozen-output risk: data-side.** An answer changes the published values of the rows it touches
+at the next re-sync (KI-33).
+
+---
+
 ## Source-license transcription (KI-14 – KI-15)
 
 The `license` / `license_url` columns are transcribed verbatim from the `license:` field of
@@ -887,20 +1316,30 @@ value a license filter cannot act on: `other` can be neither included nor exclud
 
 The audit tested and *rejected* these as legitimate conventions, not defects:
 
-- `living` ⇔ `root_class == 'living'`: **0 mismatches** (1,276/1,276).
+- `living` ⇔ `root_class == 'living'`: **0 mismatches** — 2,020/2,020 living rows of the 2,358
+  on 2026-12-12 (1,276/1,276 of the 1,485 base rows when this was recorded).
 - **0** conflicting source mappings (a `(Dataset, Raw_Labels)` pair never maps two ways);
   *(still true, and a different axis from **KI-31**, which is one `Raw_Labels` mapping two ways
   across DIFFERENT datasets — untested until 2026-09-01);*
   **0** duplicate rows.
 - Each `proposed_label` has exactly **one** lineage.
-- Shared **species epithets** (`socialis`, `caudatum`, …) are normal — the `Species` column
+- Shared **species epithets** (`socialis`, `fusus`, …) are normal — the `Species` column
   holds the epithet only, not the binomial.
-- `ecotaxa_ID` `;`-multi-values and the coarse external-ID crosswalks are by design.
-- `ctenophora`, `tripos`, and `siphonophora` at two ranks are legitimate biological
-  **homonyms** (e.g. `siphonophora` the millipede genus vs `siphonophorae` the cnidarian
-  order), not rank contamination.
+- ~~`ecotaxa_ID` `;`-multi-values and the coarse external-ID crosswalks are by design.~~
+  *Withdrawn 2026-12-12:* since the team's manual curation (KI-33) the column mixes the legacy
+  crosswalk with today's EcoTaxa taxon ids, and a label can carry more than one value — open as
+  **KI-35**.
+- A name in two rank columns is a genus name that is also a species epithet, not rank
+  contamination. On 2026-12-12 only two names are in two columns: `porpita` (the tautonym
+  *Porpita porpita*) and `tripos` (the genus *Tripos* beside *Dinophysis tripos*). The homonyms
+  recorded here before are gone: every `ctenophora` row is under the comb-jelly phylum (KI-29),
+  and the `jedioceans` row that carried the millipede genus `siphonophora` is now `siphonophorae`,
+  the cnidarian order.
 
-*Recorded 2026-07-13 from the `planktonzilla_taxonomy.csv` consistency audit. Pinned by
-`tests/test_taxonomy_known_issues.py`. Fixing any KI-8..KI-13 data item changes frozen output —
-gate on a golden-output diff against the published HuggingFace reference (`HARDEN-01` /
-`HARDEN-02`).*
+*Recorded 2026-07-13 from the `planktonzilla_taxonomy.csv` consistency audit; re-measured on the
+curated table on 2026-12-12, when one item was withdrawn, one reworded and the figures updated. Pinned by
+`tests/test_taxonomy_known_issues.py`. The table in the repository is no longer frozen and the
+published dataset still is: the team's manual curation of 2026-12-12 (KI-33) corrected KI-8,
+KI-9, KI-10 and KI-13 in the table, and a correction reaches the published dataset only through
+a deliberate re-sync, the step a golden-output diff against the published HuggingFace reference
+(`HARDEN-01` / `HARDEN-02`) is meant to gate; that harness does not exist yet.*
