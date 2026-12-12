@@ -96,8 +96,9 @@ def test_table_row_count_anchor(rows):
     The counts are what they were: the team's manual curation of 2026-12-12 (KI-33) rewrote
     cells and never added, removed or moved a row. What it ended is the byte-freeze of the
     1,485-row base — 1,249 of those rows changed, on purpose — so the sha256 over the first
-    1,486 lines that tests/test_frepj_taxonomy_coverage.py pins was re-baselined to the curated
-    bytes. The later blocks were APPENDED after the base and are covered by their own tests
+    1,486 lines (tests/test_frepj_taxonomy_coverage.py::test_base_rows_are_pinned_byte_for_byte,
+    fixture tests/fixtures/frepj/pre_frepj_taxonomy.sha256) was re-pinned to the curated bytes.
+    The later blocks were APPENDED after the base and are covered by their own tests
     (tests/test_frepj_taxonomy_coverage.py, tests/test_daplankton_taxonomy_coverage.py,
     tests/test_tara_pacific_taxonomy.py).
     """
@@ -136,7 +137,7 @@ def test_ki8_no_rank_column_contamination(rows):
     # The four names KI-8 listed, each now in its own rank column and nowhere else. Before the curation
     # `bacillariophyceae` was also in Order and Family (row 945), `dinophyceae` also in Order (row 153),
     # `florenciellales` also in Family (row 1126) and `cryptophyta` also in Class (row 817, and row 1739, the
-    # daplankton row of the same class).
+    # daplankton row of the same species).
     assert columns.get("bacillariophyceae") == {"Class"}
     assert columns.get("dinophyceae") == {"Class"}
     assert columns.get("florenciellales") == {"Order"}

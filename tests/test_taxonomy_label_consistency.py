@@ -494,11 +494,11 @@ def test_the_known_issue_is_documented(findings):
     """KI-31 carries the write-up; the waiver file carries the per-finding adjudication.
 
     The write-up has to name every source label whose finding is an ERROR today. Until the
-    team's manual curation of 2026-12-12 (KI-33) those were looked for anywhere in the document,
-    and the two this test asked for were `harpacticoida` and `creseidae`, the cases of
-    CODE_REVIEW finding 1.6. The curation settled both. One of the three labels asked for now is
-    the everyday word `unknown`, which only means something inside the KI-31 entry, so that is
-    where the labels are looked for.
+    team's manual curation of 2026-12-12 (KI-33) this test asked for two labels only,
+    `harpacticoida` and `creseidae` (the cases of CODE_REVIEW finding 1.6), and looked for them
+    anywhere in the document. The curation settled both. One of the three labels asked for now
+    is the everyday word `unknown`, which only means something inside the KI-31 entry, so that
+    is where the labels are looked for.
     """
     entry = _known_issue_entry(31).lower()
     assert entry, "KNOWN_ISSUES.md has no `## KI-31` entry"
