@@ -121,8 +121,9 @@ class CurationResult:
         n_propagated_rows: How many of those changed because their label did (R3).
         sheet_only_columns: Columns of the sheet that were not written (R4).
         left_behind: ``(label, rows)`` for every label the sheet moved all of its rows away
-            from while rows outside the sheet still carry it, most rows first. Those rows are
-            untouched (R2); whether they should follow is the team's call, not the tool's.
+            from while rows outside the sheet still carry it, most rows first, then by name.
+            Those rows are untouched (R2); whether they should follow is the team's call, not
+            the tool's.
     """
 
     text: str
