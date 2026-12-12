@@ -44,9 +44,10 @@ identifier are left to the coarseness check rather than reported as contradictio
 - **1,976 of 2,358 rows (83.8%)** carry at least one identifier a register can be asked about.
 - The remaining **382** carry none. Most are non-taxonomic labels (`artefact`, `detritus`,
   `bad focus`) or coarse operational classes for which no register entry exists; a blank `aphia_ID` on a
-  freshwater taxon is also expected, WoRMS being a marine register (KI-5). Before the curation the count
-  was 333. Of the 382, 130 are rows marked living (74 of the 333 before), among them 24 of the 25 rows
-  whose label ends in `_like`.
+  freshwater taxon is also expected, WoRMS being a marine register (the "marine bias" caveat of
+  `FREPJ_DRAFTED_IDS.md`, numbered KI-5 there; `KNOWN_ISSUES.md` uses KI-5 for something else).
+  Before the curation the count was 333. Of the 382, 130 are rows marked living (74 of the 333
+  before), among them 24 of the 25 rows whose label ends in `_like`.
 - **2,310 distinct identifiers** were resolved (818 AphiaIDs, 706 NCBI taxids, 786 Qcodes). They sit on
   838 of the table's **945** distinct taxon assertions; the other 107 carry no identifier. An assertion
   is one combination of label, rank cells and identifiers, and since the curation every `proposed_label`

@@ -12,7 +12,8 @@ committed ``planktonzilla_taxonomy.csv`` is the source of truth. The module is k
 its behaviour unchanged, as the record of how the IDs were first derived, and
 ``FREPJ_DRAFTED_IDS.md`` as the record of what it derived. Nothing in the pipeline calls
 it; only ``tests/test_frepj_id_resolution.py`` imports it, and that test feeds it in-memory
-rows and a temporary file.
+rows and a temporary file. Corrected IDs now reach the table as part of a curated sheet,
+which ``pz_apply_curation`` (``apply_taxonomy_curation.py``) writes into it.
 
 * NEVER run ``--backfill``, and never call :func:`backfill_csv` on the committed CSV with
   the committed summary. It writes the drafted IDs of ``FREPJ_DRAFTED_IDS.md`` back over
@@ -39,10 +40,11 @@ the provenance that ``FREPJ_DRAFTED_IDS.md`` records for each row:
 
 * ``reused`` (74 rows, the overlap path). 72 took the IDs of a GENUS row of another
   source, and 56 of those 72 are species rows. None of the 56 carries an ID of its genus
-  any more: 54 have IDs of their own and two are blank in all four columns. Ten of the 16
-  genus rows changed, eight of them only by losing their ``BOLD_ID``. The two rows that
-  matched a species row are unchanged.
-* ``draft:wikidata`` (134 rows). 84 changed, 41 of them only by losing their ``BOLD_ID``.
+  any more: 54 have IDs of their own and two are blank in all four columns. The other 16
+  are genus rows: ten of them carry different IDs now, and on eight of those the one ID
+  change is a removed ``BOLD_ID``. The two rows that matched a species row are unchanged.
+* ``draft:wikidata`` (134 rows). 84 carry different IDs now, and on 41 of those the one ID
+  change is a removed ``BOLD_ID``. (Counting the other columns as well, 102 changed.)
 * ``blanked`` (21 rows). 20 now carry at least one ID.
 
 Six rows of the block are blank in all four columns, against 21 in the draft.
@@ -65,7 +67,7 @@ Overlap (network-free):
     Nothing has changed what is published there. The table in the repository has
     changed: the curation rewrote at least one of these four IDs on 924 of the
     1,485 rows of the sources that precede ``frepj``, so an ID read from the table
-    today is a hand-curated value and may differ from the published one.
+    today reflects that curation and may differ from the published one.
 
 Draft (network, one-time):
     The remaining new-to-FREPJ taxa are DRAFT-resolved by re-running the existing
@@ -201,11 +203,11 @@ def _register_existing(index: dict, key, ids: tuple[str, ...], source: str) -> N
     WR-02: two sources that disagree on the IDs for the same species/genus key must
     not be silently tie-broken by insertion order. The first-seen set is kept (when
     this was written it was a trusted, already-published value; since the team's
-    manual curation of 2026-12-12, KI-33, it is a hand-curated one), but any DIFFERENT
-    later set is logged as a loud warning so the conflict surfaces at the 18-03
-    checkpoint instead of being swallowed. No current overlap key triggers this, in
-    the curated table either; it guards the next import that shares a genus with
-    FREPJ.
+    manual curation of 2026-12-12, KI-33, it is read from the curated table), but
+    any DIFFERENT later set is logged as a loud warning so the conflict surfaces at
+    the 18-03 checkpoint instead of being swallowed. No current overlap key triggers
+    this, in the curated table either; it guards the next import that shares a genus
+    with FREPJ.
     """
     prev = index.get(key)
     if prev is None:

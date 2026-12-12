@@ -11,14 +11,16 @@ before it. 68 differ in the lineage, label or qualifier that this module derives
 cells), and 170 in the external IDs that ``resolve_frepj_ids.py`` filled in afterwards
 (422 cells). The committed ``planktonzilla_taxonomy.csv`` is the source of truth. The
 module is kept, with its behaviour unchanged, as the record of how the block was first
-derived. Nothing in the repository imports it.
+derived. Nothing in the repository imports it. Corrections now reach the table as part of
+a curated sheet, which ``pz_apply_curation`` (``apply_taxonomy_curation.py``) writes into it.
 
 * NEVER run it against the committed CSV, and never call :func:`write_csv` on that file.
   There is no dry-run option: :func:`main` always writes. :func:`write_csv` keeps the
   lines above the first ``frepj`` row and replaces EVERYTHING from that row to the end of
   the file with the rows it is given. That was an append while the block was the last one
-  in the table. Five blocks have been appended after it since, and the block itself has
-  been curated, so one run, measured on a copy of the committed table on 2026-12-12:
+  in the table. The DAPlankton and Tara Pacific blocks have been appended after it since,
+  and the block itself has been curated, so one run, measured on a copy of the committed
+  table on 2026-12-12:
 
   - deletes the 644 rows that follow the block (44 ``daplankton`` rows and 600 Tara
     Pacific rows), which takes the table from 2,358 rows to 1,714;

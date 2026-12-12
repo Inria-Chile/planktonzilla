@@ -22,9 +22,10 @@ label scheme of SYKE-plankton_IFCB_2022 — its 31 classes are a strict subset o
 dataset's 50 — so those rows were written by reusing the syke taxonomy and IDs VERBATIM
 rather than by looking them up a second time. That is not tidiness:
 ``test_forward_id_mapping_is_clean`` (tests/test_taxonomy_known_issues.py) fails if one
-``proposed_label`` carries two different values in an authority-ID column, or a value on
-some of its rows and a blank on others, so an independent re-lookup that disagreed by one
-digit would break the suite.
+``proposed_label`` carries two different values in one of the four authority-ID columns
+(``wikidata_ID``, ``aphia_ID``, ``NCBI_ID``, ``BOLD_ID``), or a value on some of its rows
+and a blank on others, so an independent re-lookup that disagreed by one digit would
+break the suite.
 
 Status, 2026-12-12. The 44 rows were added on 2026-08-27. The team's manual curation of
 2026-12-12 (KI-33) then edited the table by hand: it changed 37 of the 44 rows, and every
@@ -286,11 +287,15 @@ def test_resolved_rows_leave_unconfirmed_ids_blank_rather_than_guessed():
 
     Pinned because the tempting "fix" is to fill these in from a plausible-looking search
     hit. Two such values were caught during resolution: EcoTaxa ids that came from a
-    different id space than the one this column uses. A wrong ID breaks
-    test_forward_id_mapping_is_clean the moment the same taxon appears under another
-    source. A blank used never to break it. Since the team's manual curation of 2026-12-12
-    (KI-33) that test is stricter, and a blank breaks it too if another row of the same
-    label has the ID filled in: a blank must now be blank on every row of its label.
+    different id space than the one this column uses. At the time, a wrong value in any of
+    the five ID columns broke test_forward_id_mapping_is_clean the moment the same taxon
+    appeared under another source, and a blank never did. Since the team's manual curation
+    of 2026-12-12 (KI-33) that test reads only the four authority-ID columns (``wikidata_ID``,
+    ``aphia_ID``, ``NCBI_ID``, ``BOLD_ID``; ``ecotaxa_ID`` left it with KI-35), and on those
+    it is stricter: a blank breaks it too if another row of the same label has the ID filled
+    in, so a blank must now be blank on every row of its label. A wrong EcoTaxa id, like the
+    two above, is no longer caught there. On this block the last assertion below catches it,
+    since it pins ``ecotaxa_ID`` blank on every row.
 
     What the curation changed in the claims below is said at each of them. In short: the
     BOLD and AphiaID blanks are as they were, and the one EcoTaxa id that resolution had

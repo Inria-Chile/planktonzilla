@@ -15,7 +15,8 @@ and *would* alter behavior, so it is recorded here instead.
 published HuggingFace reference**. Never regenerate or re-publish the frozen artifacts from a
 changed code path without that diff.
 
-> **Two caveats on that gate, both true as of 2026-08-04 — read before relying on it.**
+> **Two caveats on that gate, both true as of 2026-08-04 and still true on 2026-12-12 — read
+> before relying on it.**
 >
 > 1. **The golden-diff harness does not exist.** No test in `tests/` compares a build against
 >    the published `project-oceania/planktonzilla-17M`. The `test_taxonomy_known_issues.py` /
@@ -32,19 +33,36 @@ changed code path without that diff.
 **Observability note:** every site below already emits a `logger.warning`/`logger.debug` as of
 Phase 4, so these failures are no longer silent — only their *handling* is unchanged.
 
+**The taxonomy table is a different case since 2026-12-12.** The deferrals above concern code,
+and the artifacts published on HuggingFace Hub are still frozen; the taxonomy table in the
+repository, `planktonzilla_taxonomy.csv`, no longer is. The project team curated it by hand on
+2026-12-12 — *the team's manual curation of 2026-12-12*, recorded as **KI-33** — and the data
+entries below describe the curated table. Because the golden-diff harness of caveat 1 does not
+exist, the curation re-baselined the values the tests pin without a diff against the published
+reference. The published dataset keeps the pre-curation taxonomy until a maintainer re-syncs it
+on purpose.
+
 ---
 
 ## Index
 
 Entries are numbered in the order they were found, not the order they are read: KI-1..7 and
-KI-16..25 are **code behavior**, KI-8..13 and KI-31 are **data** defects in the frozen taxonomy CSV,
-KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a source's own
-sidecar tables; KI-27 through KI-30 and KI-32 are decision logs like KI-24. Numbers are never reused or
-renumbered — commits, code comments and tests cite them.
+KI-16..25 are **code behavior**, KI-8..13, KI-31 and KI-34..37 are **data** defects in the
+taxonomy table, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
+source's own sidecar tables; KI-27 through KI-30, KI-32 and KI-33 are decision logs like KI-24.
+Numbers are never reused or renumbered — commits, code comments and tests cite them.
 
 **This file lists only what is still open.** Nine resolved entries — KI-11, KI-17..KI-23 and
-KI-25 — were moved verbatim to [`RESOLVED_ISSUES.md`](RESOLVED_ISSUES.md) on 2026-08-04. A
-number missing from the table below is *resolved*, not withdrawn; look for it there.
+KI-25 — were moved verbatim to [`RESOLVED_ISSUES.md`](RESOLVED_ISSUES.md) on 2026-08-04, and
+four more on 2026-12-12: KI-8, KI-9, KI-10 and KI-13, which the team's manual curation of
+2026-12-12 (KI-33) resolved in the table. That file now holds 13 entries: KI-8 to KI-11, KI-13,
+KI-17 to KI-23 and KI-25. A number missing from the table below is *resolved*, not withdrawn;
+look for it there.
+
+In the risk column, **data-side** means that the issue lies in the values of the taxonomy table:
+a correction changes the table at once and nothing that is published, and the published values
+of the rows it touches change when a maintainer next re-syncs the published dataset from the
+table (KI-33).
 
 | # | Status | Frozen-output risk | Subject |
 | --- | --- | --- | --- |
@@ -55,11 +73,7 @@ number missing from the table below is *resolved*, not withdrawn; look for it th
 | KI-5 | open, deferred | MEDIUM | a transport-error `None` is cached as a genuine no-match |
 | KI-6 | open, deferred | MEDIUM | "API failed" indistinguishable from "no ID" |
 | KI-7 | **partly resolved** | MEDIUM | null/separator/engine handling; taxonomy-CSV half is done |
-| KI-8 | open, wontfix | data-side | a taxon in a rank slot its suffix contradicts |
-| KI-9 | open, wontfix | data-side | the one uppercase value in a normalized column |
-| KI-10 | open, wontfix | data-side | contradictory `plankton` flag on identical fish-egg taxa |
-| KI-12 | open, wontfix | HIGH | integer IDs serialized as `"12345.0"` |
-| KI-13 | open, wontfix | data-side | one external ID stamped on distinct taxa |
+| KI-12 | open, deferred | HIGH | integer IDs serialized as `"12345.0"` |
 | KI-14 | **open, escalate** | downstream-legal | `whoi` recorded as `mit` — 20.5% of the corpus |
 | KI-15 | open, bounded | downstream-legal | `planktonset1.0` recorded as `other` — states nothing |
 | KI-16 | open, **do not fix** | HIGH | split probe reads the repo root; splits discarded |
@@ -69,8 +83,13 @@ number missing from the table below is *resolved*, not withdrawn; look for it th
 | KI-28 | decision log | MEDIUM (rebuild) | `daplankton` joined the registry (17th); Fairdata-resolved, doubly-nested archive, 44 merged classes |
 | KI-29 | decision log | MEDIUM (rebuild) | the four Tara Pacific deposits joined (18th–21st, last); the first sources with **no archive** |
 | KI-30 | decision log | none (same rows) | `planktonset1.0` is fetched from a mirror we keep; NCEI's on-demand generator cannot resume or be size-checked |
-| KI-31 | open, wontfix | data-side | 20 source labels publish two different taxa across datasets |
+| KI-31 | open, for the taxonomists | data-side | 7 source labels published as two different taxa or buckets across datasets |
 | KI-32 | decision log | none | the peri-alpine ZooScan 2024 deposit (issue #13) publishes a table, not images — assessed, not joined |
+| KI-33 | decision log | none (17M) / HIGH at re-sync | the team's manual curation of 2026-12-12: 2,006 of the 2,358 rows reviewed by hand and applied |
+| KI-34 | open, for the taxonomists | data-side | 352 rows the curation did not review; 85 still carry a label the reviewed rows left |
+| KI-35 | open, for the taxonomists | data-side | `ecotaxa_ID` mixes two id spaces and is no longer one value per label |
+| KI-36 | open, for the taxonomists | data-side | 49 rows leave a rank blank above a populated one |
+| KI-37 | open, for the taxonomists | data-side | open questions in the reviewed rows: two-parent taxa, association labels, look-alikes, … |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -87,7 +106,10 @@ that could not be verified when the importer was written.*
 
 **The three that want action, in order:** KI-14 (largest open legal exposure), the missing
 golden-diff harness (blocks every HIGH item above), and KI-16's discarded split provenance
-(silent, and not fixed by the archived KI-25).
+(silent, and not fixed by the archived KI-25). Two decisions have been pending since 2026-12-12
+and are not ranked with them, because neither is engineering work: whether and when the
+maintainers re-sync the published dataset from the curated table (KI-33), and the taxonomists'
+answers to the questions that KI-31 and KI-34 to KI-37 put to them.
 
 ---
 
@@ -487,6 +509,14 @@ left **blank rather than guessed**. Reuse is not tidiness:
 `test_forward_id_mapping_is_clean` fails if one `proposed_label` carries two different values in an
 ID column, so an independent re-lookup differing by a digit would break the suite.
 
+*Update 2026-12-12.* The team's manual curation of 2026-12-12 (KI-33) changed 37 of these 44 rows
+and 1,249 of the 1,485 base rows, so the first 1,486 lines are no longer the bytes they were;
+`tests/test_frepj_taxonomy_coverage.py::test_base_rows_are_pinned_byte_for_byte` pins the curated
+base now. Counted as `tests/test_daplankton_taxonomy_coverage.py` counts them, 33 rows reuse a row
+of another source (32 verbatim, one pinned exception) and 11 carry a label and ids of their own.
+`test_forward_id_mapping_is_clean` now covers the four authority id columns only, since
+`ecotaxa_ID` stopped being one value per label (KI-35).
+
 **Frozen-output risk: MEDIUM, rebuild-only.** Nothing published changes — `daplankton` is absent
 from `samples.json` and listed in `_RECORDED_BUT_NOT_YET_PUBLISHED` alongside `frepj` — but a
 from-scratch build now emits a seventeenth source, appended last.
@@ -547,9 +577,19 @@ on a golden-output diff like every other data item here. All three are enumerate
 [`TARA_PACIFIC_TAXONOMY_RECONCILIATION.md`](TARA_PACIFIC_TAXONOMY_RECONCILIATION.md) and asserted
 to be the *only* three by `tests/test_tara_pacific_taxonomy.py`.
 
+*Update 2026-12-12.* The team's manual curation (KI-33) settled the homonym table-wide. The 12
+rows that carried `ctenophora` — the nine above and three Tara Pacific rows, `part<Ctenophora` of
+the HSN and Manta deposits and `Ctenophora<Animalia` of the Manta deposit — are now the comb
+jellies (animalia > ctenophora, aphia 1248); two `planktonset1.0` cydippid rows joined them, and
+no row carries aphia 163921 any more. `Odontella sp.` is now `odontella_sp.`, with no lineage
+(KI-37). The test that asserted the *only* three was retired;
+`test_the_curated_block_differs_from_the_ecotaxa_lineage_exactly_as_pinned` replaces it.
+
 **Frozen-output risk: MEDIUM, rebuild-only.** Nothing published changes; a from-scratch build now
 emits twenty sources, the four appended last. The first 1,715 lines of the taxonomy CSV are still
-byte-frozen, and the fifteen archive-only sources still declare no sidecars.
+byte-frozen, and the fifteen archive-only sources still declare no sidecars. *Update 2026-12-12:*
+the first 1,715 lines are no longer byte-identical: the curation changed 1,438 of the 1,714 rows
+they hold, and 478 of the 600 Tara Pacific rows. Nothing published changed with it.
 
 ---
 
@@ -658,153 +698,138 @@ does not.*
 
 ---
 
-## Data inconsistencies in `planktonzilla_taxonomy.csv` (KI-8 – KI-13, KI-31)
+## Data inconsistencies in `planktonzilla_taxonomy.csv` (KI-12, KI-31, KI-33 – KI-37)
 
-KI-1..KI-7, KI-16 and KI-24 above concern **code behavior**. KI-8..KI-13 below concern **data**
-defects in the frozen `planktonzilla_taxonomy.csv` itself, found by a two-method audit on
-**2026-07-13**
-(deterministic checks + a 27-agent adversarially-verified multi-lens audit; every finding
-below survived independent re-verification, and candidate findings explained by a legitimate
-convention were discarded — see *Verified non-issues*). The CSV is **not edited**: the
-datasets and models derived from it are published and frozen on HuggingFace Hub, so these are
-recorded here and **pinned** by `tests/test_taxonomy_known_issues.py` rather than corrected.
+KI-1..KI-7, KI-16 and KI-24 above concern **code behavior**. The entries below concern **data**
+in `planktonzilla_taxonomy.csv` itself. The first of them, KI-8..KI-13, were found by a
+two-method audit on **2026-07-13** (deterministic checks + a 27-agent adversarially-verified
+multi-lens audit; every finding survived independent re-verification, and candidate findings
+explained by a legitimate convention were discarded — see *Verified non-issues*). The CSV was
+**not edited** then: the datasets and models derived from it were published and frozen on
+HuggingFace Hub — which they still are, while the table in the repository no longer is — so its
+defects were recorded here and **pinned** by `tests/test_taxonomy_known_issues.py` rather than
+corrected.
+
+The team's manual curation of 2026-12-12 (KI-33) corrected the table itself. It resolved KI-8,
+KI-9, KI-10 and KI-13, whose entries moved to [`RESOLVED_ISSUES.md`](RESOLVED_ISSUES.md); it left
+KI-12 and KI-31 open; and it opened KI-34 to KI-37 on what it did not review or left undecided.
+The test of a resolved entry now guards against its return. The test of an open entry pins the
+table as it stands, so that a correction turns it red and is recorded here in the same change.
 Row numbers are **0-based data rows** (CSV line = row + 2).
-
-## KI-8 — Rank-column contamination: a taxon in a rank slot its suffix contradicts
-
-**Where:** rows 945 (`neomoelleria cornuta`), 153 (`azadinium caudatum`), 1126
-(`pseudochattonella farcimen`), 817 (`katablepharis remigera`).
-
-**Today:** a taxon name is placed in a rank column that its own name-suffix contradicts,
-disagreeing with the same name's placement in dozens–hundreds of other rows:
-
-- row 945: `bacillariophyceae` (a `-phyceae` **class**, correctly in `Class` in 225 other
-  rows) is duplicated into both `Order` **and** `Family`.
-- row 153: `dinophyceae` (**class**) appears in `Order` as well as `Class`.
-- row 1126: `florenciellales` (an `-ales` **order**) appears in `Family` as well as `Order`.
-- row 817: `cryptophyta` (a **phylum**) appears in `Class` (should be `cryptophyceae`).
-
-**Frozen-output risk: data-side.** Correcting the slot changes that row's lineage in the
-published table. Document only. → data fix gated on a golden diff (`HARDEN-01`).
-
-## KI-9 — Uppercase value in a normalized column
-
-**Where:** row 671 (Dataset=`global_uvp5`, Raw_Labels=`Eukaryota`).
-
-**Today:** `proposed_label='Eukaryota'` — the *only* value with an uppercase letter across
-every normalized column (Kingdom..Species, `proposed_label`, `root_class`, `qualifier`) in all
-1,485 rows; the convention is lowercase. (`Raw_Labels` legitimately preserves source casing.)
-Should read `eukaryota`.
-
-**Frozen-output risk: data-side.** A case-sensitive consumer keying on `proposed_label` treats
-this as a distinct class; changing it alters the label set. Document only.
-
-## KI-10 — Contradictory `plankton` flag for identical fish-egg taxa
-
-**Where:** rows 389/390 (`clupeiformes`, qualifier `egg`) and 645/646 (`engraulidae`,
-qualifier `egg`).
-
-**Today:** within each pair the rows are identical in `proposed_label`, `qualifier`, `living`,
-`root_class`, and every `*_ID` column, yet one is `plankton=True` and the other `False`. Both
-are fish eggs (ichthyoplankton), so no axis justifies the split. *Secondary (semantic, softer):*
-for `teleostei`, adult `full_body` rows are `plankton=True` while `larvae` rows are `False` —
-backwards, since larvae are the planktonic stage; this is a judgement call, not a strict
-same-key contradiction.
-
-**Frozen-output risk: data-side.** Correcting either flag changes the `plankton` column.
-Document only.
 
 ## KI-12 — Integer IDs serialized as floats
 
-**Where:** `aphia_ID` (1293/1293), `NCBI_ID` (1263/1263), `BOLD_ID` (1262/1262) — *every*
-non-empty cell.
+**Where:** `aphia_ID` (1,959/1,959), `NCBI_ID` (1,730/1,730), `BOLD_ID` (625/625) — *every*
+non-empty cell of the 2,358 rows. When this was recorded on 2026-07-13 the counts were 1293, 1263
+and 1262.
 
 **Today:** numeric identifiers are stored as `"12345.0"` (a pandas `int→float` coercion in
 NaN-bearing columns), not `"12345"`. `wikidata_ID` is clean (`Qxxxx`); `ecotaxa_ID` is clean
-integers / `;`-joined lists. Extends **KI-7** (pandas-vs-polars null/dtype handling).
+integers / `;`-joined lists (what those integers identify is KI-35). Extends **KI-7**
+(pandas-vs-polars null/dtype handling).
+
+**Kept on purpose (2026-12-12).** The team's manual curation (KI-33) did not change the form.
+`pz_apply_curation`, the tool that applied it, writes every numeric identifier as `X.0`, so the
+rows it did not change kept their bytes and the diff of the table shows the team's changes and
+nothing else. Pinned by `test_ki12_float_serialized_ids` and by
+`tests/test_apply_taxonomy_curation.py::test_the_shipped_table_is_in_the_serialisation_the_tool_writes`.
 
 **Frozen-output risk: HIGH (systematic).** Re-serializing as ints rewrites every ID cell's
 string form in the published CSV. Document only; if fixed, gate on a golden diff. → `HARDEN-01`.
-
-## KI-13 — External ID reused across distinct taxa
-
-**Where:** `NCBI_ID` `418941.0` (`discosphaera tubifera` + `rhabdosphaera clavigera`),
-`418932.0` (`calciopappus caudatus` + `ophiaster`), `2723146.0` (`gonyaulax verior` +
-`sourniaea diacantha`); `wikidata_ID` `Q25364681` (1 genuine collision).
-
-**Today:** these taxid / QID values are stamped on genuinely different taxa (their other ID
-columns differ, confirming distinctness). A larger bucket — ~25 NCBI, 5 aphia, 6 wikidata
-cases — is **coarse-rank propagation**: a parent's ID reused on descendant/species rows (e.g.
-the genus `chaetoceros` taxid on `chaetoceros dadayi`), an ID-**precision** limitation rather
-than a hard error; and a few apparent collisions are real taxonomic **synonyms** correctly
-sharing one taxid (e.g. `ceratoneis closterium` ≡ `cylindrotheca closterium`). The **forward**
-direction is clean — no taxon carries two IDs in any column.
-
-**Frozen-output risk: data-side.** Correcting an ID changes the published `*_ID` columns.
-Document only.
 
 ---
 
 ## KI-31 — One source label, two different taxa: `Raw_Labels` disagreements across datasets
 
-**Where:** 20 of the 1,622 distinct `Raw_Labels` values, touching 80 rows. Enumerated with their
-adjudication in [`LABEL_CONSISTENCY_WAIVERS.json`](LABEL_CONSISTENCY_WAIVERS.json); reported by
-`utils/verify_label_consistency.py` and gated by `tests/test_taxonomy_label_consistency.py`.
+**Where:** 7 of the 1,622 distinct `Raw_Labels` values (case and whitespace ignored), touching 17
+rows. Enumerated with their adjudication in
+[`LABEL_CONSISTENCY_WAIVERS.json`](LABEL_CONSISTENCY_WAIVERS.json); reported by
+`utils/verify_label_consistency.py` (console script `pz_verify_labels`) and gated by
+`tests/test_taxonomy_label_consistency.py`.
 
 **Today:** `Raw_Labels` is the key `build_taxonomy_lookup` joins on, so two rows sharing one are
-describing the same imagefolder class directory in two different source datasets. For 20 labels
-they publish different taxa:
+describing the same imagefolder class directory in two different source datasets. For 7 labels
+they publish different taxa, or different buckets. The check sorts a disagreement into one of
+three kinds. A `lineage_contradiction` (ERROR) names different taxa at a rank both lineages
+populate. A `rank_inflation` (ERROR) extends one lineage past the other with nothing
+contradicting, so the label is published finer than it supports. A `label_disagreement` (WARN)
+has neither — the deepest populated rank is the same on both sides, or absent on both — but the
+label differs. Today there are 3 of the second kind, 4 of the third and no contradiction:
 
-- **5 `lineage_contradiction`** — the two lineages name different taxa at a rank both populate.
-  `Creseidae` is published as the family `creseidae` by `global_uvp5` and as `clio pyramidata`
-  (family `cliidae`) by three others. `cladocera` — the crustacean group — is published by
-  `zoocamnet` as the genus `cladoceramus`, `Class=bivalvia`, `Phylum=mollusca`, carrying an
-  `aphia_ID` the authority snapshot resolves to the class *Bivalvia*.
-- **13 `rank_inflation`** — one side extends the other with nothing contradicting, so the label is
-  published finer than it supports. `Harpacticoida` is the order `harpacticoida` (aphia 1102) in
-  five datasets and the genus `euterpina` (aphia 115348) in three. The starkest are the buckets:
-  `unknown` carries `Class=thecofilosea` in `global_uvp5`, `other_living` carries
-  `Order=monstrilloida` in `zooscan`, and `filament` — a morphology — carries
-  `Class=cyanophyceae` in `zoolake`.
-- **2 `label_disagreement`** (WARN) — two non-taxonomic buckets named differently
-  (`darkrods` → `other` / `shape`), with no rank cell on either side. No image gets a taxon it
-  should not have; vocabulary drift, not a taxonomy defect.
+- **3 `rank_inflation`.** `actinula`, a hydrozoan larval stage, is the class `hydrozoa` in
+  `global_uvp5` (row 790) and the species `solmundella bitentaculata` in `zooscan` (row 1279);
+  the team reviewed both rows, gave both the qualifier `larvae` and kept each taxon.
+  `aulatractus` is the label `aulatractus`, with no rank and no identifier, in `global_uvp5` (row
+  147) and the family `aulosphaeridae` in `uvp6net` (row 150); both rows were reviewed. `unknown`
+  is a non-living bucket with no rank in `zoolake` (row 1471) and the class `thecofilosea` in
+  `global_uvp5` (row 1339), a living row the team did not review (KI-34).
+- **4 `label_disagreement`.** `crumple sphere` is the living bucket `other_living` in
+  `flowcamnet` (row 1231, reviewed) and the artefact bucket `shape` in `planktoscope`,
+  `tara_pacific_bongo` and `tara_pacific_decknet` (rows 1244, 1879 and 2012, not reviewed).
+  `darkrods` is `other` in `global_uvp5` (row 1015) and `shape` in `flowcamnet` (row 1232), and
+  `fiber_detritus` is `detritus` in `planktoscope` (row 542) and `fiber` in `zoocamnet` (row
+  705); those four rows are non-living, with no rank. `megalopa`, a larval stage of crabs, is
+  `brachyura` in `zoocamnet` and `zooscan` (rows 521 and 523) and `decapoda` in `global_uvp5`
+  (row 514). All three were reviewed and are `juvenile`, and their lineages are identical down to
+  the order `decapoda`: Brachyura is an infraorder, and the table has no column for it.
 
-**Where the `creseidae` case comes from** (found 2026-09-02, by widening the finding-1.7 guard to all
-seven rank columns). `zooscan` carries *both* readings: its `Creseidae` folder maps to `clio pyramidata`
-(family Cliidae) while its `Creseidae acicula` folder maps to `creseis acicula` (family Creseidae). Three
-pre-existing rows and EcoTaxa itself put the folder in Creseidae; only that one zooscan row does not, and
-`build_tara_pacific_taxonomy.py`'s `verbatim` rule copied it into `tara_pacific_hsn` and
-`tara_pacific_manta` because the class-dir name matched. So the disagreement is one wrong row propagated
-three times, not three independent judgements — which makes it the cheapest of the mislabels to correct
-once the golden-diff gate exists. Recorded in `RANK_DEPARTURES` in the builder, and rendered as section
-B4 of `TARA_PACIFIC_TAXONOMY_RECONCILIATION.md`.
+**Older findings and new ones.** `actinula`, `unknown`, `darkrods` and `fiber_detritus` stood
+before the team's manual curation of 2026-12-12 (KI-33); the rows of the last three were not in
+its sheet. `aulatractus`, `crumple sphere` and `megalopa` are new with it: before it, each of the
+three folders was published the same way in every dataset (`aulosphaeridae`, `shape` and
+`decapoda`), and the curation changed some of its rows and not the others.
 
-Three of the twenty are **not** defects and are recorded as such: `heterocapsa triquetra` /
-`kryptoperidinium triquetrum` is one organism under two names (the snapshot has aphia 110153 as
-`unaccepted` with that valid name, and all three rows share NCBI taxid 66468), and the two
-bucket-naming cases above.
+**How they are adjudicated.** Two are recorded as rank-inflation defects (`actinula`,
+`unknown`), three as needing taxonomic adjudication because the committed evidence does not
+settle them (`aulatractus`, `crumple sphere`, `megalopa`), and two as bucket naming, which is not
+a defect (`darkrods`, `fiber_detritus`): no image under them is given a taxon it does not have.
+Each waiver says what the taxonomists need to decide.
+
+**History.** The check was added on 2026-09-01 and found 20 labels on 80 rows: 5
+`lineage_contradiction`, 13 `rank_inflation` and 2 `label_disagreement`. They were adjudicated as
+15 defects, 3 non-defects (`heterocapsa triquetra` / `kryptoperidinium triquetrum`, one organism
+under two names, and `darkrods` and `fiber_detritus`), 1 question for taxonomic adjudication and 1
+difference of rank treatment. The curation settled 16 of the 20, among them these:
+
+- `Harpacticoida`, the order `harpacticoida` (aphia 1102) in five datasets and the genus
+  `euterpina` (aphia 115348) in three, is the order on all eight rows.
+- `Creseidae`, the family `creseidae` in `global_uvp5` and `clio pyramidata` (family `cliidae`)
+  in three others, is the family on all four rows. That case was found on 2026-09-02: one wrong
+  `zooscan` row had been copied into `tara_pacific_hsn` and `tara_pacific_manta` by the
+  `verbatim` rule of `build_tara_pacific_taxonomy.py`, because the class-dir name matched. It is
+  recorded in `RANK_DEPARTURES` in that builder and in section B4 of
+  `TARA_PACIFIC_TAXONOMY_RECONCILIATION.md`.
+- The buckets `other_living`, which carried `Order=monstrilloida` in `zooscan`, and `filament`, a
+  morphology that carried `Class=cyanophyceae` in `zoolake`, have no rank in any dataset now.
+- `cladocera`, which `zoocamnet` published as the bivalve genus `cladoceramus`, is `diplostraca`,
+  with a lineage down to the class `branchiopoda`, in both datasets.
+- Every `Heterocapsa_triquetra` row is `kryptoperidinium triquetrum` (KI-37).
 
 **Why the existing checks do not catch it.** `verify_taxonomy_ids.py` works *vertically* — it takes
 the taxon a row claims and asks WoRMS / NCBI / Wikidata whether the identifiers agree — and groups
 its findings by `proposed_label`, which files the two disagreeing rows under *different* taxa and
-so never puts them side by side. Both `Harpacticoida` rows pass all 23 of its checks, because aphia
-115348 genuinely *is* Euterpina; it is simply attached to a class directory that says
-Harpacticoida. The 2026-07-13 audit's two clean results are on adjacent axes and both still hold:
-a `(Dataset, Raw_Labels)` pair never maps two ways (0 duplicates), and each `proposed_label` has
-exactly one lineage (0 conflicts). The direction nothing tested is `Raw_Labels` → one taxon
-*across* datasets.
+so never puts them side by side. Both `Harpacticoida` rows passed all 23 of its checks, because
+aphia 115348 genuinely *is* Euterpina; it was simply attached to a class directory that says
+Harpacticoida. The 2026-07-13 audit's two clean results are on adjacent axes and both still hold
+on the curated table: a `(Dataset, Raw_Labels)` pair never maps two ways (0 duplicates), and each
+`proposed_label` has exactly one lineage (0 conflicts). The direction nothing tested is
+`Raw_Labels` → one taxon *across* datasets.
 
-**Consequence:** this is a ceiling on measured accuracy, not only a tidiness problem. Images in the
-80 affected rows carry a taxon their folder name does not support, so a classifier is trained and
-scored against partly-wrong ground truth — and the affected labels are coarse, high-count ones
-(`foraminifera` spans 9 rows, `annelida` and `neoceratium` 7 each).
+**Consequence:** this is a ceiling on measured accuracy, not only a tidiness problem. Images in
+the affected rows carry a taxon or a bucket their folder name does not support, so a classifier is
+trained and scored against partly-wrong ground truth. 17 rows are affected now. When the check was
+added there were 80, and the affected labels were coarse, high-count ones (`foraminifera` spanned
+9 rows, `annelida` and `neoceratium` 7 each); the curation settled all three.
 
-**Frozen-output risk: data-side.** Correcting a row changes its published lineage. Document only,
-and gate a data fix on a golden diff (`HARDEN-01`). The check itself is network-free — one pass
-over the committed CSV — so it runs on every push, and a NEW disagreement (a CSV edit, or a new
-source dataset reusing an existing label for a different taxon) arrives unwaived and turns the
-suite red.
+**How new findings are handled.** The check is network-free — one pass over the committed CSV —
+so it runs on every push. `uv run pz_verify_labels` prints the findings no waiver covers and exits
+non-zero if there is one; `--all` adds the waived findings and `--json` prints them as JSON. A NEW
+disagreement (a CSV edit, or a new source dataset reusing an existing label for a different taxon)
+arrives unwaived and turns the suite red. A finding is a question for the taxonomists: it is
+waived, with its reason, until they settle it, and the waiver goes when the finding does.
+
+**Frozen-output risk: data-side.** A correction changes the published label or lineage of the
+rows it touches at the next re-sync (KI-33).
 
 ---
 

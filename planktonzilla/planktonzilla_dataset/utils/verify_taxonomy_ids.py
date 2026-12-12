@@ -116,8 +116,11 @@ KEY_COLS = ("Dataset", "Raw_Labels")
 ID_COLS = (*ID_STR_COLS, *ID_NUM_COLS)
 # The authority behind each ID column. ``BOLD_ID`` and ``ecotaxa_ID`` have no verification
 # authority wired up here: BOLD's taxonomy browser exposes no stable by-id JSON record, and
-# EcoTaxa category ids are a per-project UI vocabulary, not a nomenclatural authority. Both are
-# still checked INDIRECTLY, through Wikidata's P3606 round-trip for BOLD.
+# EcoTaxa category ids are a per-project UI vocabulary, not a nomenclatural authority. Only the
+# three columns below are loaded into ``Taxon.ids``, so neither is checked, not even indirectly:
+# the P3606 (BOLD) branch of the claim replay in ``check_wikidata`` never fires. An earlier
+# version of this comment said BOLD was covered through that round-trip; it was not
+# (utils/AUTHORITY_VERIFICATION.md, "Coverage").
 ID_COL_AUTHORITY = {"aphia_ID": "worms", "NCBI_ID": "ncbi", "wikidata_ID": "wikidata"}
 
 # Severity ladder. ERROR = evidence the identifier denotes a different organism than the row
@@ -1103,7 +1106,9 @@ def check_wikidata(taxon: Taxon, wikidata: dict) -> list[Finding]:
     """Verify a taxon's ``wikidata_ID`` and replay the original ID harvest against Wikidata.
 
     The CSV's ``aphia_ID`` / ``NCBI_ID`` / ``BOLD_ID`` were read off this Qcode's P850 / P685 /
-    P3606 claims. Re-reading them says whether the harvest is still what Wikidata asserts.
+    P3606 claims. Re-reading them says whether the harvest is still what Wikidata asserts. Only
+    the aphia and NCBI claims are replayed in practice: ``BOLD_ID`` is not among the columns
+    loaded into ``Taxon.ids`` (``ID_COL_AUTHORITY``), so the BOLD branch below never fires.
 
     Args:
         taxon: The taxon under test.

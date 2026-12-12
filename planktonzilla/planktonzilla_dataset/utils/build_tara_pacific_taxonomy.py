@@ -45,13 +45,16 @@ describe it:
   ``bacillariophyta``; ``Vorticella`` is in the order ``sessilida``; the ``Creseidae``
   defect is repaired. Three still describe committed rows: ``proteobacteria`` /
   ``cyanobacteria``, ``tintinnidiidae`` / ``codonellopsidae`` and ``neoceratium`` /
-  ``tripos``. Two differences from EcoTaxa's tree are new and have no entry: the class
-  ``insecta`` on four rows, and ``Chaetoceros inter ciliate`` filed under ``ciliophora``.
+  ``tripos``. Two rank names that differ from EcoTaxa's tree are new and have no entry: the
+  class ``insecta`` on four rows, and ``Chaetoceros inter ciliate`` filed under
+  ``ciliophora``. (The curation also left blank, on twelve rows, ranks the tree names, and
+  named, on three rows, ranks the tree leaves blank; this record never covered either kind.)
 * :data:`RANK_GAP_FILLS` — its one entry. The ``Order`` of ``branchiostoma lanceolatum`` is
   blank again, and that row is one of eight in the block that skip a rank (KI-36).
-* The ``ecotaxa_ID`` paragraph below, and ``_ECOTAXA_ID_NOTE`` in the report. The 464 rows
-  the team reviewed now carry one modern id each, and the legacy crosswalk survives on 47
-  non-living rows only (KI-35).
+* The ``ecotaxa_ID`` paragraph below, the comment on that column in :func:`build_rows`, and
+  ``_ECOTAXA_ID_NOTE`` in the report. The 464 rows the team reviewed now carry one id each,
+  meant as today's EcoTaxa taxon id (two carry 840627, which is not an EcoTaxa id), and the
+  legacy crosswalk survives on 47 non-living rows only (KI-35).
 
 The records are left as written, because the reconciliation report was generated from them.
 ``tests/test_tara_pacific_taxonomy.py`` pins how the committed block differs from EcoTaxa's
@@ -89,7 +92,11 @@ How a row is decided — four cascading rules, most-specific first
    exists as a ``proposed_label``, reuse that label, its seven ranks and its five external
    IDs verbatim. Reusing the IDs (rather than EcoTaxa's aphia id) is what keeps
    ``tests/test_taxonomy_known_issues.py::test_forward_id_mapping_is_clean`` green: one
-   taxon must never carry two values of one ID column.
+   taxon must never carry two values of one ID column. (Status 2026-12-12: since the team's
+   manual curation of 2026-12-12 (KI-33) that test covers the four authority identifier
+   columns only, ``wikidata_ID``, ``aphia_ID``, ``NCBI_ID`` and ``BOLD_ID``, not
+   ``ecotaxa_ID`` (KI-35), and it also fails when a label is filled on some of its rows and
+   blank on others.)
 3. DERIVE. Otherwise build the seven ranks from the EcoTaxa lineage, then RECONCILE the
    higher ranks against the CSV: the deepest ancestor that already exists as a
    ``proposed_label`` donates its own rank and everything above it, so a genus new to this
@@ -493,10 +500,10 @@ RANK_DEPARTURES = {
 }
 
 # A rank the frozen EcoTaxa lineage leaves blank while asserting DEEPER ones, filled by
-# hand. The master CSV has no such hole in any of its 1714 pre-existing rows, and
-# tests/test_sankey.py enforces that: a ribbon that stops must not resume, or a rank is
-# silently skipped in the published label graph. `_assert_no_rank_gaps` fails the build if a
-# hole survives, so this table can never be quietly outgrown.
+# hand. When the block was drafted the master CSV had no such hole in any of its 1714
+# pre-existing rows, and tests/test_sankey.py enforced that: a ribbon that stops must not
+# resume, or a rank is silently skipped in the published label graph. `_assert_no_rank_gaps`
+# fails the build if a hole survives, so this table can never be quietly outgrown.
 #
 # Keyed by proposed_label -> {rank: value}. One entry today:
 #
@@ -511,7 +518,8 @@ RANK_DEPARTURES = {
 #
 # Status 2026-12-12: a record of the draft. The team's manual curation of 2026-12-12 (KI-33)
 # blanked this `Order` again, and the committed table is no longer free of such holes: 49 of
-# its rows skip a rank, eight of them in this block (KI-36).
+# its rows skip a rank, eight of them in this block (KI-36), and tests/test_sankey.py now pins
+# the ribbons that carry a hole instead of forbidding them.
 RANK_GAP_FILLS = {
     "branchiostoma lanceolatum": {"Order": "amphioxiformes"},
 }
@@ -860,6 +868,9 @@ def build_rows(class_map, taxa, master_rows):
             # when there is no donor — it is never minted here, because it is a legacy
             # crosswalk in a DIFFERENT id space from today's EcoTaxa taxon ids. See the
             # module docstring; the authoritative id lives in tara_pacific_classes.tsv.
+            # Status 2026-12-12: that describes the column as it was when the block was
+            # drafted. The team's manual curation of 2026-12-12 (KI-33) wrote today's EcoTaxa
+            # taxon ids into it on the rows it reviewed, so it now mixes two id spaces (KI-35).
             row.setdefault("ecotaxa_ID", "")
 
         rows.append(row)

@@ -157,8 +157,9 @@ def test_r1_a_sheet_row_replaces_the_table_row_cell_for_cell():
 
 
 def test_r1_takes_every_cell_from_the_sheet_the_flags_included():
-    """`plankton`, `living` and `root_class` decide what is published as plankton: R1 takes them from the sheet like
-    every other cell. Here the sheet differs from the table in all 17 columns but the key, and only the key survives."""
+    """`plankton`, `living` and `root_class` say what an image shows and whether it counts as plankton: R1 takes them
+    from the sheet like every other cell. Here the sheet differs from the table in all 17 columns but the key, and only
+    the key survives."""
     table = _table(
         _table_row(  # a diatom chain the table files as a dead copepod
             "flowcam",
@@ -482,7 +483,7 @@ def test_rows_left_on_a_label_the_sheet_abandoned_are_reported():
 
 def test_left_behind_labels_are_listed_most_rows_first_then_by_name_and_only_where_rows_were_left():
     """The listing is most rows first, then by name, so that a run prints the same summary every time it is made; a
-    label that no row outside the sheet carries any more (`none`) is not listed: there is nothing to look at.
+    label that no row outside the sheet carries (`none`) is not listed: there is nothing to look at.
 
     Eight labels leave two rows each, so their order can only come from their names.
     """
@@ -1436,8 +1437,8 @@ def test_a_table_reached_through_a_symlink_stays_a_symlink(tmp_path):
 
 
 def test_the_cli_defaults_to_the_shipped_table(workspace, capsys, monkeypatch):
-    """`pz_apply_curation SHEET`, as the README gives it, works on the shipped table. Here the default is pointed at the
-    workspace table: no test aims the CLI at the real file."""
+    """`pz_apply_curation SHEET`, the dry run that the module docstring and the README show, works on the shipped
+    table. Here the default is pointed at the workspace table: no test aims the CLI at the real file."""
     table_path, sheet_path, table = workspace
     assert atc.DEFAULT_TAXONOMY_CSV_FILENAME == DEFAULT_TAXONOMY_CSV_FILENAME
     monkeypatch.setattr(atc, "DEFAULT_TAXONOMY_CSV_FILENAME", table_path)

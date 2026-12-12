@@ -28,9 +28,9 @@ Three things are guarded here:
   (c) THE CURATED STATE — what the curation left open or introduced in this block, pinned
       by identity so that a further change in EITHER direction turns a test red. Eight rows
       skip a taxonomic rank (KI-36). ``ecotaxa_ID`` is no longer one value per label: the
-      rows the team reviewed carry one modern id each, the others what the legacy crosswalk
-      left there (KI-35). And 33 rows differ from the lineage EcoTaxa's tree gives, 17 of
-      them by naming a rank differently.
+      rows the team reviewed carry one id each, meant as today's EcoTaxa taxon id, the
+      others what the legacy crosswalk left there (KI-35). And 33 rows differ from the
+      lineage EcoTaxa's tree gives, 17 of them by naming a rank differently.
 
 What is deliberately NOT tested any more: that re-running the builder reproduces the block.
 The block is hand-curated, so a rebuild cannot reproduce it and must not replace it. The
@@ -73,7 +73,8 @@ AUTHORITY_ID_COLUMNS = ("wikidata_ID", "aphia_ID", "NCBI_ID", "BOLD_ID")
 # The header and the 1,485-row base, the 229 frepj rows and the 44 daplankton rows are exactly
 # 1759 lines; the Tara Pacific rows follow them. The curation rewrote cells in every one of
 # those blocks, but it never added, dropped or moved a row, so the counts are what they were
-# when the block was appended.
+# before it. (When the block was first appended only 1,715 lines preceded it: the daplankton
+# rows were merged in front of it afterwards.)
 LINES_BEFORE_TARA_PACIFIC = 1759
 EXPECTED_ROWS = 600
 
@@ -228,9 +229,13 @@ def test_the_block_is_still_the_last_600_lines_in_class_map_order(tara_rows):
     This test was called ``test_the_rows_before_the_block_are_untouched``. It never read the
     bytes of those rows, and the name stopped being true: the team's manual curation of
     2026-12-12 (KI-33) changed 1,475 of the 1,758 rows in front of the block, on purpose. What
-    the curation did not do, anywhere, is add, drop or move a row, and that is what is checked
-    here. The order of the rows within the block used to be implied by the rebuild test that
-    was removed (see "The builder that drafted the block" below); it is asserted directly now.
+    the curation did not do, anywhere, is add, drop or move a row. This test checks what that
+    means for the block: the file still has the same number of lines, the block is still its
+    last 600, and the block's rows are in the class map's order. (A row moved elsewhere among
+    the lines in front of the block would not show here; the whole-file sha256 named in the
+    module docstring catches that.) The order within the block used to be implied by the
+    rebuild test that was removed (see "The builder that drafted the block" below); it is
+    asserted directly now.
     """
     lines = constants.DEFAULT_TAXONOMY_CSV_FILENAME.read_text(encoding="utf-8").splitlines()
     assert len(lines) == LINES_BEFORE_TARA_PACIFIC + EXPECTED_ROWS
@@ -324,8 +329,9 @@ def test_the_ecotaxa_ids_match_the_class_map_except_as_pinned(tara_rows):
     The builder never wrote this column. The draft inherited a legacy crosswalk from the rows
     of the other sources, in an id space that does not resolve against today's EcoTaxa, and
     left the cell blank where there was nothing to inherit. The team's manual curation of
-    2026-12-12 (KI-33) wrote one modern id into the cell of every row it reviewed, over
-    whatever the draft had left there. So the column now relates to
+    2026-12-12 (KI-33) wrote one id into the cell of every row it reviewed, over whatever the
+    draft had left there, meant as today's EcoTaxa taxon id (840627, on two rows, is not one;
+    see ``ECOTAXA_IDS_UNLIKE_THE_CLASS_MAP``). So the column now relates to
     ``tara_pacific_classes.tsv``, the map the importer names class dirs from, and that
     relation is what is pinned:
 
@@ -386,9 +392,10 @@ def _differences_from_the_ecotaxa_lineage(tara_rows):
     table for the taxon id the class map records, with the two functions the builder drafted
     the rows from: the anchor (the taxon itself, or the nearest phylogenetic ancestor of a
     morphological label) and its seven ranks. A node of the tree fills a rank only if EcoTaxa
-    gives it exactly that rank, so a node it leaves unranked fills none. Neither function
-    reads the master CSV, so the result depends on the committed rows and the two frozen
-    inputs, never on what the builder would build today.
+    gives it exactly that rank, so a node it leaves unranked fills none (a species also fills
+    an empty ``Genus`` with the first word of its binomial). Neither function reads the master
+    CSV, so the result depends on the committed rows and the two frozen inputs, never on what
+    the builder would build today.
     """
     taxa = builder.read_taxa()
     taxon_ids = {(entry["dataset"], entry["class_dir"]): entry["taxon_id"] for entry in builder.read_class_map()}
@@ -511,8 +518,9 @@ def test_the_curated_block_differs_from_the_ecotaxa_lineage_exactly_as_pinned(ta
       * 12 rows LEAVE BLANK a rank the tree names: ``ECOTAXA_RANKS_LEFT_BLANK``. The draft had
         two such rows, the genus of ``Atlanta`` in two sources, and the curation filled them
         in; these twelve came with the curation.
-      * 15 rows NAME A RANK THE TREE LEAVES BLANK: ``RANKS_NAMED_ONLY_HERE``. Twelve are as
-        drafted; three came with the curation.
+      * 15 rows NAME A RANK THE TREE LEAVES BLANK: ``RANKS_NAMED_ONLY_HERE``. On twelve the
+        pinned cells are as drafted (the draft also named the species ``morchella`` on the
+        ``Codonellopsis`` row, which the curation removed); three came with the curation.
 
     The size of each, per rank, is pinned once more as a figure. A new difference, the repair
     of a pinned one, or a rank renamed on either side turns this red.

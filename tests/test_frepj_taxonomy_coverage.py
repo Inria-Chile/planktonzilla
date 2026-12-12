@@ -75,12 +75,13 @@ GENUS_SENTINEL_EXPECTED = {
     "Insecta,Diptera,Chironomidae,Ge._unk_larva_stage,Ge._unk_larva_stage": "chironomidae",
 }
 
-# What the curation did change on those nine rows is one Family cell. On eight rows the label
-# is still what the row's own Family cell holds. On the Hydrachnidia row that cell is now
-# empty: the curation emptied it and gave the row AphiaID 738272, which
-# utils/authority_snapshot.json records as the SUBORDER Hydrachnidia. The table has no column
-# for a suborder, so the row's lineage now ends at the Order and the name survives only as
-# the label.
+# Of the cells the test below reads on those nine rows (Species, proposed_label and Family), the
+# curation changed one, a Family cell. On eight rows the label is still what the row's own Family
+# cell holds. On the Hydrachnidia row that cell is now empty: the curation emptied it and gave the
+# row AphiaID 738272, which utils/authority_snapshot.json records as the SUBORDER Hydrachnidia.
+# The table has no column for a suborder, so the row's lineage now ends at the Order and the name
+# survives only as the label. The curation changed ten other cells on these rows, none of which
+# the test reads: that AphiaID, three Orders, five BOLD_IDs and one qualifier.
 GENUS_SENTINEL_FAMILY_CELL_EMPTIED = {"Arachnida,Trombidiformes,Hydrachnidia,Ge._unk,Ge._unk"}
 
 _HIGHER_RANKS = ("Kingdom", "Phylum", "Class", "Order", "Family")
