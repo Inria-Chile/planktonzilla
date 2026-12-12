@@ -108,6 +108,20 @@ def test_table_row_count_anchor(rows):
     assert len({_key(r) for r in rows}) == len(rows)
 
 
+def test_the_flags_agree_with_root_class_on_every_row(rows):
+    """`living` is `True` exactly on the rows whose `root_class` is `living`, and every `plankton` row is one of them.
+
+    KNOWN_ISSUES.md lists the first as a verified non-issue; both held on all 2,358 rows before
+    and after the team's manual curation of 2026-12-12 (KI-33), which moved seven rows from
+    `artefact` to `living` and set `living` with them. Only the Tara Pacific block was checked
+    before (tests/test_tara_pacific_taxonomy.py::test_living_agrees_with_root_class), so a later
+    sheet that changes one of these columns without the others would have passed.
+    """
+    assert [_key(r) for r in rows if (r["living"] == "True") != (r["root_class"] == "living")] == []
+    assert [_key(r) for r in rows if r["plankton"] == "True" and r["living"] != "True"] == []
+    assert {r["plankton"] for r in rows} | {r["living"] for r in rows} == {"True", "False"}
+
+
 # --- KI-8 (RESOLVED 2026-12-12): no taxon sits in a rank slot its suffix contradicts ---
 # Endings that mark one rank, with the column each belongs in: the three KI-8 was about, and the zoological family
 # ending. `-aceae` is deliberately absent — it marks a family in botany, but two rotifer ORDERS (`collothecaceae`,
@@ -129,9 +143,11 @@ def test_ki8_no_rank_column_contamination(rows):
     """Regression guard: KI-8 was resolved by the team's manual curation of 2026-12-12 (KI-33).
 
     Rows 153, 817 and 1126 were repaired by BLANKING the slot the stray name sat in, so
-    `azadinium caudatum`, `katablepharis remigera` and `pseudochattonella farcimen` skip a rank
-    instead (KI-36, pinned below). Row 945, `neomoelleria cornuta`, was relabelled
-    `eucampia cornuta` and given a complete lineage.
+    `azadinium caudatum` and `pseudochattonella farcimen` skip a rank instead (KI-36, pinned
+    below). On row 817, and on row 1739, the daplankton row of the same species, the Order
+    `kathablepharidacea` was blanked as well, so `katablepharis remigera` skips two ranks,
+    Class and Order. Row 945, `neomoelleria cornuta`, was relabelled `eucampia cornuta` and
+    given a complete lineage.
     """
     columns = _rank_columns(rows)
     # The four names KI-8 listed, each now in its own rank column and nowhere else. Before the curation
@@ -370,8 +386,10 @@ def test_ki34_labels_the_reviewed_rows_left_live_on_outside_the_sheet(rows):
 
     A row outside the curation sheet keeps its own `proposed_label`, so a label the team renamed
     or split on the rows they reviewed lives on in the rows they did not. `pz_apply_curation`
-    reports exactly these counts when the sheet is applied; here, without the sheet, they are
-    pinned as the number of rows each label still has. 81 of the 85 rows are non-living parts
+    reports exactly these counts when the sheet is applied to the table as it stood before the
+    curation (applied to today's table it reports none: the reviewed rows already carry the
+    sheet's labels, so the sheet moves no row away from a label); here, without the sheet, they
+    are pinned as the number of rows each label still has. 81 of the 85 rows are non-living parts
     and buckets (`part<Crustacea`, `wing`, `dark`, ...); the four living ones are among the 14
     rows pinned above. Whether these rows should follow the reviewed rows to the new label is
     the team's decision, and it changes this pin.
@@ -525,9 +543,11 @@ def test_ki37_one_label_has_identifiers_but_no_lineage(rows):
 
     Labels ending in `_like` are new with the team's manual curation of 2026-12-12 (KI-33).
     Each stands for a look-alike: its rows have the qualifier `like` as well, no lineage, and —
-    this row apart — no identifier. This row has three, those of Tripos muelleri itself (BOLD
-    is blank). Before the curation it was labelled `tripos`, with that genus's lineage and
-    identifiers, and no row had an identifier without a lineage.
+    this row apart — no authority identifier (three of them carry an `ecotaxa_ID`, a column this
+    pin leaves out: 92 rows have one and no lineage, 94 did before the curation). This row has
+    three authority identifiers, those of Tripos muelleri itself (BOLD is blank). Before the
+    curation it was labelled `tripos`, with that genus's lineage and identifiers, and no row had
+    an authority identifier without a lineage.
     """
     orphans = [
         (*_key(r), r["proposed_label"], r["qualifier"], *(r[col] for col in AUTHORITY_ID_COLUMNS))

@@ -148,7 +148,9 @@ def test_numeric_ids_are_float_formatted(tara_rows):
         assert bad == [], f"{col}: {bad}"
 
     wikidata = [row["wikidata_ID"].strip() for row in tara_rows if row["wikidata_ID"].strip()]
-    # The message used to blame the builder's reuse rules. Since the curation the IDs are the team's own values.
+    # The message used to blame the builder's reuse rules. Since the curation the IDs are the team's own values, except
+    # on seven rows whose label only rows outside its sheet carry (`arthropoda`, `hexapoda`, `chromista`; KI-34): those
+    # keep the IDs the draft gave them.
     assert wikidata, "the block carries no wikidata ID at all"
     assert all(re.match(r"^Q\d+$", value) for value in wikidata)
 
@@ -377,8 +379,8 @@ def test_the_ecotaxa_ids_match_the_class_map_except_as_pinned(tara_rows):
 # committed block only while the block WAS the builder's output. It no longer is, and the builder's output has
 # moved as well, because it is derived from rows of the other sources, which the curation also changed. So the
 # three were retired, and the one test below takes their place. It keeps their guarantees for the rows that are
-# actually committed (every difference is written down, nothing written down has gone stale, the counts are what
-# was reviewed), and it reads those rows and the two frozen inputs only.
+# actually committed (every difference is pinned here, nothing pinned here has gone stale, the counts are what was
+# reviewed), and it reads those rows and the two frozen inputs only.
 #
 # The retired tests counted 19 "rows". They were 19 class-directory names: 29 rows of the draft. Counted the
 # same way, the committed block has 11 names, 17 rows.
@@ -518,9 +520,12 @@ def test_the_curated_block_differs_from_the_ecotaxa_lineage_exactly_as_pinned(ta
       * 12 rows LEAVE BLANK a rank the tree names: ``ECOTAXA_RANKS_LEFT_BLANK``. The draft had
         two such rows, the genus of ``Atlanta`` in two sources, and the curation filled them
         in; these twelve came with the curation.
-      * 15 rows NAME A RANK THE TREE LEAVES BLANK: ``RANKS_NAMED_ONLY_HERE``. On twelve the
-        pinned cells are as drafted (the draft also named the species ``morchella`` on the
-        ``Codonellopsis`` row, which the curation removed); three came with the curation.
+      * 15 rows NAME A RANK THE TREE LEAVES BLANK: ``RANKS_NAMED_ONLY_HERE``. The draft had
+        28 such rows. On 16 of them the curation removed every such name (among them the
+        genus and species the draft gave ``Metridinidae`` and ``Creseidae``, and the lineage
+        of the diatom genus Ctenophora it gave the three ``Ctenophora`` rows). On the other
+        twelve the pinned cells are as drafted (the draft also named the species ``morchella``
+        on the ``Codonellopsis`` row, which the curation removed); three came with the curation.
 
     The size of each, per rank, is pinned once more as a figure. A new difference, the repair
     of a pinned one, or a rank renamed on either side turns this red.

@@ -37,8 +37,9 @@ EXTRA_COLS = ("proposed_label", "plankton", "root_class", "qualifier")
 # to this vocabulary is pinned by ``tests/test_taxonomy_known_issues.py`` (KI-11).
 #
 # The last six terms (``juvenile`` .. ``poor_focus``) were introduced by the team's manual
-# curation of the table on 2026-12-12 (KI-33): life stage, colony form and image quality
-# that the earlier vocabulary folded into ``full_body``.
+# curation of the table on 2026-12-12 (KI-33) for life stage, colony form and image quality.
+# The 57 rows that carry one of them were ``full_body`` before, except
+# ``global_uvp5/with-eggs`` (now ``brooding``), which was ``egg``.
 QUALIFIERS = (
     "full_body",
     "larvae",

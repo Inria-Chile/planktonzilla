@@ -113,8 +113,9 @@ _REUSE_EXCEPTIONS = {
 # that the authority could not confirm one, which is the correct outcome rather than a gap to
 # fill later.
 #
-# The curation changed this list in three places. (The values were not pinned before it, only
-# the nine names.)
+# The curation changed this list in three places. (Before it the list held only the nine names;
+# of their values below, the tests further down pinned only the label of Kryptoperidium_foliaceum
+# and the blank AphiaID of Rhinomonas_nottbecki.)
 #   * Kryptoperidium_foliaceum, one of the nine, was moved to another species and carries that
 #     species' IDs: see test_source_spelling_is_kept_in_raw_labels_even_where_it_is_wrong.
 #   * Levanderina_fissa came over from _LAB_REUSE: see there.
@@ -144,6 +145,42 @@ _ID_COLS = ("wikidata_ID", "aphia_ID", "NCBI_ID", "BOLD_ID", "ecotaxa_ID")
 _TAXONOMY_COLS = ("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "proposed_label")
 # What a reused row has to share with its source: everything but the two key columns.
 _REUSED_COLS = (*_TAXONOMY_COLS, *_ID_COLS, "plankton", "living", "root_class", "qualifier")
+
+# The other columns of the two rows that came over with the curation: the seven rank cells
+# (_TAXONOMY_COLS without the label), the two flags and the qualifier. Until then each row was
+# compared with its source row in every column; these are pinned so that the move left none of
+# them unasserted. (The nine resolved on 2026-08-27 never had a source row; of these columns, this
+# file pins only the genus and species of Kryptoperidium_foliaceum for them.)
+_MOVED_COLS = (*_TAXONOMY_COLS[:-1], "plankton", "living", "root_class", "qualifier")
+_MOVED = {
+    "Cryptophyceae_Teleaulax": (
+        "chromista",
+        "cryptophyta",
+        "cryptophyceae",
+        "pyrenomonadales",
+        "geminigeraceae",
+        "teleaulax",
+        "",
+        "True",
+        "True",
+        "living",
+        "full_body",
+    ),
+    # Order and Family blank above the genus: one of the rank gaps of KI-36.
+    "Levanderina_fissa": (
+        "chromista",
+        "myzozoa",
+        "dinophyceae",
+        "",
+        "",
+        "levanderina",
+        "fissa",
+        "True",
+        "True",
+        "living",
+        "full_body",
+    ),
+}
 
 
 def _read_csv_rows():
@@ -239,17 +276,25 @@ def test_reused_rows_are_verbatim_copies_of_their_source():
 def test_resolved_rows_carry_the_label_and_ids_pinned_for_them():
     """A resolved row has no source row to be checked against, so its label and IDs are pinned.
 
-    New with the team's manual curation of 2026-12-12 (KI-33). Until then the resolved rows
-    were pinned by name only, and the curation showed what that leaves open: it rewrote the
-    label and three IDs of one of them, and it turned two reused rows into rows with values
-    of their own. The blanks are part of the pin (``Apocalathium_malmogiense`` has no
-    Wikidata id, ``Rhinomonas_nottbecki`` no AphiaID), so filling one in turns this red as
-    surely as changing a value does.
+    New with the team's manual curation of 2026-12-12 (KI-33). Until then only a few cells of
+    the resolved rows were pinned (their BOLD and EcoTaxa cells and one blank AphiaID in
+    ``test_resolved_rows_leave_unconfirmed_ids_blank_rather_than_guessed``, the genus and label
+    of ``Kryptoperidium_foliaceum`` in the last test of this file), and the curation showed
+    what that leaves open: it rewrote three IDs of that row along with its label, and it
+    turned two reused rows into rows with values of their own. The blanks are part of the pin
+    (``Apocalathium_malmogiense`` has no Wikidata id, ``Rhinomonas_nottbecki`` no AphiaID), so
+    filling one in turns this red as surely as changing a value does.
+
+    Those two rows had every column compared with a source row until the curation, so their
+    other columns (lineage, flags and qualifier) are pinned as well, in ``_MOVED``.
     """
     rows = {row["Raw_Labels"]: row for row in _daplankton_rows()}
 
     found = {label: tuple(rows[label][column] for column in _RESOLVED_COLS) for label in _RESOLVED}
     assert found == _RESOLVED
+
+    moved = {label: tuple(rows[label][column] for column in _MOVED_COLS) for label in _MOVED}
+    assert moved == _MOVED
 
 
 def test_the_sea_classes_are_a_subset_of_syke_ifcb_2022():
