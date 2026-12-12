@@ -18,8 +18,8 @@ data, and closes none of the findings.
 > `e4ebdd4` (2,331 authority findings with 59 ERROR; 20 `Raw_Labels` disagreements) are those of that
 > commit: on the curated table they are 1,530 with 18 ERROR, and 7. The text is left as written. Findings
 > **1.1**, **1.6** and **1.7** carry a dated note saying what changed for them. The published dataset and
-> the released models were not touched: both keep the pre-curation taxonomy, the dataset until the
-> maintainers rebuild or re-sync it on purpose.
+> the released models were not touched: both keep the pre-curation taxonomy, the dataset until a
+> build that took its taxonomy from the curated table is pushed to the Hub (KI-33).
 
 132 raw findings → 123 after dedup → **49 refuted outright**, 51 confirmed unanimously, 28 contested.
 A completeness sweep added 10 new candidates, 5 of which survived. **79 findings reported below.**

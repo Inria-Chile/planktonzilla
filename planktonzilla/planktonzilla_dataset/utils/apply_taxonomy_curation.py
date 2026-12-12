@@ -52,7 +52,10 @@ The table is pinned from several sides, and each pin is meant to be re-examined 
 bulk-updated: re-harvest the authority snapshot and regenerate the findings
 (``pz_verify_taxonomy --refresh-snapshot``, then ``--report``), re-adjudicate both waiver files
 (``AUTHORITY_WAIVERS.json``, ``LABEL_CONSISTENCY_WAIVERS.json``), and re-measure the numbers
-that ``tests/test_taxonomy_*.py`` and ``KNOWN_ISSUES.md`` record.
+that ``KNOWN_ISSUES.md`` records and that the tests pin: ``tests/test_taxonomy_*.py``,
+``test_frepj_taxonomy_coverage.py`` with its digest in
+``tests/fixtures/frepj/pre_frepj_taxonomy.sha256``, ``test_daplankton_taxonomy_coverage.py``,
+``test_tara_pacific_taxonomy.py`` and ``test_sankey.py``.
 
 Usage:
     pz_apply_curation SHEET                       # dry run: report what would change

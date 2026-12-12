@@ -174,7 +174,8 @@ The table in this repository is curated by hand by the project's taxonomists and
 What the cross-check finds is therefore put to them and recorded, never corrected by a script: KI-34 covers
 the rows the curation sheet did not contain, *echidnophaga* among them, and KI-37 the other five taxa. The
 dataset published on HuggingFace Hub is a separate matter: it stays frozen and carries the taxonomy from
-before the curation until the maintainers decide to re-sync it.
+before the curation until a build that took its taxonomy from the curated table is pushed to the Hub
+(KI-33).
 
 ## Findings per source dataset
 

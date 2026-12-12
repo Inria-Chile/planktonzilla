@@ -432,8 +432,9 @@ follows, in order (the waiver files, `AUTHORITY_VERIFICATION.md`, `KNOWN_ISSUES.
    which scans the Hub repository's default branch and so returns curated labels only once that
    branch serves the re-synced data.
 
-**The published dataset keeps the pre-curation taxonomy until a maintainer re-syncs it on
-purpose.** For the curation of 2026-12-12, step 4 has not been taken.
+**The published dataset keeps the pre-curation taxonomy until a build that took its taxonomy
+from the curated table is pushed to the Hub.** For the curation of 2026-12-12, no such build has
+been pushed.
 
 Step 4 is not the only command that re-syncs. A `pz_planktonzilla` run with a `base` re-reads
 the taxonomy of every row it carries over, because `sync_taxonomy` defaults to `true`, and the

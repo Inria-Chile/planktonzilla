@@ -52,9 +52,9 @@ describe it:
 * :data:`RANK_GAP_FILLS` — its one entry. The ``Order`` of ``branchiostoma lanceolatum`` is
   blank again, and that row is one of eight in the block that skip a rank (KI-36).
 * The ``ecotaxa_ID`` paragraph below, the comment on that column in :func:`build_rows`, and
-  ``_ECOTAXA_ID_NOTE`` in the report. The 464 rows the team reviewed now carry one id each,
-  meant as today's EcoTaxa taxon id (two carry 840627, which is not an EcoTaxa id), and the
-  legacy crosswalk survives on 47 non-living rows only (KI-35).
+  ``_ECOTAXA_ID_NOTE`` in the report. The 464 rows the team reviewed now carry one id each, an
+  EcoTaxa taxon id on all but the two that carry 840627, which is not one, and the legacy
+  crosswalk survives on 47 non-living rows only (KI-35).
 
 The records are left as written, because the reconciliation report was generated from them.
 ``tests/test_tara_pacific_taxonomy.py`` pins how the committed block differs from EcoTaxa's
@@ -869,8 +869,8 @@ def build_rows(class_map, taxa, master_rows):
             # crosswalk in a DIFFERENT id space from today's EcoTaxa taxon ids. See the
             # module docstring; the authoritative id lives in tara_pacific_classes.tsv.
             # Status 2026-12-12: that describes the column as it was when the block was
-            # drafted. The team's manual curation of 2026-12-12 (KI-33) wrote today's EcoTaxa
-            # taxon ids into it on the rows it reviewed, so it now mixes two id spaces (KI-35).
+            # drafted. The team's manual curation of 2026-12-12 (KI-33) wrote EcoTaxa taxon
+            # ids into it on the rows it reviewed, so it now mixes two id spaces (KI-35).
             row.setdefault("ecotaxa_ID", "")
 
         rows.append(row)

@@ -15,10 +15,10 @@ its tests. A number appearing here rather than in `KNOWN_ISSUES.md` means *resol
 *withdrawn*.
 
 The tests that file holds for a known issue are of two kinds, and the entries below use both
-words. A **pin** asserts a defect that is still open exactly as it stands, so that the table
-cannot change under it unnoticed: KI-12 and KI-34 to KI-37 are pinned. A **regression guard**
-asserts that a resolved defect has not come back: KI-8, KI-9, KI-10, KI-11 and KI-13 are
-guarded.
+words. A **pin** asserts an open entry exactly as it stands, whether a defect or a question the
+taxonomists have still to answer, so that the table cannot change under it unnoticed: KI-12 and
+KI-34 to KI-37 are pinned. A **regression guard** asserts that a resolved defect has not come
+back: KI-8, KI-9, KI-10, KI-11 and KI-13 are guarded.
 
 **Four entries were moved here on 2026-12-12: KI-8, KI-9, KI-10 and KI-13.** They are the
 first that a curation of the data resolved. In *the team's manual curation of 2026-12-12* the
@@ -75,7 +75,8 @@ given:
   corrected is the table in the repository, which is therefore no longer frozen. The
   artifacts published on HuggingFace Hub, the dataset `project-oceania/planktonzilla-17M` and
   the models trained on it, are still frozen: nothing was rebuilt, and the published dataset
-  keeps the old values until a maintainer re-syncs it from the table on purpose (**KI-33**).
+  keeps the old values until a build that took them from the table is pushed to the Hub; any
+  `pz_planktonzilla` run with a `base` takes them from the table by default (**KI-33**).
   `samples.json`, the scan of that dataset bundled with the repository, still counts 49,209
   `zoocamnet` images as `clupeiformes` and 32 `planktoscope` images as
   `neomoelleria cornuta`, two labels the table no longer contains.

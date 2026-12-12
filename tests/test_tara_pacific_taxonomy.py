@@ -28,9 +28,9 @@ Three things are guarded here:
   (c) THE CURATED STATE — what the curation left open or introduced in this block, pinned
       by identity so that a further change in EITHER direction turns a test red. Eight rows
       skip a taxonomic rank (KI-36). ``ecotaxa_ID`` is no longer one value per label: the
-      rows the team reviewed carry one id each, meant as today's EcoTaxa taxon id, the
-      others what the legacy crosswalk left there (KI-35). And 33 rows differ from the
-      lineage EcoTaxa's tree gives, 17 of them by naming a rank differently.
+      rows the team reviewed carry one id each, the others what the legacy crosswalk left
+      there (KI-35). And 33 rows differ from the lineage EcoTaxa's tree gives, 17 of them
+      by naming a rank differently.
 
 What is deliberately NOT tested any more: that re-running the builder reproduces the block.
 The block is hand-curated, so a rebuild cannot reproduce it and must not replace it. The
@@ -332,7 +332,7 @@ def test_the_ecotaxa_ids_match_the_class_map_except_as_pinned(tara_rows):
     of the other sources, in an id space that does not resolve against today's EcoTaxa, and
     left the cell blank where there was nothing to inherit. The team's manual curation of
     2026-12-12 (KI-33) wrote one id into the cell of every row it reviewed, over whatever the
-    draft had left there, meant as today's EcoTaxa taxon id (840627, on two rows, is not one;
+    draft had left there: an EcoTaxa taxon id (840627, on two rows, is not one;
     see ``ECOTAXA_IDS_UNLIKE_THE_CLASS_MAP``). So the column now relates to
     ``tara_pacific_classes.tsv``, the map the importer names class dirs from, and that
     relation is what is pinned:

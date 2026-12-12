@@ -24,9 +24,10 @@ That corrected most of the table, and it changed what this file pins:
 These tests PIN the table; they do NOT fix it. A failing assertion means the CSV has changed:
 update the pin deliberately, in the same change and together with the known-issue entry it
 belongs to, never silently. The table itself is no longer frozen. The datasets and models
-published on HuggingFace Hub still are: an edit of this table reaches them only when the
-maintainers deliberately rebuild the dataset from it, and no golden-output diff harness exists
-yet to compare such a rebuild with the published reference.
+published on HuggingFace Hub still are. An edit of this table reaches the published dataset when
+a build that took its taxonomy from the table is pushed to the Hub; any `pz_planktonzilla` run
+with a `base` takes it from the table by default (`sync_taxonomy` defaults to `true`; KI-33), and
+no golden-output diff harness exists yet to compare such a build with the published reference.
 
 KI-8..KI-13 were established by a two-method audit (deterministic checks + a 27-agent
 adversarially-verified multi-lens audit) on 2026-07-13, each independently re-verified;
@@ -417,13 +418,14 @@ def _ecotaxa_kind(value):
 def test_ki35_ecotaxa_id_mixes_two_id_spaces(rows):
     """Pin (KI-35): what `ecotaxa_ID` holds since the team's manual curation of 2026-12-12 (KI-33).
 
-    On the rows it reviewed, the team blanked the legacy crosswalk and wrote ids meant as today's
-    EcoTaxa taxon ids on 472 of them: every Tara Pacific row of the sheet, and eight others (KI-35
-    lists the values that are not). On the 352 rows it did not review the legacy values stayed:
-    106 `;`-lists and 21 single ids. The value alone does not say which id space a cell is from
-    (the legacy ids run from 111 to 750, and 233 and 342 are among the modern ones), so the mix
-    is pinned by count and by identity. Before the curation the column held 835 blanks, 925
-    single ids and 598 lists.
+    On the rows it reviewed, the team blanked the legacy crosswalk and wrote new ids on 472 of
+    them: every Tara Pacific row of the sheet, and eight others. They are EcoTaxa taxon ids but
+    840627; whether they are meant as the taxon the images were annotated with or as the one
+    EcoTaxa uses today is the open question of KI-35. On the 352 rows it did not review the
+    legacy values stayed: 106 `;`-lists and 21 single ids. The value alone does not say which id
+    space a cell is from (the legacy ids run from 111 to 750, and 233 and 342 are among the
+    modern ones), so the mix is pinned by count and by identity. Before the curation the column
+    held 835 blanks, 925 single ids and 598 lists.
     """
     assert Counter(_ecotaxa_kind(r["ecotaxa_ID"]) for r in rows) == {"blank": 1759, "single": 493, "list": 106}
     # A modern id names an EcoTaxa taxon, not a `proposed_label`, so the column is no longer one value per label.
