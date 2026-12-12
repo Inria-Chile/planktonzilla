@@ -5,7 +5,7 @@ This document is a SNAPSHOT of what the automated cross-check reports; the autho
 statement is the test suite `tests/test_taxonomy_authority_crosschecks.py`, which CI runs on every push to
 main and every pull request targeting main.
 
-**Regenerated on 2026-12-12, after the team's manual curation of 2026-12-12 (KI-33).** The project's
+**Rewritten on 2026-12-12, after the team's manual curation of 2026-12-12 (KI-33).** The project's
 taxonomists corrected the table by hand, in a sheet that was then merged into the CSV; the three registers
 were harvested again. Every number, table and figure below that describes the current state was measured
 on the curated table against that new snapshot, and every number given for the state before the curation

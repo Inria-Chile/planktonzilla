@@ -878,7 +878,7 @@ def test_a_sheet_key_that_is_not_text_is_refused(dataset, raw_label):
     ],
 )
 def test_a_label_with_two_lineages_or_two_sets_of_identifiers_is_refused(column, one_value, other_value):
-    """R3 needs one answer per label; a sheet that gives two is ambiguous, and which one is right is not ours to pick."""
+    """R3 needs one answer per label; a sheet that gives two is ambiguous, and which is right is for the team to say."""
     table = _table(_table_row("zooscan", "Copepoda", **COPEPODA), _table_row("zoocam", "Copepoda", **COPEPODA))
     one = _sheet_row("zooscan", "Copepoda", proposed_label="copepoda", Class="copepoda") | {column: one_value}
     other = _sheet_row("zoocam", "Copepoda", proposed_label="copepoda", Class="copepoda") | {column: other_value}

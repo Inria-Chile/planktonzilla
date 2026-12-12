@@ -59,8 +59,8 @@ and a recommended design with a migration plan.*
 > which holds the rows v1.0 was published from. The small legacy layer of §7.2 and §8 (13 id overrides, five
 > concept pins) was sized to regenerate the pre-curation file from a store built on it; the curated table
 > differs from that file in 3,614 cells of the 16 published columns on those 1,249 rows. Ids are no longer all
-> properties of the label: the four authority ids are, now without exception, but on the curated rows
-> `ecotaxa_ID` identifies the EcoTaxa category of one source class (458 of the 464 curated Tara Pacific rows
+> properties of the label: the four authority ids are, now without exception, but on the reviewed rows
+> `ecotaxa_ID` identifies the EcoTaxa category of one source class (458 of the 464 reviewed Tara Pacific rows
 > carry the id that `planktonzilla/dataset_import/tara_pacific_classes.tsv` records for their class; the value
 > 840627, on five rows, is those rows' `aphia_ID` and not an EcoTaxa taxon id, see KI-35), and the legacy
 > values survive only on rows the review did not cover. The column therefore differs between rows of the same
@@ -72,9 +72,11 @@ and a recommended design with a migration plan.*
 > ancestors" reads on seven slots, would today reject rows that follow WoRMS. Finally, the three modules that
 > write their own block of the table (§1) are now the record of how those blocks were first drafted, not their
 > source: the curation changed 189 of the 229 FREPJ rows and 478 of the 600 Tara Pacific rows, and the modules
-> are kept but not re-run against the table. The curation itself was applied with a new tool,
-> `utils/apply_taxonomy_curation.py`: a dry run by default, with a cell-level change log on request, as
-> requirement M5 asks, and one more module that parses and rewrites the file on its own.
+> are kept but not re-run against the table. A new tool, `utils/apply_taxonomy_curation.py`, reproduces the
+> curated table byte for byte from the pre-curation file and the spreadsheet: a dry run by default, with a
+> cell-level change log on request, as requirement M5 asks, but without M5's explicit flag for blanking an id
+> (it blanks one wherever the spreadsheet does, which is how the 1,243 BOLD ids went), and one more module that
+> parses and rewrites the file on its own.
 >
 > **Which numbers are no longer current.** Every count of rows, labels, ids, findings and waivers in §§1–5, and
 > each repeat of one in §§6–10, measures the pre-curation file. Those most likely to be reused, with their value
@@ -215,8 +217,9 @@ There is no identifier for a taxon other than its lowercase name. Consequences, 
 
 > **Update 2026-12-12.** Not all of this is still present in the repository table: the curation corrected the
 > three homonyms, the `Heterocapsa_triquetra` split and the four KI-8 rows, which the published dataset still
-> carries. The `tripos` / `neoceratium` split remains (56 rows against 11), as do three taxa with two parents
-> (`arcellinida`, `daphniidae`, `chydoridae`).
+> carries. The `tripos` / `neoceratium` split remains (56 rows against 11). Three taxa still have two parents,
+> but not the same ones: `arcellinida` and `daphniidae` still do, `bosminidae` and `sididae` no longer do, and
+> `chydoridae` now does; each conflict is one FREPJ row against the rest (KI-37).
 
 ### 2.4 Seven fixed rank columns lose precision
 
@@ -260,7 +263,10 @@ and an 86,618-line JSON diff in the same PR.
 > in place, so their sha256 is not the one pinned when this was written, and they are no longer sorted (111
 > adjacent pairs of rows are out of `proposed_label` order). It also changed 189 of the 229 FREPJ rows and 478 of
 > the 600 Tara Pacific rows, so those blocks are no longer what their builders wrote and the provenance reports
-> describe a first draft.
+> describe a first draft. The test lines cited above are those of the time of writing: the byte pin is now
+> `test_base_rows_are_pinned_byte_for_byte` (`tests/test_frepj_taxonomy_coverage.py:227-261`), pinned to the
+> curated bytes, and the row sums are at `test_taxonomy_known_issues.py:105` and
+> `test_taxonomy_label_consistency.py:373` (`test_taxonomy_lookup_equivalence.py:100` has not moved).
 
 The horizontal ledger PR #35 landed shows the alternative already working in this repository, and is worth
 copying rather than replacing. Its twenty adjudications are keyed by a hash of the finding's own values,
@@ -294,7 +300,8 @@ the training label and the caption are three separate code-defined derivations o
 > the repository table the defects recorded as KI-8, KI-9, KI-10 and KI-13, the Harpacticoida / Creseidae /
 > Cladocera mislabels and the *Ctenophora* homonym are corrected, the 13 FREPJ rows no longer diverge from their
 > label's ids, and KI-31 is down from 20 findings to 7; the published dataset still carries the uncorrected values
-> of its 15 sources.
+> of its 15 sources. The inventory test cited below as `tests/test_taxonomy_label_consistency.py:286-296` is
+> `test_the_shipped_inventory_is_exactly_what_was_adjudicated`, now at lines 371-383 and pinned to the 7.
 
 `planktonzilla-17M` v1.0, the paper and the four released models are pinned to today's column values, defects
 included, under the repository's zero-behavioural-drift rule (KNOWN_ISSUES KI-8, KI-9, KI-10, KI-12 and KI-13
@@ -748,12 +755,12 @@ planktonzilla/planktonzilla_dataset/planktonzilla_taxonomy.csv   GENERATED until
 .gitattributes                 merge=union on taxon.tsv, identifier.tsv, merged.tsv; eol=lf on *.tsv
 ```
 
-> **Update 2026-12-12.** The counts in this layout are pre-curation: the table now has 20 `qualifier` terms, 7
-> `Raw_Labels` disagreements and 18 authority ERROR findings to waive (not 20 and 59), and its `ecotaxa_ID` column
-> mixes the two id spaces this design keeps apart as `ecotaxa_legacy` and `ecotaxa` (KI-35). A store with one id
-> set per concept reproduces the curated table only with 416 `ecotaxa_ID` overrides, and `release/v1.0/` as sized
-> here (13 id rows, five concept pins) reproduces the published values only if it is generated from the
-> pre-curation file.
+> **Update 2026-12-12.** The counts in this layout are pre-curation: the table now has 20 `qualifier` terms
+> (not 14), 7 `Raw_Labels` disagreements (not 20) and 18 authority ERROR findings to waive (not 59), and its
+> `ecotaxa_ID` column mixes the two id spaces this design keeps apart as `ecotaxa_legacy` and `ecotaxa`
+> (KI-35). A store with one id set per concept reproduces the curated table only with 416 `ecotaxa_ID`
+> overrides, and `release/v1.0/` as sized here (13 id rows, five concept pins) reproduces the published values
+> only if it is generated from the pre-curation file.
 
 Why this and not the alternatives, in one line each. TSV/CSV is the only container that is line-diffable,
 spreadsheet-editable and read natively by polars, HF `datasets` and DuckDB; design C's YAML is eight times the

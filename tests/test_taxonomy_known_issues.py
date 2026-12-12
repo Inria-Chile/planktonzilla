@@ -7,8 +7,8 @@ records it (resolved issues are written up in the sibling `RESOLVED_ISSUES.md`).
 
 The table is hand-curated. In the team's manual curation of 2026-12-12 (KI-33) the taxonomists
 reviewed a spreadsheet of the table — "the curation sheet" below — that held 2,006 of its 2,358
-rows, living rows only, and the sheet's values were applied as they stand. That corrected most
-of the table, and it changed what this file pins:
+rows, every one of them living in the sheet, and the sheet's values were applied as they stand.
+That corrected most of the table, and it changed what this file pins:
 
   * KI-8, KI-9, KI-10 and KI-13 were RESOLVED by that curation. Their tests stay as regression
     guards: each asserts the fix and, where something of the same shape is left, pins that
@@ -158,7 +158,7 @@ def test_ki8_no_rank_column_contamination(rows):
     assert columns.get("dinophyceae") == {"Class"}
     assert columns.get("florenciellales") == {"Order"}
     assert columns.get("cryptophyta") == {"Phylum"}
-    # The rule behind those four, as far as the whole table proves it today: a name with one of the endings of
+    # The rule behind those four, as far as the curated table of 2026-12-12 proves it: a name with one of the endings of
     # RANK_OF_SUFFIX sits only in the rank column that ending marks.
     misplaced = {
         name: sorted(found)
@@ -387,7 +387,7 @@ def test_ki34_labels_the_reviewed_rows_left_live_on_outside_the_sheet(rows):
     A row outside the curation sheet keeps its own `proposed_label`, so a label the team renamed
     or split on the rows they reviewed lives on in the rows they did not. `pz_apply_curation`
     reports exactly these counts when the sheet is applied to the table as it stood before the
-    curation (applied to today's table it reports none: the reviewed rows already carry the
+    curation (applied to the curated table it reports none: the reviewed rows already carry the
     sheet's labels, so the sheet moves no row away from a label); here, without the sheet, they
     are pinned as the number of rows each label still has. 81 of the 85 rows are non-living parts
     and buckets (`part<Crustacea`, `wing`, `dark`, ...); the four living ones are among the 14
@@ -417,12 +417,13 @@ def _ecotaxa_kind(value):
 def test_ki35_ecotaxa_id_mixes_two_id_spaces(rows):
     """Pin (KI-35): what `ecotaxa_ID` holds since the team's manual curation of 2026-12-12 (KI-33).
 
-    On the rows it reviewed, the team blanked the legacy crosswalk and wrote today's EcoTaxa
-    taxon ids on 472 of them: every Tara Pacific row of the sheet, and eight others. On the 352
-    rows it did not review the legacy values stayed: 106 `;`-lists and 21 single ids. The value
-    alone does not say which id space a cell is from (the legacy ids run from 111 to 750, and
-    233 and 342 are among the modern ones), so the mix is pinned by count and by identity.
-    Before the curation the column held 835 blanks, 925 single ids and 598 lists.
+    On the rows it reviewed, the team blanked the legacy crosswalk and wrote ids meant as today's
+    EcoTaxa taxon ids on 472 of them: every Tara Pacific row of the sheet, and eight others (KI-35
+    lists the values that are not). On the 352 rows it did not review the legacy values stayed:
+    106 `;`-lists and 21 single ids. The value alone does not say which id space a cell is from
+    (the legacy ids run from 111 to 750, and 233 and 342 are among the modern ones), so the mix
+    is pinned by count and by identity. Before the curation the column held 835 blanks, 925
+    single ids and 598 lists.
     """
     assert Counter(_ecotaxa_kind(r["ecotaxa_ID"]) for r in rows) == {"blank": 1759, "single": 493, "list": 106}
     # A modern id names an EcoTaxa taxon, not a `proposed_label`, so the column is no longer one value per label.

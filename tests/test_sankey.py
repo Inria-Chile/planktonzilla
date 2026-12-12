@@ -428,7 +428,8 @@ def _real_rows():
 # leaves the pin alone, while filling or emptying a slot does not. The pin sees what the page
 # draws, and the generator takes the lineage of a label from the FIRST row that carries it, so
 # a gap on a later row of a label that the first row does not have would not show here. No
-# label has two lineages today, and the row-by-row pin of KI-36 is the one that would see it.
+# label has two lineages on the curated table of 2026-12-12, and the row-by-row pin of KI-36 is
+# the one that would see it.
 RIBBONS_WITH_A_HOLE = {
     ("Azadinium caudatum", ("Order",)): 1,
     ("Bacteriastrum", ("Order",)): 5,

@@ -8,12 +8,12 @@ Apply a manually curated sheet to ``planktonzilla_taxonomy.csv``.
 Why this exists
 ---------------
 The taxonomy table is curated by hand: the team reviews it as a spreadsheet and hands the
-corrected sheet back. Such a sheet is rarely the whole table (the review of 2026-12-12, KI-33,
-covered the living rows only), it may carry working columns the table does not have, and a
-spreadsheet does not preserve the file's serialisation. Replacing the CSV with an export of
-the sheet would therefore drop rows and rewrite every byte of the rest. This module *applies*
-the sheet instead, by the four rules below, and leaves untouched everything the sheet says
-nothing about.
+corrected sheet back. Such a sheet is rarely the whole table (the team's manual curation of
+2026-12-12, KI-33, covered the living rows only), it may carry working columns the table does
+not have, and a spreadsheet does not preserve the file's serialisation. Replacing the CSV with
+an export of the sheet would therefore drop rows and rewrite every byte of the rest. This
+module *applies* the sheet instead, by the four rules below, and leaves untouched everything
+the sheet says nothing about.
 
 Rules
 -----
@@ -305,7 +305,7 @@ def parse_table(text: str) -> tuple[list[str], list[tuple[str, dict[str, str]]]]
     """
     if not text:
         raise CurationError("the table is empty")
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         raise CurationError("the table starts with a byte-order mark: save it as plain UTF-8")
     # LF is the table's only line end. str.splitlines would also cut a field in two at a form feed, U+2028 and the like.
     lines = [line + "\n" for line in text.split("\n")]
