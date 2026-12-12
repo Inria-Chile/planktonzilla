@@ -37,7 +37,9 @@ root = pyrootutils.setup_root(
 
 import csv
 import datetime
+import os
 import stat
+import subprocess
 import sys
 import tomllib
 import types
@@ -154,16 +156,74 @@ def test_r1_a_sheet_row_replaces_the_table_row_cell_for_cell():
     assert (result.n_sheet_rows, result.n_sheet_rows_identical, result.n_kept_rows) == (1, 0, 0)
 
 
+def test_r1_takes_every_cell_from_the_sheet_the_flags_included():
+    """`plankton`, `living` and `root_class` decide what is published as plankton: R1 takes them from the sheet like
+    every other cell. Here the sheet differs from the table in all 17 columns but the key, and only the key survives."""
+    table = _table(
+        _table_row(  # a diatom chain the table files as a dead copepod
+            "flowcam",
+            "Chaetoceros socialis",
+            **COPEPODA,
+            Order="calanoida",
+            Family="calanidae",
+            Genus="calanus",
+            Species="calanus finmarchicus",
+            plankton="False",
+            living="False",
+            root_class="detritus",
+            ecotaxa_ID="1;2;3",
+        )
+    )
+    sheet = _sheet(
+        _sheet_row(
+            "flowcam",
+            "Chaetoceros socialis",
+            Kingdom="chromista",
+            Phylum="ochrophyta",
+            Class="bacillariophyceae",
+            Order="chaetocerotales",
+            Family="chaetocerotaceae",
+            Genus="chaetoceros",
+            Species="chaetoceros socialis",
+            proposed_label="chaetoceros socialis",
+            plankton="True",
+            living=True,
+            root_class="living",
+            qualifier="chain",
+            wikidata_ID="Q2",
+            aphia_ID=2,
+            NCBI_ID=3,
+            BOLD_ID=4,
+            ecotaxa_ID=5,
+        )
+    )
+    result = atc.apply_curation(table, *sheet)
+
+    assert result.text.splitlines()[1] == (
+        "flowcam,Chaetoceros socialis,chromista,ochrophyta,bacillariophyceae,chaetocerotales,chaetocerotaceae,chaetoceros,"
+        "chaetoceros socialis,chaetoceros socialis,True,True,living,chain,Q2,2.0,3.0,4.0,5"
+    )
+    assert {change[3] for change in result.changes} == set(HEADER) - {"Dataset", "Raw_Labels"}
+
+
 def test_r1_the_join_key_keeps_the_tables_bytes():
-    """`Raw_Labels` is the class-directory name: a no-break space typed into the sheet must not reach the table."""
-    table = _table(_table_row("lensless", "Alexandrium sp", **COPEPODA))
-    sheet = _sheet(_sheet_row("lensless", f"Alexandrium{NBSP}sp", proposed_label="alexandrium", Genus="alexandrium"))
+    """`Raw_Labels` is the class-directory name: no-break spaces typed into the sheet, however many, must not reach the
+    table."""
+    table = _table(
+        _table_row("lensless", "Alexandrium sp", **COPEPODA),
+        _table_row("lensless", "Pseudo nitzschia sp", proposed_label="old"),
+    )
+    sheet = _sheet(
+        _sheet_row("lensless", f"Alexandrium{NBSP}sp", proposed_label="alexandrium", Genus="alexandrium"),
+        _sheet_row("lensless", f"Pseudo{NBSP}nitzschia{NBSP}sp", proposed_label="pseudo-nitzschia", Genus="pseudo-nitzschia"),
+    )
     result = atc.apply_curation(table, *sheet)
 
     cells = _cells(result.text)
-    assert list(cells) == [("lensless", "Alexandrium sp")]
+    assert list(cells) == [("lensless", "Alexandrium sp"), ("lensless", "Pseudo nitzschia sp")]
     assert NBSP not in result.text
     assert cells["lensless", "Alexandrium sp"]["proposed_label"] == "alexandrium"
+    assert cells["lensless", "Pseudo nitzschia sp"]["proposed_label"] == "pseudo-nitzschia"
 
 
 def test_r1_an_exact_key_wins_over_the_no_break_space_fallback():
@@ -176,6 +236,21 @@ def test_r1_an_exact_key_wins_over_the_no_break_space_fallback():
     cells = _cells(result.text)
     assert cells["lensless", f"A{NBSP}sp"]["proposed_label"] == "new"
     assert cells["lensless", "A sp"]["proposed_label"] == "other"
+
+
+def test_r1_joins_on_the_pair_not_on_the_raw_label_alone():
+    """A `Raw_Labels` value is unique only within its dataset (hundreds recur across datasets): a sheet row for one
+    dataset is not a row of the others."""
+    table = _table(
+        _table_row("zooscan", "Copepoda", **COPEPODA),
+        _table_row("zoocam", "Copepoda", proposed_label="crustacea", Kingdom="animalia", qualifier="juvenile"),
+    )
+    result = atc.apply_curation(
+        table, *_sheet(_sheet_row("zooscan", "Copepoda", proposed_label="calanoida", Order="calanoida"))
+    )
+
+    assert _lines(result.text)["zoocam", "Copepoda"] == _lines(table)["zoocam", "Copepoda"]
+    assert {change[1] for change in result.changes} == {"zooscan"}
 
 
 def test_r1_a_sheet_row_that_already_matches_is_copied_byte_for_byte():
@@ -296,6 +371,40 @@ def test_r3_an_identifier_removed_from_a_label_is_removed_from_every_row_of_it()
     assert (dead["living"], dead["root_class"]) == ("False", "detritus")
 
 
+# The columns R3 treats as the label's, spelled out rather than read from the tool, so that one missing from the
+# tool's own list shows up here as a row that kept its old value.
+LABEL_LEVEL = [*TAXONOMY_RANKS, "wikidata_ID", "aphia_ID", "NCBI_ID", "BOLD_ID"]
+
+
+@pytest.mark.parametrize(
+    ("corrected", "expected"),
+    [
+        (
+            dict(zip(LABEL_LEVEL, ["k2", "p2", "c2", "o2", "f2", "g2", "s2", "Q2", 11, 12, 13], strict=True)),
+            ["k2", "p2", "c2", "o2", "f2", "g2", "s2", "Q2", "11.0", "12.0", "13.0"],
+        ),
+        ({}, [""] * len(LABEL_LEVEL)),
+    ],
+    ids=["corrected", "withdrawn"],
+)
+def test_r3_reaches_every_rank_and_every_identifier(corrected, expected):
+    """R3 is one rule for eleven columns: each rank and each identifier follows the label, and so does each blank.
+
+    The second case is a label the team left without any lineage or identifier: the rows it did not review must not
+    keep the old ones.
+    """
+    old = dict(zip(LABEL_LEVEL, ["k", "p", "c", "o", "f", "g", "s", "Q1", "1.0", "2.0", "3.0"], strict=True))
+    table = _table(
+        _table_row("zooscan", "Aulatractus", proposed_label="aulatractus", **old),
+        _table_row("uvp5", "dead<Aulatractus", proposed_label="aulatractus", **old, living="False", root_class="detritus"),
+    )
+    sheet = _sheet(_sheet_row("zooscan", "Aulatractus", proposed_label="aulatractus", **corrected))
+    dead = _cells(atc.apply_curation(table, *sheet).text)["uvp5", "dead<Aulatractus"]
+
+    assert [dead[column] for column in LABEL_LEVEL] == expected
+    assert (dead["living"], dead["root_class"], dead["qualifier"]) == ("False", "detritus", "full_body")
+
+
 def test_r3_follows_the_label_a_kept_row_has_not_the_label_its_source_row_moves_to():
     """R3 keys on the kept row's own `proposed_label`: relabelling a reviewed row does not drag its neighbours along."""
     table = _table(
@@ -308,6 +417,17 @@ def test_r3_follows_the_label_a_kept_row_has_not_the_label_its_source_row_moves_
     before, after = _lines(table), _lines(result.text)
     assert after["uvp5", "badfocus"] == before["uvp5", "badfocus"]
     assert _cells(result.text)["zooscan", "Gelatinous"]["proposed_label"] == "gelatinous"
+
+
+def test_r3_matches_the_label_exactly():
+    """R3 follows a label only on the rows that carry exactly that label: `Copepoda` and `copepoda` would be two
+    classes, and deciding that they are one is not the tool's call."""
+    table = _table(
+        _table_row("zooscan", "Copepoda", **COPEPODA), _table_row("uvp5", "x", **(COPEPODA | {"proposed_label": "Copepoda"}))
+    )
+    result = atc.apply_curation(table, *_sheet(_sheet_row("zooscan", "Copepoda", proposed_label="copepoda")))
+
+    assert _lines(result.text)["uvp5", "x"] == _lines(table)["uvp5", "x"]
 
 
 def test_r3_never_reaches_a_kept_row_without_a_label():
@@ -358,6 +478,32 @@ def test_rows_left_on_a_label_the_sheet_abandoned_are_reported():
     again = atc.apply_curation(result.text, *sheet)
     assert again.left_behind == ()
     assert "keep a label" not in again.summary()
+
+
+def test_left_behind_labels_are_listed_most_rows_first_then_by_name_and_only_where_rows_were_left():
+    """The listing is most rows first, then by name, so that a run prints the same summary every time it is made; a
+    label that no row outside the sheet carries any more (`none`) is not listed: there is nothing to look at.
+
+    Eight labels leave two rows each, so their order can only come from their names.
+    """
+    tied = [f"tied_{letter}" for letter in "abcdefgh"]
+    left = {"last": 1, **dict.fromkeys(reversed(tied), 2), "first": 3, "none": 0}
+    table = _table(
+        *(_table_row("zooscan", label.upper(), proposed_label=label) for label in left),
+        *(
+            _table_row("uvp5", f"{label}_{index}", proposed_label=label)
+            for label, count in left.items()
+            for index in range(count)
+        ),
+    )
+    sheet = _sheet(*(_sheet_row("zooscan", label.upper(), proposed_label="renamed") for label in left))
+    result = atc.apply_curation(table, *sheet)
+
+    assert result.left_behind == (("first", 3), *((label, 2) for label in tied), ("last", 1))
+    assert (
+        "20 rows not in the sheet keep a label the sheet moved all of its rows away from: first (3), tied_a (2), tied_b (2), "
+        "tied_c (2), tied_d (2), tied_e (2), tied_f (2), tied_g (2), tied_h (2), last (1)." in result.summary()
+    )
 
 
 # ── R4: columns that exist only in the sheet ───────────────────────────────────────────────
@@ -439,6 +585,51 @@ def test_what_the_tool_writes_it_reads_back():
     assert atc.apply_curation(once.text, header, [[cells[column] for column in header] for _, cells in records]).changes == ()
 
 
+# ── What a run reports ─────────────────────────────────────────────────────────────────────
+def test_the_summary_counts_rows_and_cells_and_lists_the_columns_most_changed_first():
+    """The summary is what the person running the tool reads before passing `--write`, and the change records are what
+    the change log is made of: one record per changed cell, in table order, and every count means what it says."""
+    old_class = COPEPODA | {"Class": "maxillopoda"}
+    table = _table(
+        _table_row("zooscan", "Copepoda", **old_class),
+        _table_row("zoocam", "Copepoda", **COPEPODA),
+        _table_row("uvp5", "part<Copepoda", **old_class, living="False", root_class="detritus", qualifier="part"),
+        _table_row("uvp6", "dead<Copepoda", **(COPEPODA | {"NCBI_ID": ""}), living="False", root_class="detritus"),
+        _table_row("uvp5", "detritus", proposed_label="detritus", living="False", root_class="detritus"),
+    )
+    corrected = {
+        "Kingdom": "animalia",
+        "Phylum": "arthropoda",
+        "Class": "copepoda",
+        "proposed_label": "copepoda",
+        "wikidata_ID": "Q189973",
+        "aphia_ID": 1080,
+        "BOLD_ID": 100,
+    }  # NCBI_ID withdrawn, Class corrected
+    sheet = _sheet(
+        _sheet_row("zooscan", "Copepoda", **corrected), _sheet_row("zoocam", "Copepoda", **corrected, qualifier="juvenile")
+    )
+    result = atc.apply_curation(table, *sheet)
+
+    assert result.changes == (
+        ("sheet", "zooscan", "Copepoda", "Class", "maxillopoda", "copepoda"),
+        ("sheet", "zooscan", "Copepoda", "NCBI_ID", "6830.0", ""),
+        ("sheet", "zoocam", "Copepoda", "qualifier", "full_body", "juvenile"),
+        ("sheet", "zoocam", "Copepoda", "NCBI_ID", "6830.0", ""),
+        ("propagated", "uvp5", "part<Copepoda", "Class", "maxillopoda", "copepoda"),
+        ("propagated", "uvp5", "part<Copepoda", "NCBI_ID", "6830.0", ""),
+    )
+    # uvp6/dead<Copepoda carries a label of the sheet but already agrees with it: kept, not counted as following it.
+    # zooscan/Copepoda and zoocam/Copepoda share their Raw_Labels and are two rows.
+    assert result.summary().splitlines() == [
+        "5 rows: 2 from the sheet (0 already identical), 3 not in the sheet (1 of them follow a corrected label).",
+        "6 cells changed on 3 rows.",
+        "  NCBI_ID: 3",
+        "  Class: 2",
+        "  qualifier: 1",
+    ]
+
+
 # ── Serialisation ──────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
     ("column", "value", "expected"),
@@ -452,6 +643,9 @@ def test_what_the_tool_writes_it_reads_back():
         ("aphia_ID", None, ""),
         ("aphia_ID", "", ""),
         ("aphia_ID", "  ", ""),
+        # The smallest identifier there is: AphiaID 1 is Biota, NCBI taxid 1 the root of the tree.
+        ("aphia_ID", 1, "1.0"),
+        ("NCBI_ID", "1", "1.0"),
         # ecotaxa_ID is stored without decimals, alone or as a ;-separated list.
         ("ecotaxa_ID", 92600, "92600"),
         ("ecotaxa_ID", 92600.0, "92600"),
@@ -461,12 +655,16 @@ def test_what_the_tool_writes_it_reads_back():
         ("ecotaxa_ID", " 116 ; 368 ", "116;368"),
         ("ecotaxa_ID", None, ""),
         ("ecotaxa_ID", " ", ""),
-        # Booleans, in whatever case an export chose.
+        # Booleans, in whatever case an export chose, with the spaces it may have left around them.
         ("plankton", "True", "True"),
         ("plankton", "FALSE", "False"),
+        ("plankton", " TRUE ", "True"),
         ("living", True, "True"),
         ("living", False, "False"),
+        # A blank boolean is blank whether a workbook hands it back as None or an export as text.
         ("living", None, ""),
+        ("plankton", "", ""),
+        ("living", "  ", ""),
         # Everything else is text, taken as it is.
         ("wikidata_ID", "Q102778", "Q102778"),
         ("proposed_label", "chaetoceros inter. calothrix", "chaetoceros inter. calothrix"),
@@ -493,6 +691,7 @@ def test_a_cell_is_rendered_the_way_the_table_stores_its_column(column, value, e
         ("NCBI_ID", 0),
         ("NCBI_ID", -6830),
         ("NCBI_ID", "-6830"),
+        ("aphia_ID", "+1248"),
         ("BOLD_ID", True),
         ("BOLD_ID", "²"),
         ("ecotaxa_ID", 1.5),
@@ -528,6 +727,8 @@ def test_a_cell_is_rendered_the_way_the_table_stores_its_column(column, value, e
         ("wikidata_ID", "#VALUE!"),
         ("proposed_label", "#NAME?"),
         ("Order", "#DIV/0!"),
+        ("Species", "#NUM!"),
+        ("qualifier", "#NULL!"),
     ],
 )
 def test_a_cell_that_cannot_be_stored_without_guessing_is_refused(column, value):
@@ -578,11 +779,22 @@ def test_a_refused_cell_is_reported_with_its_row():
 
 
 # ── The sheet has to be unambiguous ────────────────────────────────────────────────────────
-def test_a_sheet_row_the_table_does_not_have_is_refused():
-    """The tool applies corrections; it never adds a row (a new source dataset arrives through its importer)."""
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("zooscan", "copepoda"),
+        ("zoocam", "Copepoda"),  # the table has this Raw_Labels, under another dataset
+    ],
+)
+def test_a_sheet_row_the_table_does_not_have_is_refused(key):
+    """The tool applies corrections; it never adds a row (a new source dataset arrives through its importer).
+
+    The same `Raw_Labels` under another dataset is no match: a row whose `Dataset` was mistyped must be refused, not
+    dropped without a word.
+    """
     table = _table(_table_row("zooscan", "Copepoda", **COPEPODA))
-    with pytest.raises(atc.CurationError, match="never adds rows"):
-        atc.apply_curation(table, *_sheet(_sheet_row("zooscan", "copepoda", proposed_label="copepoda")))
+    with pytest.raises(atc.CurationError, match=rf"the table has no row \('{key[0]}', '{key[1]}'\) .*never adds rows"):
+        atc.apply_curation(table, *_sheet(_sheet_row(*key, proposed_label="copepoda")))
 
 
 def test_a_sheet_key_that_differs_by_more_than_a_no_break_space_is_refused():
@@ -642,22 +854,47 @@ def test_a_sheet_without_data_rows_is_refused(rows):
         atc.apply_curation(table, HEADER, rows)
 
 
-def test_a_sheet_key_that_is_not_text_is_refused():
+@pytest.mark.parametrize(("dataset", "raw_label"), [("zooscan", 7), (None, "7")])
+def test_a_sheet_key_that_is_not_text_is_refused(dataset, raw_label):
+    """A key cell the workbook holds as a number, or that was left blank, is refused for what it is: the table may well
+    have the row, keyed by text, so being told that it has no such row would send the team looking in the wrong place."""
     table = _table(_table_row("zooscan", "7", proposed_label="seven"))
-    with pytest.raises(atc.CurationError, match="is not text"):
-        atc.apply_curation(table, *_sheet(_sheet_row("zooscan", 7, proposed_label="seven")))
+    with pytest.raises(atc.CurationError, match=r"sheet row 2: the key .* is not text"):
+        atc.apply_curation(table, *_sheet(_sheet_row(dataset, raw_label, proposed_label="seven")))
 
 
-@pytest.mark.parametrize("column", ["Order", "wikidata_ID", "aphia_ID", "NCBI_ID", "BOLD_ID"])
-def test_a_label_with_two_lineages_or_two_sets_of_identifiers_is_refused(column):
+@pytest.mark.parametrize(
+    ("column", "one_value", "other_value"),
+    [
+        ("Order", None, "calanoida"),
+        ("wikidata_ID", None, "Q5"),
+        ("aphia_ID", None, 5),
+        ("NCBI_ID", None, 5),
+        ("BOLD_ID", None, 5),
+        # Two values conflict as much as a blank and a value.
+        ("Order", "cyclopoida", "calanoida"),
+        ("aphia_ID", 1080, 1081),
+    ],
+)
+def test_a_label_with_two_lineages_or_two_sets_of_identifiers_is_refused(column, one_value, other_value):
     """R3 needs one answer per label; a sheet that gives two is ambiguous, and which one is right is not ours to pick."""
     table = _table(_table_row("zooscan", "Copepoda", **COPEPODA), _table_row("zoocam", "Copepoda", **COPEPODA))
-    one = _sheet_row("zooscan", "Copepoda", proposed_label="copepoda", Class="copepoda")
-    other = _sheet_row("zoocam", "Copepoda", proposed_label="copepoda", Class="copepoda") | {
-        column: "Q5" if column == "wikidata_ID" else "calanoida" if column == "Order" else 5
-    }
+    one = _sheet_row("zooscan", "Copepoda", proposed_label="copepoda", Class="copepoda") | {column: one_value}
+    other = _sheet_row("zoocam", "Copepoda", proposed_label="copepoda", Class="copepoda") | {column: other_value}
     with pytest.raises(atc.CurationError, match="'copepoda' two lineages or sets of identifiers"):
         atc.apply_curation(table, *_sheet(one, other))
+
+
+def test_one_identifier_typed_two_ways_is_one_identifier():
+    """A spreadsheet column mixes number cells and text cells freely: `1080` and `"1080.0"` are one identifier, so a
+    label whose rows type it both ways has one set of identifiers, not two, and is written in the table's one form."""
+    table = _table(_table_row("zooscan", "Copepoda", **COPEPODA), _table_row("zoocam", "Copepoda", **COPEPODA))
+    one = _sheet_row("zooscan", "Copepoda", proposed_label="copepoda", aphia_ID=1080, NCBI_ID=6830.0)
+    other = _sheet_row("zoocam", "Copepoda", proposed_label="copepoda", aphia_ID="1080.0", NCBI_ID="6830")
+    cells = _cells(atc.apply_curation(table, *_sheet(one, other)).text)
+
+    assert {row["aphia_ID"] for row in cells.values()} == {"1080.0"}
+    assert {row["NCBI_ID"] for row in cells.values()} == {"6830.0"}
 
 
 def test_row_level_cells_may_differ_between_rows_of_one_label():
@@ -678,6 +915,7 @@ def test_row_level_cells_may_differ_between_rows_of_one_label():
     ("damage", "message"),
     [
         (lambda text: text.replace("\n", "\r\n"), "header is not canonically serialised"),
+        (lambda text: text.replace("\nuvp5", "\r\nuvp5"), "table line 2 is not in the table's serialisation"),  # one line
         (
             lambda text: text.replace("zooscan,Copepoda", '"zooscan",Copepoda'),
             "table line 2 is not in the table's serialisation",
@@ -706,6 +944,24 @@ def test_a_table_that_is_not_in_its_own_serialisation_is_refused(damage, message
     assert atc.parse_table(table)[0] == HEADER
     with pytest.raises(atc.CurationError, match=message):
         atc.parse_table(damage(table))
+
+
+def _without_column(text: str, column: str) -> str:
+    """The same table with one column removed from the header and from every row."""
+    rows = list(csv.reader(text.splitlines()))
+    drop = rows[0].index(column)
+    return "".join(atc.serialise_row(row[:drop] + row[drop + 1 :]) for row in rows)
+
+
+@pytest.mark.parametrize(
+    "column", ["Dataset", "Raw_Labels", "proposed_label", "plankton", "living", "root_class", *LABEL_LEVEL]
+)
+def test_a_table_lacking_a_column_the_rules_need_is_refused(column):
+    """The rules read these columns, so a table without one is refused, by name, before anything is applied. The table
+    here is consistent without the column, not a header that merely lost a name."""
+    table = _table(_table_row("zooscan", "Copepoda", **COPEPODA), _table_row("uvp5", "detritus", proposed_label="detritus"))
+    with pytest.raises(atc.CurationError, match=rf"the table lacks the column\(s\) \['{column}'\]"):
+        atc.parse_table(_without_column(table, column))
 
 
 @pytest.mark.parametrize("character", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
@@ -766,12 +1022,34 @@ def test_column_names_of_an_export_may_carry_stray_spaces(tmp_path):
     assert atc.read_sheet(path) == (["Dataset", "Raw_Labels", "proposed_label"], [["zooscan", "Copepoda", "copepoda"]])
 
 
+def test_the_delimiter_is_the_one_that_splits_both_key_columns_apart(tmp_path):
+    """A `;` inside a column name does not make a comma export ambiguous; a first row that two delimiters both split into
+    the key columns does, and which one the spreadsheet used is not the tool's to guess."""
+    path = tmp_path / "sheet.csv"
+    path.write_text("Dataset,Raw_Labels,notes;Dataset\nzooscan,Copepoda,x\n", encoding="utf-8")
+    assert atc.read_sheet(path)[0] == ["Dataset", "Raw_Labels", "notes;Dataset"]
+
+    path.write_text(
+        'Dataset;Raw_Labels;"order: proposed_label, Dataset, Raw_Labels, Genus"\nzooscan;Copepoda;x\n', encoding="utf-8"
+    )
+    with pytest.raises(atc.CurationError, match="row 1 has to hold the column names"):
+        atc.read_sheet(path)
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [
         (b"Dataset|Raw_Labels\nzooscan|Copepoda\n", "row 1 has to hold the column names"),
         (b"\nDataset,Raw_Labels\nzooscan,Copepoda\n", "row 1 has to hold the column names"),
-        (b"Dataset,,Raw_Labels\nzooscan,x,Copepoda\n", "row 1 has to hold the column names"),
+        (
+            b"Dataset,,Raw_Labels\nzooscan,x,Copepoda\n",
+            r"row 1 has to hold the column names, found \['Dataset', '', 'Raw_Labels'\]",
+        ),
+        # A name of blanks only looks like no name in a spreadsheet.
+        (
+            b"Dataset,Raw_Labels,   \nzooscan,Copepoda,a value under no name\n",
+            r"row 1 has to hold the column names, found \['Dataset', 'Raw_Labels', '   '\]",
+        ),
         (
             b"Dataset,Raw_Labels,\nzooscan,Copepoda\nuvp5,x,orphan value\n",
             "row 3 holds 'orphan value' beyond the last named column",
@@ -845,6 +1123,24 @@ def test_a_workbook_is_read_with_its_cell_types(tmp_path):
     header, rows = atc.read_sheet(path)
     assert header == ["Dataset", "Raw_Labels", "aphia_ID", "ecotaxa_ID"]
     assert rows == [["zooscan", "Copepoda", 1080, None], [None] * 4, ["uvp5", "x", None, 5]]
+
+
+@pytest.mark.parametrize("name", ["Taxonomy.XLSX", "Taxonomy.xlsm"])
+def test_a_workbook_is_recognised_by_its_suffix_whatever_its_case(tmp_path, name):
+    """`.xlsx` and `.xlsm`, in whatever case the sender's system wrote them, name a workbook: read as delimited text, it
+    would be refused as not UTF-8."""
+    path = tmp_path / name
+    _write_workbook(path, {"Hoja1": [["Dataset", "Raw_Labels"], ["zooscan", "Copepoda"]]})
+
+    assert atc.read_sheet(path) == (["Dataset", "Raw_Labels"], [["zooscan", "Copepoda"]])
+
+
+def test_an_empty_worksheet_is_refused(tmp_path):
+    """A worksheet that holds nothing is refused as an empty export is, naming the file."""
+    path = tmp_path / "Taxonomy.xlsx"
+    _write_workbook(path, {"Hoja1": []})
+    with pytest.raises(atc.CurationError, match=r"Taxonomy\.xlsx is empty"):
+        atc.read_sheet(path)
 
 
 def test_a_workbook_with_several_worksheets_needs_one_chosen(tmp_path):
@@ -941,6 +1237,28 @@ def test_the_cli_is_a_dry_run_unless_told_to_write(workspace, capsys):
     assert "Dry run" in out
 
 
+def test_a_dry_run_writes_the_change_log_and_the_log_is_exactly_the_changed_cells(workspace, capsys):
+    """The change log is the reviewable record of a run, and a dry run writes it too, so that the team can review it
+    before the table is touched: one tab-separated, LF-terminated line per changed cell, in table order."""
+    table_path, sheet_path, table = workspace
+    log_path = table_path.with_name("changes.tsv")
+
+    assert atc.main([str(sheet_path), "--csv", str(table_path), "--changes", str(log_path)]) == 0
+    assert table_path.read_bytes() == table.encode()
+    assert f"Change log written to {log_path}" in capsys.readouterr().out
+    assert log_path.read_bytes().decode() == (
+        "source\tDataset\tRaw_Labels\tcolumn\told\tnew\n"
+        "sheet\tzooscan\tCopepoda\tPhylum\tarthropoda\t\n"
+        "sheet\tzooscan\tCopepoda\twikidata_ID\tQ189973\t\n"
+        "sheet\tzooscan\tCopepoda\tNCBI_ID\t6830.0\t\n"
+        "sheet\tzooscan\tCopepoda\tBOLD_ID\t100.0\t\n"
+        "propagated\tuvp5\tpart<Copepoda\tPhylum\tarthropoda\t\n"
+        "propagated\tuvp5\tpart<Copepoda\twikidata_ID\tQ189973\t\n"
+        "propagated\tuvp5\tpart<Copepoda\tNCBI_ID\t6830.0\t\n"
+        "propagated\tuvp5\tpart<Copepoda\tBOLD_ID\t100.0\t\n"
+    )
+
+
 def test_the_cli_writes_the_table_and_the_change_log(workspace, capsys):
     table_path, sheet_path, table = workspace
     log_path = table_path.with_name("changes.tsv")
@@ -956,8 +1274,11 @@ def test_the_cli_writes_the_table_and_the_change_log(workspace, capsys):
     assert ["sheet", "zooscan", "Copepoda", "Phylum", "arthropoda", ""] in log
     assert ["propagated", "uvp5", "part<Copepoda", "BOLD_ID", "100.0", ""] in log
     assert not [line for line in log[1:] if line[2] == "detritus"]
+    # A written table leaves the snapshot, the findings, the waivers and the pins behind it: the run says so.
+    assert f"Wrote {table_path}. Now refresh the authority snapshot, the findings, the waivers and the pins" in (
+        capsys.readouterr().out
+    )
 
-    capsys.readouterr()
     assert atc.main([str(sheet_path), "--csv", str(table_path), "--write"]) == 0
     assert "already carries this sheet; nothing written" in capsys.readouterr().out
     assert table_path.read_bytes().decode() == written
@@ -984,11 +1305,26 @@ def test_the_cli_reports_a_missing_file_instead_of_a_traceback(workspace, capsys
 
 
 def test_the_cli_reports_a_table_that_is_not_utf8(workspace, capsys):
-    table_path, sheet_path, _ = workspace
-    table_path.write_bytes("Dataset,Raw_Labels\nzooscan,Copépoda\n".encode("cp1252"))
+    """The table here lacks nothing but the right encoding, so no other refusal can stand in for this one. Decoded any
+    other way, its rows would be rewritten in another encoding, or with replacement characters in a key."""
+    table_path, sheet_path, table = workspace
+    damaged = table.replace("uvp5,part<Copepoda,", "uvp5,part<Copépoda,").encode("cp1252")
+    table_path.write_bytes(damaged)
 
     assert atc.main([str(sheet_path), "--csv", str(table_path), "--write"]) == 2
-    assert "error:" in capsys.readouterr().err
+    assert "error: 'utf-8' codec can't decode byte 0xe9" in capsys.readouterr().err
+    assert table_path.read_bytes() == damaged
+
+
+def test_the_cli_refuses_a_table_with_crlf_line_ends_instead_of_normalising_it(workspace, capsys):
+    """Converting the line ends would rewrite every line of the table, the rows the sheet does not touch included."""
+    table_path, sheet_path, table = workspace
+    crlf = table.replace("\n", "\r\n").encode()
+    table_path.write_bytes(crlf)
+
+    assert atc.main([str(sheet_path), "--csv", str(table_path), "--write"]) == 2
+    assert "error: the table's header is not canonically serialised" in capsys.readouterr().err
+    assert table_path.read_bytes() == crlf
 
 
 def test_the_cli_reports_a_file_that_is_not_a_workbook(workspace, capsys):
@@ -1014,6 +1350,17 @@ def test_a_workbook_and_its_csv_export_give_the_same_table(workspace):
     from_export = atc.apply_curation(table, *atc.read_sheet(sheet_path))
     assert from_workbook.changes
     assert from_workbook == from_export
+
+
+def test_the_cli_applies_the_worksheet_it_is_told_to(workspace):
+    """A workbook with several worksheets can only be applied by naming one: `--worksheet` has to reach the reader."""
+    table_path, sheet_path, table = workspace
+    workbook_path = sheet_path.with_suffix(".xlsx")
+    header, rows = _correction()
+    _write_workbook(workbook_path, {"notes": [["Dataset", "Raw_Labels"], ["uvp5", "unknown"]], "Hoja1": [header, *rows]})
+
+    assert atc.main([str(workbook_path), "--csv", str(table_path), "--worksheet", "Hoja1", "--write"]) == 0
+    assert table_path.read_bytes().decode() == atc.apply_curation(table, *atc.read_sheet(sheet_path)).text
 
 
 def test_a_row_an_export_cut_short_is_refused(workspace, capsys):
@@ -1088,11 +1435,65 @@ def test_a_table_reached_through_a_symlink_stays_a_symlink(tmp_path):
     assert _files(tmp_path) == ["link.csv", "real.csv"]
 
 
+def test_the_cli_defaults_to_the_shipped_table(workspace, capsys, monkeypatch):
+    """`pz_apply_curation SHEET`, as the README gives it, works on the shipped table. Here the default is pointed at the
+    workspace table: no test aims the CLI at the real file."""
+    table_path, sheet_path, table = workspace
+    assert atc.DEFAULT_TAXONOMY_CSV_FILENAME == DEFAULT_TAXONOMY_CSV_FILENAME
+    monkeypatch.setattr(atc, "DEFAULT_TAXONOMY_CSV_FILENAME", table_path)
+
+    assert atc.main([str(sheet_path)]) == 0
+    assert f"Dry run: {table_path} was not touched" in capsys.readouterr().out
+    assert table_path.read_bytes() == table.encode()
+
+
 def test_the_console_script_points_at_the_tool():
     with (root / "pyproject.toml").open("rb") as handle:
         scripts = tomllib.load(handle)["project"]["scripts"]
 
     assert scripts["pz_apply_curation"] == f"{atc.__name__}:main"
+
+
+def _run_as_a_module(*args: str, cwd, **environment: str) -> subprocess.CompletedProcess:
+    """Run the tool with `python -m`, as the module docstring gives it, in a child interpreter importing this checkout."""
+    python_path = os.pathsep.join([str(root), *filter(None, [os.environ.get("PYTHONPATH")])])
+    return subprocess.run(
+        [sys.executable, "-m", atc.__name__, *args],
+        capture_output=True,
+        cwd=cwd,
+        env={**os.environ, "PYTHONPATH": python_path, **environment},
+        timeout=120,
+        check=False,
+    )
+
+
+def test_run_as_a_module_the_tool_exits_with_the_code_main_returns(workspace):
+    """A script or a CI step that applies a sheet with `python -m` has to see a refusal as a failure."""
+    table_path, sheet_path, table = workspace
+
+    done = _run_as_a_module(str(sheet_path.with_name("absent.csv")), "--csv", str(table_path), cwd=table_path.parent)
+    assert done.returncode == 2
+    assert b"error:" in done.stderr
+    assert table_path.read_bytes() == table.encode()
+
+
+def test_the_table_and_the_change_log_are_utf8_whatever_the_locale(workspace):
+    """The table and the change log are UTF-8 on any machine. The tool runs here under an ASCII locale, where a file
+    opened in the locale's encoding could not hold the `é` this table carries."""
+    table_path, sheet_path, table = workspace
+    table_path.write_bytes(table.replace("uvp5,part<Copepoda,", "uvp5,part<Copépoda,").encode())
+    log_path = table_path.with_name("changes.tsv")
+
+    done = _run_as_a_module(
+        *(str(sheet_path), "--csv", str(table_path), "--write", "--changes", str(log_path)),
+        cwd=table_path.parent,
+        LC_ALL="C",
+        PYTHONUTF8="0",
+        PYTHONCOERCECLOCALE="0",
+    )
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    assert "uvp5,part<Copépoda,animalia,,copepoda,".encode() in table_path.read_bytes()
+    assert "propagated\tuvp5\tpart<Copépoda\tPhylum\tarthropoda\t\n".encode() in log_path.read_bytes()
 
 
 # ── The real shipped table ─────────────────────────────────────────────────────────────────
