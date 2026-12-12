@@ -64,8 +64,8 @@ behind. All of it is **open**; where `KNOWN_ISSUES.md` has an entry for it, the 
 given:
 
 - **KI-8, KI-9, KI-10, KI-13 — resolved in the repository's table, not in the published
-  dataset.** Each of the four carries the verdict *Document only*. The section of
-  `KNOWN_ISSUES.md` they stood in closed with the condition for anything more: "Fixing any
+  dataset.** Each of the four carries the verdict *Document only*. `KNOWN_ISSUES.md` closed
+  its record of the audit that found them with the condition for anything more: "Fixing any
   KI-8..KI-13 data item changes frozen output — gate on a golden-output diff against the
   published HuggingFace reference (`HARDEN-01` / `HARDEN-02`)." *Frozen output* there is the
   dataset published on HuggingFace Hub, the two identifiers are the project's requirement
