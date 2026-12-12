@@ -6,9 +6,10 @@ statement is the test suite `tests/test_taxonomy_authority_crosschecks.py`, whic
 
 **Regenerated on 2026-12-12, after the team's manual curation of 2026-12-12 (KI-33).** The project's
 taxonomists corrected the table by hand, in a sheet that was then merged into the CSV; the three registers
-were harvested again, and every number, table and figure below was measured on the curated table against
-that new snapshot. Before the curation this report read 2,331 findings (59 ERROR / 718 WARN / 1,554 INFO)
-against the snapshot of 2026-08-29; it now reads 1,530 (18 ERROR / 205 WARN / 1,307 INFO).
+were harvested again. Every number, table and figure below that describes the current state was measured
+on the curated table against that new snapshot, and every number given for the state before the curation
+on the previous table. Before the curation this report read 2,331 findings (59 ERROR / 718 WARN / 1,554
+INFO) against the snapshot of 2026-08-29; it now reads 1,530 (18 ERROR / 205 WARN / 1,307 INFO).
 
 ## What is verified, and why it is not circular
 
@@ -44,7 +45,7 @@ identifier are left to the coarseness check rather than reported as contradictio
 - The remaining **382** carry none. Most are non-taxonomic labels (`artefact`, `detritus`,
   `bad focus`) or coarse operational classes for which no register entry exists; a blank `aphia_ID` on a
   freshwater taxon is also expected, WoRMS being a marine register (KI-5). Before the curation the count
-  was 333: 130 rows marked living now carry no such identifier (74 before), among them 24 of the 25 rows
+  was 333. Of the 382, 130 are rows marked living (74 of the 333 before), among them 24 of the 25 rows
   whose label ends in `_like`.
 - **2,310 distinct identifiers** were resolved (818 AphiaIDs, 706 NCBI taxids, 786 Qcodes). They sit on
   838 of the table's **945** distinct taxon assertions; the other 107 carry no identifier. An assertion

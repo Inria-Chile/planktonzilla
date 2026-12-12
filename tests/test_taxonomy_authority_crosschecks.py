@@ -364,7 +364,7 @@ def test_the_shipped_inventory_is_exactly_what_was_adjudicated(snapshot, finding
         "defect_csv_cell": 3,  # `tripos_muelleri_like` x 3 registers
         "nomenclature_drift": 1,  # `alciopini`
     }
-    # The identities, not only the counts: the six taxa that still carry an ERROR, one category each.
+    # The identities, not only the counts: the six taxa that carry an ERROR now, one category each.
     assert sorted({(entry["proposed_label"], entry["category"]) for entry in waivers.values()}) == [
         ("alciopini", "nomenclature_drift"),
         ("chaetoceros inter ciliate", "association_label"),
