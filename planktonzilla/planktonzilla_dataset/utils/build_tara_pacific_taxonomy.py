@@ -446,9 +446,9 @@ HOMONYM_NOTES = {
 # team's manual curation of 2026-12-12 (KI-33), which overtook four of the seven entries
 # (`chaetocerotanae`, `bacillariophyta`/`heterokontophyta`, `sessilida`/`peritrichida`,
 # `creseidae`/`cliidae`) and introduced two differences that have no entry here; the module
-# docstring says what became of each. For the record, the counts above are counts of
-# class-directory names: the 19 were 29 rows of the draft, and the `chaetocerotanae` call
-# covered eight rows under six names.
+# docstring says what became of each. For the record, the 3 and the 19 above count
+# class-directory names, not rows (the 19 were 29 rows of the draft), and the "seven"
+# `chaetocerotanae` rows were in fact eight rows of the draft under six names.
 RANK_DEPARTURES = {
     ("Order", "chaetocerotanae incertae sedis", "chaetocerotanae"): (
         "EcoTaxa's order node carries the *incertae sedis* uncertainty marker inside its name. All 33 "

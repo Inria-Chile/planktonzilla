@@ -501,11 +501,11 @@ entries:
   `original_path`, and the prefix is load-bearing — per-folder counters restart, so basenames
   collide five ways without it.
 
-**Taxonomy.** 44 rows appended at EOF, after the frepj block, leaving the sha256-frozen first 1,486
-lines untouched. 31 reuse `syke_ifcb_2022` rows verbatim (DAPlankton_SEA follows that dataset's
-label scheme and its 31 classes are a strict subset of those 50); 4 more reuse an existing row; 9
-were resolved against WoRMS, NCBI, Wikidata and BOLD, with anything an authority could not confirm
-left **blank rather than guessed**. Reuse is not tidiness:
+**Taxonomy.** 44 rows appended at EOF, after the frepj block, leaving the first 1,486 lines,
+sha256-frozen at the time, untouched. 31 reuse `syke_ifcb_2022` rows verbatim (DAPlankton_SEA
+follows that dataset's label scheme and its 31 classes are a strict subset of those 50); 4 more
+reuse an existing row; 9 were resolved against WoRMS, NCBI, Wikidata and BOLD, with anything an
+authority could not confirm left **blank rather than guessed**. Reuse is not tidiness:
 `test_forward_id_mapping_is_clean` fails if one `proposed_label` carries two different values in an
 ID column, so an independent re-lookup differing by a digit would break the suite.
 
@@ -586,10 +586,11 @@ no row carries aphia 163921 any more. `Odontella sp.` is now `odontella_sp.`, wi
 `test_the_curated_block_differs_from_the_ecotaxa_lineage_exactly_as_pinned` replaces it.
 
 **Frozen-output risk: MEDIUM, rebuild-only.** Nothing published changes; a from-scratch build now
-emits twenty sources, the four appended last. The first 1,715 lines of the taxonomy CSV are still
-byte-frozen, and the fifteen archive-only sources still declare no sidecars. *Update 2026-12-12:*
-the first 1,715 lines are no longer byte-identical: the curation changed 1,438 of the 1,714 rows
-they hold, and 478 of the 600 Tara Pacific rows. Nothing published changed with it.
+emits twenty sources, the four appended last. When this was recorded the first 1,715 lines of the
+taxonomy CSV were still byte-frozen, and the fifteen archive-only sources still declare no
+sidecars. *Update 2026-12-12:* the first 1,715 lines are no longer byte-identical: the curation
+changed 1,438 of the 1,714 rows they hold, and 478 of the 600 Tara Pacific rows. Nothing published
+changed with it, and the published artifacts are still frozen.
 
 ---
 
@@ -1004,9 +1005,10 @@ the sheet to the pre-curation table.
 *Also on these rows.*
 
 - `BOLD_ID` 20 is on the 15 `arthropoda` rows and the 2 `hexapoda` rows (`wing` of the HSN and
-  Manta deposits); it is the one identifier still shared by two labels (`IDS_ON_TWO_LABELS` in
-  `tests/test_taxonomy_known_issues.py`). In the authority snapshot BOLD 20 is claimed by the
-  Wikidata item of the phylum Arthropoda, and the item of the class Hexapoda claims no BOLD id.
+  Manta deposits); of the ten identifiers still shared by two labels it is the only one outside the
+  association labels of KI-37 (`IDS_ON_TWO_LABELS` in `tests/test_taxonomy_known_issues.py`). In
+  the authority snapshot BOLD 20 is claimed by the Wikidata item of the phylum Arthropoda, and the
+  item of the class Hexapoda claims no BOLD id.
 - `echidnophaga` (row 618) has an `aphia_ID`, 112045, that WoRMS gives to a foraminiferan genus
   named Siphonaptera, a homonym of the flea order; the authority check reports 5 lineage
   contradictions on it, waived as a wrong identifier (`defect_wrong_identifier`).
@@ -1110,10 +1112,9 @@ phylum, Bacillariophyta. NCBI fills several of them: the order Chaetocerotales f
 Bacteriastrum, Gonyaulacales for Azadinium, Amphioxiformes for Branchiostoma, Cryptophyceae and
 Kathablepharidacea for Katablepharis, Thalassiosirophyceae, Lithodesmiales and Lithodesmiaceae for
 Mediopyxis, Dinophyceae and Gymnodiniales for Pseliodinium; it gives Levanderina a class only and
-Pseudochattonella no family.
-So the blanks match WoRMS. The question for the taxonomists is whether a blank is how they want
-"no accepted taxon at this rank" recorded, or whether the column should hold the WoRMS
-placeholder or the NCBI name.
+Pseudochattonella no family. So the blanks match WoRMS. The question for the taxonomists is
+whether a blank is how they want "no accepted taxon at this rank" recorded, or whether the column
+should hold the WoRMS placeholder or the NCBI name.
 
 **What a gap does downstream.** The training label of `gen_planktonzilla_only_plankton.py` joins
 the populated ranks of a row, so a gap drops a rank from the label rather than failing. The Sankey
@@ -1132,7 +1133,9 @@ its rows at the next re-sync (KI-33).
 **Where:** rows the team reviewed in its manual curation of 2026-12-12 (KI-33): what the curation
 left or introduced there. Pinned by the four `test_ki37_*` tests, by `IDS_ON_TWO_LABELS` and
 `test_ki10_residual_plankton_flag_splits` in `tests/test_taxonomy_known_issues.py`, and by waivers
-in `AUTHORITY_WAIVERS.json` and `LABEL_CONSISTENCY_WAIVERS.json`, as each item says.
+in `AUTHORITY_WAIVERS.json`, as each item says. Three of the seven findings of the label-consistency
+check lie wholly in reviewed rows, `actinula`, `aulatractus` and `megalopa`; they are recorded with
+the other four under KI-31 and pinned by their waivers in `LABEL_CONSISTENCY_WAIVERS.json`.
 
 **Today:** the sheet's values were applied as they stand, with nothing guessed, so each item below
 is a question for the taxonomists, not a correction to make here.
@@ -1337,9 +1340,9 @@ The audit tested and *rejected* these as legitimate conventions, not defects:
   the cnidarian order.
 
 *Recorded 2026-07-13 from the `planktonzilla_taxonomy.csv` consistency audit; re-measured on the
-curated table on 2026-12-12, when one item was withdrawn, one reworded and the figures updated. Pinned by
-`tests/test_taxonomy_known_issues.py`. The table in the repository is no longer frozen and the
-published dataset still is: the team's manual curation of 2026-12-12 (KI-33) corrected KI-8,
-KI-9, KI-10 and KI-13 in the table, and a correction reaches the published dataset only through
-a deliberate re-sync, the step a golden-output diff against the published HuggingFace reference
-(`HARDEN-01` / `HARDEN-02`) is meant to gate; that harness does not exist yet.*
+curated table on 2026-12-12, when one item was withdrawn, one reworded and the figures updated.
+Pinned by `tests/test_taxonomy_known_issues.py`. The table in the repository is no longer frozen
+and the published dataset still is: the team's manual curation of 2026-12-12 (KI-33) corrected
+KI-8, KI-9, KI-10 and KI-13 in the table, and a correction reaches the published dataset only
+through a deliberate re-sync, the step a golden-output diff against the published HuggingFace
+reference (`HARDEN-01` / `HARDEN-02`) is meant to gate; that harness does not exist yet.*

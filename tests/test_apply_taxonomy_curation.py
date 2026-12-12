@@ -857,7 +857,7 @@ def test_a_sheet_without_data_rows_is_refused(rows):
 
 @pytest.mark.parametrize(("dataset", "raw_label"), [("zooscan", 7), (None, "7")])
 def test_a_sheet_key_that_is_not_text_is_refused(dataset, raw_label):
-    """A key cell the workbook holds as a number, or that was left blank, is refused for what it is: the table may well
+    """A key cell that the workbook holds as a number, or holds empty, is refused for what it is: the table may well
     have the row, keyed by text, so being told that it has no such row would send the team looking in the wrong place."""
     table = _table(_table_row("zooscan", "7", proposed_label="seven"))
     with pytest.raises(atc.CurationError, match=r"sheet row 2: the key .* is not text"):
@@ -1137,7 +1137,8 @@ def test_a_workbook_is_recognised_by_its_suffix_whatever_its_case(tmp_path, name
 
 
 def test_an_empty_worksheet_is_refused(tmp_path):
-    """A worksheet that holds nothing is refused as an empty export is, naming the file."""
+    """A worksheet that holds nothing is refused as an empty export is, with a message that names the file rather than
+    with a traceback: whoever applies the sheet learns which file came back empty."""
     path = tmp_path / "Taxonomy.xlsx"
     _write_workbook(path, {"Hoja1": []})
     with pytest.raises(atc.CurationError, match=r"Taxonomy\.xlsx is empty"):
