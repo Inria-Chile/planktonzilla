@@ -9,11 +9,12 @@ Why this exists
 ---------------
 The taxonomy table is curated by hand: the team reviews it as a spreadsheet and hands the
 corrected sheet back. Such a sheet is rarely the whole table (the team's manual curation of
-2026-12-12, KI-33, covered the living rows only), it may carry working columns the table does
-not have, and a spreadsheet does not preserve the file's serialisation. Replacing the CSV with
-an export of the sheet would therefore drop rows and rewrite every byte of the rest. This
-module *applies* the sheet instead, by the four rules below, and leaves untouched everything
-the sheet says nothing about.
+2026-12-12 reviewed 2,006 of its 2,358 rows, every one of them living in the sheet, and left 14
+living rows out; KI-33, KI-34), it may carry working columns the table does not have, and a
+spreadsheet does not preserve the file's serialisation. Replacing the CSV with an export of the
+sheet would therefore drop rows and rewrite every byte of the rest. This module *applies* the
+sheet instead, by the four rules below, and leaves untouched everything the sheet says nothing
+about.
 
 Rules
 -----
