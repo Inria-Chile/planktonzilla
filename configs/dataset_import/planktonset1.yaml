@@ -23,34 +23,46 @@ description: |
   vision community as a standard machine learning benchmark. This ''Plankton 1.0'' dataset is a medium-size 
   dataset with a fair amount of complexity where image classification improvements can still be made.
 
-# NOT a stored file: this NCEI Archive Management System endpoint tars the accession ON
-# DEMAND. Measured 2026-08-27 — ~22 s to first byte, then ~0.6 MB/s (so ~1 h for the full
-# archive), Range IGNORED (a ranged GET answers 200, not 206), no Content-Length, and a
-# sustained 503 when the service is busy. Nothing downstream can resume or size-check it,
-# which is why this source failed repeatedly; PlanktonSet1DatasetImporter therefore fetches
-# it through _fetch_archive_verified (one request per attempt, gzip-framing check, real
-# retries) instead of the ordinary DownloadManager path.
+# The FIRST route: a copy of the labeled tree that we keep on the Hugging Face Hub (KI-30).
+# The data is immutable since 2015, so the archive scripts/mirror_planktonset1.py builds
+# from NOAA's FTP tree is uploaded once and pinned here: the URL names a COMMIT, so it
+# cannot move, and sha256 + size are checked on every download and before every reuse.
+# A copy that does not match is refused and the next route is tried. The repo must be
+# public and ungated: the importer downloads anonymously. Shape of an entry:
+#   - url: "https://huggingface.co/datasets/<org>/<repo>/resolve/<commit hash>/0127422.2.3.tar.gz"
+#     sha256: "<64 hex digits>"
+#     size: <bytes>
+archive_mirrors: []
+
+# The LAST resort, used only when no mirror serves the pinned archive. NOT a stored file:
+# this NCEI Archive Management System endpoint tars the accession ON DEMAND. Measured
+# 2026-08-27 — ~22 s to first byte, then ~0.6 MB/s (so ~1 h for the full archive), Range
+# IGNORED (a ranged GET answers 200, not 206), no Content-Length, and a sustained 503 when
+# the service is busy; on 2026-12-13 it timed out outright. Nothing downstream can resume
+# or size-check it, which is why this source failed repeatedly; PlanktonSet1DatasetImporter
+# therefore fetches it through _fetch_archive_verified (one request per attempt,
+# gzip-framing check, real retries) instead of the ordinary DownloadManager path.
 download_uris: "https://www.ncei.noaa.gov/archive/archive-management-system/OAS/bin/prd/jquery/download/127422.2.3.tar.gz"
 source_url: "https://www.ncei.noaa.gov/archive/archive-management-system/OAS/bin/prd/jquery/accession/download/127422"
 
-# Fallback for when the generator is down. NOAA mirrors the SAME accession as a static,
+# For when both routes above fail. NOAA mirrors the SAME accession as a static,
 # range-supporting tree (HEAD works, Accept-Ranges: bytes, exact per-file sizes) — but it
 # publishes no tarball there, only the extracted files, so it is a human's route rather
-# than a second automatic one. Surveyed 2026-08-27 over FTP: 121 class directories,
+# than a third automatic one. Surveyed 2026-08-27 over FTP: 121 class directories,
 # 60,736 files, 108,723,866 bytes — matching the 121 classes and 60,736 images this
-# source is documented to have.
+# source is documented to have. It is also where the Hub copy above comes from.
 #
-# Fetching it whole is SLOW (~1.25 files/s on one FTP connection, i.e. ~13 h), so prefer
-# retrying the generator unless it is persistently unavailable. Note that the HTTPS form
-# of this mirror lives under a path ncei.noaa.gov/robots.txt disallows ("Disallow: /data*"),
-# so bulk retrieval should go over FTP, which is the route the accession landing page
-# itself advertises.
+# Fetching it whole is SLOW (~4 files/s at 4 FTP workers, i.e. ~4.3 h). Note that the HTTPS
+# form of this mirror lives under a path ncei.noaa.gov/robots.txt disallows
+# ("Disallow: /data*"), so bulk retrieval should go over FTP, which is the route the
+# accession landing page itself advertises.
 manual_download_url: "ftp://ftp-oceans.ncei.noaa.gov/nodc/archive/arc0075/0127422/2.3/"
 manual_download_notes: |
-  Preferred: retry the AMS download endpoint — it is intermittently 503 but serves the
-  whole .tar.gz when up, and the importer now verifies and retries it.
+  The import tries the pinned Hub copy in archive_mirrors first, then the AMS download
+  endpoint. Both failing usually means a network problem on this machine (is
+  huggingface.co reachable?); otherwise, retry later.
 
-  If it stays down, mirror the labeled tree from the static FTP copy once and keep the
+  If neither comes back, mirror the labeled tree from the static FTP copy once and keep the
   archive — the data is immutable since 2015, so this never has to be repeated:
     uv run python scripts/mirror_planktonset1.py
   (~4.3 h at 4 workers, resumable; it verifies 121 classes / 60,736 files / 108,723,866

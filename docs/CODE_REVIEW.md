@@ -66,7 +66,8 @@ review ranks highest — are **all still open**.
 | 1.7 guard compares only `Kingdom` | **fixed** | all 7 ranks; `RANK_DEPARTURES` in `build_tara_pacific_taxonomy.py`, `tests/test_tara_pacific_taxonomy.py` |
 | `Raw_Labels` → one taxon never checked | **fixed** — not a review finding; the gap 1.6 sits in | `utils/verify_label_consistency.py` (KI-31) |
 | 1.1, 1.2, 1.3, 1.6, 1.9 | **open** | 1.6 re-verified against `main` `e4ebdd4` — still live; its root cause is now recorded (see 1.7) |
-| Tier 2 (17 entries), Tier 3 (11 entries) | **open** | — |
+| Tier 2 #15 mirror script writes LIST names unchecked | **fixed** (2026-12-13, with KI-30's Hub mirror) | `scripts/mirror_planktonset1.py` (`_check_name`) |
+| Tier 2 (the other 16 entries), Tier 3 (11 entries) | **open** | — |
 
 So, of the ten Tier 1 findings: **4 closed** (1.4, 1.7, 1.8, 1.10), **1 re-diagnosed and left open on
 purpose** (1.5), **5 untouched** — plus contested #72 closed alongside them. The closed ones are those that made a
@@ -586,7 +587,7 @@ permanently.
 | 28 | medium | `dataset_importer.py:1401` | A multi-file `manual_download_local_file_names` arrives as an `omegaconf.ListConfig`, which is not a `list` subclass, so `datasets`' `map_nested` stringifies it to `"['a.zip', …]"` and treats it as one relative path. |
 | 19 | medium | `ecotaxa_client.py:310` | Every job is `submit`ted up front before `as_completed` sees a result — ~3.2 GiB of `Future` state for `tara_pacific_decknet`'s 1.58 M objects. A bounded submission window behaves identically. |
 | 23 | medium | `gen_planktonzilla_only_plankton.py:191` | Second split sizes from `n` (pre-split) instead of `len(val_test_split)`; the `except ValueError` fallback retries with the identical `test_size` and re-raises, under a misleading "falling back to unstratified" warning. |
-| 15 | medium | `scripts/mirror_planktonset1.py:153` | FTP `LIST`-supplied directory and file names become local write paths with no `..`/absolute-path check. `Path('/out') / '/etc/x'` is `/etc/x`. Low likelihood (NOAA over FTP), trivial fix, worth doing. |
+| 15 | medium | `scripts/mirror_planktonset1.py:153` | FTP `LIST`-supplied directory and file names become local write paths with no `..`/absolute-path check. `Path('/out') / '/etc/x'` is `/etc/x`. Low likelihood (NOAA over FTP), trivial fix, worth doing. **FIXED 2026-12-13:** `_check_name` refuses any name that is not one plain path segment, in fresh listings and cached manifests alike (`tests/test_mirror_planktonset1_script.py`). |
 | 17, 33, 36 | medium | `dataset.py:93-110` | `compute_mean_and_std_dev` decides its return arity from `image_array` *after* the loop — i.e. from whatever the last row happened to be — and never converts to RGB. A mixed RGB/L imagefolder publishes a one-element `Normalize` constant to the dataset card. Empty input raises `NameError`, not a clear error. |
 | 10 | medium | `configs/training_arguments/experimental.yaml:3` | Passes `overwrite_output_dir`, removed in `transformers` 5.x — `pz_train training_arguments=experimental` raises after the dataset and weights have been fetched. |
 | 9 | medium | `configs/model/beit-base.yaml:8` | timm weight id without the `timm/` namespace prefix. |
