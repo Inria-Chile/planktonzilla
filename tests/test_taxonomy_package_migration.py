@@ -79,6 +79,28 @@ def _taxa(package):
     return {row["taxonID"]: row for row in migrate.read_tsv(package / "taxon.tsv")}
 
 
+def _number(taxon_id) -> int:
+    return int(taxon_id.split(":")[1])
+
+
+def _tombstone_above_every_live_id(package) -> str:
+    """Retire the id one above the highest in ``taxon.tsv``, and return it.
+
+    The state ``merge`` leaves when the node it retires is the one minted last: the highest id the
+    package has ever issued is then in ``merged.tsv`` and nowhere in ``taxon.tsv``.
+    """
+    top = max(_number(taxon_id) for taxon_id in _taxa(package))
+    retired_id = f"{migrate.TAXON_PREFIX}:{top + 1:06d}"
+    tombstone = {
+        "retired_id": retired_id,
+        "replacement_id": f"{migrate.TAXON_PREFIX}:{top:06d}",
+        "date": "2026-12-13",
+        "reason": "synthetic: the newest node, retired",
+    }
+    migrate.write_tsv(package / "merged.tsv", migrate.MERGED_COLUMNS, [tombstone])
+    return retired_id
+
+
 def test_the_committed_package_renders_the_committed_csv_byte_for_byte():
     """THE GATE. Read the files in the tree, render, compare bytes.
 
@@ -346,6 +368,55 @@ def test_retiring_an_identifier_is_refused_rather_than_inferred_from_an_absence(
     assert "absent from this run" in message
     assert "merged.tsv" in message
     assert "alciopini" in message
+
+
+def test_a_tombstoned_id_is_never_minted_again(regenerated, legacy_rows):
+    """``merged.tsv`` seeds the mint as much as ``taxon.tsv`` does.
+
+    A retired id is absent from ``taxon.tsv`` by construction, so a mint seeded from the live table
+    alone hands the highest retired id straight back to the next new node. The tombstone then says
+    that id was retired into another while it names an unrelated live taxon, every published pin
+    to the old concept resolves to the new one, and no check can see it.
+    """
+    retired_id = _tombstone_above_every_live_id(regenerated)
+    before = _taxa(regenerated)
+
+    donor = next(row for row in legacy_rows if row["Family"] == "abylidae" and row["Genus"])
+    inserted = dict(donor)
+    inserted.update(
+        Dataset="synthetic",
+        Raw_Labels="Aaa_novum",
+        Genus="aaagenus",
+        Species="novum",
+        proposed_label="aaagenus novum",
+        **dict.fromkeys(migrate.LEGACY_ID_COLUMNS, ""),
+    )
+    migrate.write_package(regenerated, [inserted, *legacy_rows])
+
+    after = _taxa(regenerated)
+    reissued = after.get(retired_id)
+    assert reissued is None, f"the tombstoned {retired_id} was minted again, for {reissued['scientificName']!r}"
+    minted = {after[taxon_id]["scientificName"]: taxon_id for taxon_id in set(after) - set(before)}
+    assert sorted(minted) == ["aaagenus", "aaagenus novum"]
+    assert all(_number(taxon_id) > _number(retired_id) for taxon_id in minted.values()), f"{minted} not above {retired_id}"
+
+
+def test_an_absent_node_is_still_refused_when_the_ledger_holds_a_tombstone(regenerated, legacy_rows):
+    """The ledger raises the mint floor and does nothing else.
+
+    It is not a list of absent nodes: its ids are not in ``taxon.tsv``, so they neither excuse a node
+    that vanished from this run nor get reported as one. The refusal names the vanished node only.
+    """
+    retired_id = _tombstone_above_every_live_id(regenerated)
+    surviving = [row for row in legacy_rows if row["proposed_label"] != "alciopini"]
+
+    with pytest.raises(migrate.MigrationError) as failure:
+        migrate.write_package(regenerated, surviving)
+
+    message = str(failure.value)
+    assert message.startswith("1 node(s) with a committed id are absent from this run:"), message
+    assert "alciopini" in message
+    assert retired_id not in message
 
 
 def test_a_second_id_for_a_single_valued_authority_is_refused(regenerated):

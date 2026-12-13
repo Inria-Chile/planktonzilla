@@ -211,12 +211,12 @@ def assign_ids(nodes, seeded, retired=()) -> dict:
             step exists to prevent — a retirement belongs in ``merged.tsv``, written by the
             ``rename`` / ``merge`` commands of step 6, not inferred from an absence.
     """
-    retired = sorted(key for key in seeded if key not in nodes)
-    if retired:
-        shown = ", ".join(f"{seeded[key]} ({key})" for key in retired[:5])
-        more = f" (+{len(retired) - 5} more)" if len(retired) > 5 else ""
+    absent = sorted(key for key in seeded if key not in nodes)
+    if absent:
+        shown = ", ".join(f"{seeded[key]} ({key})" for key in absent[:5])
+        more = f" (+{len(absent) - 5} more)" if len(absent) > 5 else ""
         raise MigrationError(
-            f"{len(retired)} node(s) with a committed id are absent from this run: {shown}{more}. "
+            f"{len(absent)} node(s) with a committed id are absent from this run: {shown}{more}. "
             f"Retiring an identifier is a versioned act: record it in merged.tsv rather than "
             f"letting the migration drop it."
         )
