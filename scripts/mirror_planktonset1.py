@@ -402,8 +402,9 @@ re-encoded.
 
 ## License
 
-The publisher states no license for this accession, so this copy is marked `other`. The
-authoritative record of its terms is NCEI's: <https://doi.org/10.7289/v5d21vjd>.
+planktonzilla records no license for this accession, so this copy is marked `other`, as the
+project's other copies of it are. NCEI's record is the authority on its terms of use:
+<https://doi.org/10.7289/v5d21vjd>.
 
 ## Citation
 
