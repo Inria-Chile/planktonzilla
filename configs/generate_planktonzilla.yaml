@@ -34,11 +34,15 @@ num_proc: null
 # (none -> NoMetadataRedefiner, whoi -> WHOIRedefiner, ecotaxa -> EcoTaxaRedefiner).
 # Three sources were long described as "requires a manual .zip download" because of
 # anti-bot protection. Checked against the live services on 2026-08-01: NONE of them
-# does, and all three are now active entries at the end of the table.
+# did, and all three are now active entries at the end of the table.
 #
 # `sykezooscan2024` was the only one needing real work — Fairdata packages it on demand
-# rather than serving a direct URL — which its importer resolves through the Download API
-# (`fairdata_pid`).
+# rather than serving a direct URL — and its importer resolved that through Etsin's
+# download API (`fairdata_pid`) until, by 2026-12-13, Etsin put the download behind a
+# proof-of-work challenge solved in the browser. It and `daplankton` are now fetched BY
+# HAND: a real run with only `fairdata_pid` set stops and prints three steps, and
+# `pz_planktonzilla dry_run=true check_downloads=all` reports each as blocking until its
+# entry below points at the hand-fetched package (KNOWN_ISSUES.md, KI-38).
 #
 # The registry therefore covers all 15 sources of the published dataset — a from-scratch
 # build reproduces it, rather than 12 of its 15 parts — plus two appended after them that
@@ -121,12 +125,18 @@ datasets:
       cleanup: false,
       redefiner: jedi,
     }
-  # Resolves its archive through the Fairdata Download API (`fairdata_pid`) rather than a
-  # direct URL — verified end to end on 2026-08-01: 20 class folders / 22,753 images,
-  # matching its 20 taxonomy CSV labels exactly. cc-by-4.0, so it adds nothing new to the
-  # licence mix. With this entry the registry covers all 15 sources of the published
-  # dataset, so a from-scratch build reproduces it (the frepj entry below is the one
-  # source the published 17M does not hold yet).
+  # A Fairdata deposit with no direct URL, FETCHED BY HAND: Etsin authorizes a download
+  # only after a proof-of-work challenge solved in the browser, and Fairdata does not
+  # support automated downloads from Etsin, so a run with only `fairdata_pid` set stops and
+  # prints the route (configs/dataset_import/sykezooscan2024.yaml has it too). With the
+  # package fetched, give THIS entry the override — not import_overrides, which applies to
+  # every source — and keep the rest of the entry as it is:
+  #   extra_overrides: ["dataset_import.manual_download_local_file_names=${data_dir}/manual_downloads/6fa42787-9772-41a5-a6fc-0dde489ed908.zip"]
+  # The package, verified end to end on 2026-08-01 while the download was still automatic,
+  # holds 20 class folders / 22,753 images, matching its 20 taxonomy CSV labels exactly.
+  # cc-by-4.0, so it adds nothing new to the licence mix. With this entry the registry
+  # covers all 15 sources of the published dataset, so a from-scratch build reproduces it
+  # (the frepj entry below is the one source the published 17M does not hold yet).
   - {
       name: sykezooscan2024,
       import_name: sykezooscan2024,
@@ -147,11 +157,15 @@ datasets:
   # Seventeenth: appended after frepj so every source above keeps the
   # concatenation index it already had. cc-by-4.0, so the licence mix is unchanged.
   #
-  # Like sykezooscan2024 it resolves its archive through the Fairdata Download API
-  # (`fairdata_pid`) rather than a direct URL — verified end to end on 2026-08-27: the
-  # 2,739,982,748-byte package downloaded and matched the sha256 the API declares, and its
-  # 44 merged class folders / 111,924 images match the 44 `daplankton` labels in
-  # planktonzilla_taxonomy.csv exactly.
+  # A Fairdata deposit FETCHED BY HAND, exactly like sykezooscan2024 above: a run with only
+  # `fairdata_pid` set stops and prints the route (configs/dataset_import/daplankton.yaml
+  # has it too). With the package fetched, give THIS entry the override — not
+  # import_overrides, which applies to every source:
+  #   extra_overrides: ["dataset_import.manual_download_local_file_names=${data_dir}/manual_downloads/a53a55a9-a591-404a-a372-d657d7efb89f.zip"]
+  # Verified end to end on 2026-08-27, while the download was still automatic: the
+  # 2,739,982,748-byte package matched the sha256 the API declares, and its 44 merged class
+  # folders / 111,924 images match the 44 `daplankton` labels in planktonzilla_taxonomy.csv
+  # exactly.
   #
   # The archive is DOUBLY nested (the package holds DAPlankton/DAPlankton.zip, itself the
   # real archive) and the importer unwraps both, so budget ~9 GB free under data_dir for a

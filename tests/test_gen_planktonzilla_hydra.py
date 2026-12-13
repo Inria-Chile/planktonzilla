@@ -72,7 +72,7 @@ EXPECTED_TABLE = [
     # joins md5-pinned sidecar tables the importer fetches before the first import.
     ("frepj", "frepj", False, "frepj"),
     # Appended 2026-08-27 for the same index-preserving reason. Like sykezooscan2024
-    # it resolves its archive through the Fairdata Download API rather than a direct URL.
+    # it is a Fairdata deposit with no direct URL, its package now fetched by hand.
     ("daplankton", "daplankton", False, "none"),
     # Appended 2026-08-26 (v1.2), LAST, same reason. The four Tara Pacific deposits have no
     # archive at all: their redefiner joins the per-object EcoTaxa manifests their importer

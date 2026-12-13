@@ -28,8 +28,11 @@ Prerequisites:
         the automatic path was never tried. The URL serves the expected nested
         `CPICS_Validated/*.zip`; the override now defaults to null.
       * SYKE ZooScan 2024 — the one real case: no direct URL, because Fairdata
-        packages on demand. `SYKEZooScan2024DatasetImporter` resolves that through
-        the Download API (`fairdata_pid`), verified end to end.
+        packages on demand. `SYKEZooScan2024DatasetImporter` resolved that through
+        Etsin's download API (`fairdata_pid`), verified end to end on 2026-08-01 —
+        until Etsin put the download behind a proof-of-work challenge solved in the
+        browser. Since 2026-12-13 it, and DAPlankton, are fetched by hand: an import
+        with only `fairdata_pid` set stops with the steps (KNOWN_ISSUES.md, KI-38).
 
     Adding any of them to ``cfg.datasets`` is a separate decision: JEDI is
     CC-BY-SA-4.0, which does not combine with the CC-BY-NC-4.0 sources already there.

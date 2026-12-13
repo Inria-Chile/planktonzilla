@@ -56,12 +56,15 @@ template: |-
     all     also probe the sources whose imagefolder is already built
 
   One HEAD per URL (falling back to a one-byte ranged GET for the hosts that refuse
-  HEAD), the Fairdata API read-only, the Hub base, write access to the push target, and
-  whether version= is already a tag — a collision that otherwise only surfaces after the
-  whole dataset has been uploaded. Nothing is downloaded, written or POSTed. Anything
-  blocking is raised as one summarised error, so this doubles as a CI gate; on a REAL run
-  check_downloads= makes it refuse to start rather than fail four sources in — but only
-  over a source that run would actually fetch, never one it reuses from disk.
+  HEAD), Etsin's download service read-only, the Hub base, write access to the push
+  target, and whether version= is already a tag — a collision that otherwise only
+  surfaces after the whole dataset has been uploaded. The two Fairdata sources
+  (sykezooscan2024, daplankton) stay blocking until their entry points at a package
+  fetched by hand; the verdict prints the three steps. Nothing is downloaded, written or
+  POSTed. Anything blocking is raised as one summarised error, so this doubles as a CI
+  gate; on a REAL run check_downloads= makes it refuse to start rather than fail four
+  sources in — but only over a source that run would actually fetch, never one it reuses
+  from disk.
 
   version= is embedded in the artifact as DatasetInfo.version (needs the x.y.z form)
   and pushed as a Hub git tag after a successful push (free-form). It is validated

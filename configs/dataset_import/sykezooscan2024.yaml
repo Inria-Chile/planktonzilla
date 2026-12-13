@@ -23,25 +23,39 @@ description: |
     
     For more details about the data collection and composition, as well as, the comparison of OSR methods on both dataset, see the 
     paper.
-# Published through Fairdata (Etsin), which serves no stable direct .zip URL: a dataset
-# is downloaded by asking the Download API to package it, waiting for that, then
-# authorizing a single-use download. Setting fairdata_pid runs that flow automatically.
+# Published through Fairdata (Etsin), which serves no stable direct .zip URL: Etsin builds a
+# package of the dataset on request, then authorizes a single-use download of it. That
+# download is now fetched BY HAND. By 2026-12-13 Etsin authorized one only after a
+# proof-of-work challenge solved in the browser, and Fairdata's service description says its
+# Etsin download "does not support continuous, automated downloads" — so an import with only
+# fairdata_pid set stops at the authorize step and prints the route below, with this run's
+# own paths, instead of solving the challenge (KNOWN_ISSUES.md, KI-38). fairdata_pid stays
+# set: the pre-flight and that error look the package up by it.
 #
-# Verified end to end against the live service on 2026-08-01: resolved and downloaded
-# the 79,363,785-byte package, whose 20 class folders (22,753 images) match the 20
-# sykezooscan2024 rows in planktonzilla_taxonomy.csv exactly.
+#   1. On the Etsin page (manual_download_url), open the Data tab, click "Show download
+#      options" beside "Download all" and copy the download URL. It works once and expires
+#      after 72 hours.
+#   2. curl -f --create-dirs -o <data_dir>/manual_downloads/6fa42787-9772-41a5-a6fc-0dde489ed908.zip "<url>"
+#   3. Point the import at that file. In a generate run, add this to the sykezooscan2024
+#      entry of configs/generate_planktonzilla.yaml — not to import_overrides, which applies
+#      to every source:
+#        extra_overrides: ["dataset_import.manual_download_local_file_names=<absolute path of that file>"]
+#      With pz_import_dataset, pass the same override on the command line.
 #
-# If the service is down or the contract moves, the resolver fails loudly with the
-# manual fallback rather than importing something wrong:
-#   pz_import_dataset dataset_import=sykezooscan2024 \
-#     dataset_import.fairdata_pid=null \
-#     dataset_import.manual_download_local_file_names=${paths.data_dir}/manual_downloads/SYKE-plankton_ZooScan_2024.zip
+# The package on 2026-12-13: 6fa42787-9772-41a5-a6fc-0dde489ed908_nhungsie.zip, 79,363,785
+# bytes, sha256 0a309fa8774b467de491115d40ab0cc95c7be75d0b7925ce4ddf8d513418710c, generated
+# 2026-07-07. That is the package the automatic download fetched end to end on 2026-08-01,
+# while it still worked: its 20 class folders (22,753 images) match the 20 sykezooscan2024
+# rows in planktonzilla_taxonomy.csv exactly.
 fairdata_pid: "6fa42787-9772-41a5-a6fc-0dde489ed908"
 download_uris: ""
 manual_download_url: "https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908"
 manual_download_notes: |
-  On the Etsin page choose "Download" > the whole dataset, which produces a .zip. The
-  package can take a few minutes to generate for a dataset this size.
+  On the Etsin page open the Data tab, click "Show download options" (beside "Download
+  all") and copy the download URL — single use, valid for 72 hours — then fetch it with
+  curl -f --create-dirs -o <that file> "<url>". The package is 79,363,785 bytes, sha256
+  0a309fa8774b467de491115d40ab0cc95c7be75d0b7925ce4ddf8d513418710c; if Etsin has to
+  generate it again first, that can take a few minutes.
 source_url: "https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908"
 paperswithcode_id: "sykezooscan2024"
 citation_apa: |

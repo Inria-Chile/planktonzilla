@@ -8,9 +8,9 @@ Two facts about this source drive everything here, and both were established by
 downloading the real 2.74 GB package and enumerating all 112,040 of its entries (see
 :mod:`planktonzilla.dataset_import.daplankton_layout`, which records them):
 
-1. THE ARCHIVE IS DOUBLY NESTED. The Fairdata Download API hands over a package whose
-   only member is ``DAPlankton/DAPlankton.zip`` — itself the real archive. Extracting
-   once yields a zip, not class folders, so this importer unwraps twice.
+1. THE ARCHIVE IS DOUBLY NESTED. The package Fairdata builds of the dataset has one
+   member, ``DAPlankton/DAPlankton.zip`` — itself the real archive. Extracting once
+   yields a zip, not class folders, so this importer unwraps twice.
 
 2. THE LABEL SPACE IS FIVE-FOLD REDUNDANT. Images are laid out as
    ``<subset>/<instrument>/<class>/``, over two subsets (cultures and Baltic Sea field
@@ -20,9 +20,11 @@ downloading the real 2.74 GB package and enumerating all 112,040 of its entries 
    Subset and instrument survive as a filename prefix and stay recoverable from
    ``original_path`` in the consolidated dataset.
 
-The download itself is inherited unchanged from
+Obtaining the package is inherited unchanged from
 :class:`~planktonzilla.dataset_import.dataset_importer.FairdataPackagedDatasetImporter`,
-which DAPlankton shares with SYKE ZooScan 2024.
+which DAPlankton shares with SYKE ZooScan 2024: the package is fetched by hand from the
+dataset's Etsin page, and an import with only ``fairdata_pid`` set stops with the steps
+to do so (KNOWN_ISSUES.md, KI-38).
 """
 
 from pathlib import Path

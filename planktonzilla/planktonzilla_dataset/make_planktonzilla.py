@@ -25,8 +25,8 @@ also answers "would this work?" before doing any of it::
     pz_planktonzilla dry_run=true check_downloads=all             # verify, build nothing
 
 ``dry_run`` resolves the plan and checks its local prerequisites; ``check_downloads``
-adds the network ones — one HEAD (or ranged GET) per file a real run would fetch, the
-Fairdata packaging API, the Hub base, the push target and the version tag. Anything
+adds the network ones — one HEAD (or ranged GET) per file a real run would fetch, Etsin's
+download service (read-only), the Hub base, the push target and the version tag. Anything
 blocking is raised as a single summarised error, so the command doubles as a CI gate.
 ``check_downloads`` is independent of ``dry_run``: set on a real run, it refuses to start
 rather than failing four sources in. See :func:`run_preflight`.
@@ -485,8 +485,8 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
 #
 #   local    the taxonomy CSV, a ``base`` on disk, the output and data directories,
 #            every hand-downloaded archive, each source's imagefolder — free
-#   remote   one HEAD (or ranged GET) per file a real run would fetch, the Fairdata
-#            packaging API, the Hub base, the push target and the version tag — gated
+#   remote   one HEAD (or ranged GET) per file a real run would fetch, Etsin's download
+#            service (read-only), the Hub base, the push target and the version tag — gated
 #            on ``check_downloads``, since this is the only part that uses the network
 #
 # Nothing here downloads data, writes a dataset or POSTs anything; the single write is
@@ -948,7 +948,9 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
         if failures:
             shown = "; ".join(f"{result.location} — {result.detail}" for result in failures[:2])
             more = f" (+{len(failures) - 2} more)" if len(failures) > 2 else ""
-            detail = f"{len(failures)}/{len(results)} unreachable: {shown}{more}"
+            # "not obtainable", not "unreachable": a Fairdata source whose service answers
+            # still fails here, because its package can only be fetched by hand.
+            detail = f"{len(failures)}/{len(results)} not obtainable: {shown}{more}"
             if not blocking:
                 detail += " (not blocking: this run reuses the imagefolder it already has)"
             checks.append(Check(f"download:{name}", False, detail, blocking))

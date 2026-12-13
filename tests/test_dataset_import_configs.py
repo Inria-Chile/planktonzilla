@@ -418,7 +418,7 @@ def test_source_with_no_url_and_no_manual_file_fails_clearly(tmp_path):
 
 
 def test_sykezooscan2024_is_configured_for_fairdata(tmp_path):
-    """SYKE ZooScan 2024 resolves through Fairdata, with a manual route documented."""
+    """SYKE ZooScan 2024 is a Fairdata deposit, fetched by hand from its Etsin page."""
     importer = _importer("sykezooscan2024", tmp_path)
 
     assert importer.fairdata_pid == "6fa42787-9772-41a5-a6fc-0dde489ed908"
@@ -428,8 +428,9 @@ def test_sykezooscan2024_is_configured_for_fairdata(tmp_path):
     # explicitly, so a value that differs from resolve_fairdata_download_url's own
     # default silently OVERRIDES the verified endpoint. It did — the field shipped as
     # https://download.fairdata.fi, which answers 404 to every path — and the loose
-    # assertion this replaces is what let that through.
-    assert importer.fairdata_api_base == "https://etsin.fairdata.fi/api/download"
+    # assertion this replaces is what let that through. Etsin moved the API under /v3 by
+    # 2026-12-13; the old /api/download answers 404 (or 403, by User-Agent) to every PID.
+    assert importer.fairdata_api_base == "https://etsin.fairdata.fi/api/v3/download"
     assert importer.fairdata_api_base == inspect.signature(di.resolve_fairdata_download_url).parameters["api_base"].default
 
 
@@ -456,248 +457,191 @@ def test_daplankton_is_configured_for_fairdata(tmp_path):
     assert importer.fairdata_api_base == inspect.signature(di.resolve_fairdata_download_url).parameters["api_base"].default
 
 
-class _FakeResponse:
-    def __init__(self, payload, ok=True, status_code=200):
-        self._payload = payload
-        self.ok = ok
-        self.status_code = status_code
-
-    def json(self):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
-
-
-# The exact body the live service returned for the SYKE ZooScan 2024 dataset on
-# 2026-08-01, captured from GET /api/download/requests?cr_id=<pid>. Kept verbatim so
-# these tests fail if the resolver stops handling the real shape.
+# The body the live service returned for the SYKE ZooScan 2024 dataset on 2026-12-13, from
+# GET /api/v3/download/requests?cr_id=<pid>; the whole-dataset package is the one verified
+# end to end on 2026-08-01. Kept verbatim, `partial` included: its ready package of the
+# inner zip alone is what the previous _find_ready_package returned instead.
 LIVE_REQUESTS_RESPONSE = {
     "checksum": "sha256:0a309fa8774b467de491115d40ab0cc95c7be75d0b7925ce4ddf8d513418710c",
     "dataset": "6fa42787-9772-41a5-a6fc-0dde489ed908",
     "generated": "2026-07-07T06:19:46Z",
     "initiated": "2026-07-07T06:19:28Z",
     "package": "6fa42787-9772-41a5-a6fc-0dde489ed908_nhungsie.zip",
+    "partial": [
+        {
+            "checksum": "sha256:ff4cdd3c9dc731a988beae1faa2b375e418eff8a58a410c9222d531914d8f757",
+            "generated": "2026-10-12T17:33:58Z",
+            "initiated": "2026-10-12T17:30:57Z",
+            "package": "6fa42787-9772-41a5-a6fc-0dde489ed908_upvvvvsk.zip",
+            "scope": ["/SYKE-plankton_ZooScan_2024/SYKE-plankton_ZooScan_2024.zip"],
+            "size": 79362263,
+            "status": "SUCCESS",
+        }
+    ],
     "size": 79363785,
     "status": "SUCCESS",
 }
 
-# ...and the body POST /api/download/authorize returned for it (token truncated).
-LIVE_AUTHORIZE_RESPONSE = {"url": "https://download.fairdata.fi:443/download?token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.trunc"}
-
 # The resolver's default api_base, asserted on so a silent change of host is caught.
-_DEFAULT_BASE = "https://etsin.fairdata.fi/api/download"
+_DEFAULT_BASE = "https://etsin.fairdata.fi/api/v3/download"
 
 
-class _FakeFairdata:
-    """Scripted stand-in for the Fairdata Download API, speaking the verified contract."""
+class _FakeEtsin:
+    """Scripted stand-in for Etsin's download API: answers by path, records every GET.
 
-    def __init__(self, statuses, authorize=None, fail_post=False):
-        self._statuses = list(statuses)
-        self._authorize = authorize if authorize is not None else LIVE_AUTHORIZE_RESPONSE
-        self._fail_post = fail_post
-        self.posts = []
+    Answers are ``_FakeHTTPResponse`` (below) or an exception to raise. ``post`` only fails:
+    both POSTs of the download flow — having a package built, authorizing a download of it —
+    need a proof-of-work challenge solved in a browser, so neither the resolver nor the probe
+    may send one.
+    """
+
+    def __init__(self, lookup=None, status=None):
+        self._answers = {
+            "/requests": lookup if lookup is not None else _FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE),
+            "/status": status if status is not None else _FakeHTTPResponse(),
+        }
         self.gets = []
 
-    def get(self, url, params=None, timeout=None):
-        self.gets.append((url, params))
-        return _FakeResponse(self._statuses.pop(0) if self._statuses else {})
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.gets.append(SimpleNamespace(url=url, params=params, headers=headers, timeout=timeout))
+        answer = next(answer for suffix, answer in self._answers.items() if url.endswith(suffix))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-    def post(self, url, json=None, timeout=None):
-        self.posts.append((url, json))
-        if self._fail_post:
-            return _FakeResponse({}, ok=False, status_code=500)
-        if url.endswith("/authorize"):
-            return _FakeResponse(self._authorize)
-        return _FakeResponse({"status": "accepted"})
+    def post(self, *args, **kwargs):
+        raise AssertionError("nothing may POST to Fairdata: both POSTs need a challenge solved in a browser")
 
 
-def test_fairdata_reuses_an_already_generated_package():
-    """A ready package is downloaded straight away, without requesting a new one."""
-
-    api = _FakeFairdata(statuses=[LIVE_REQUESTS_RESPONSE])
-
-    url = di.resolve_fairdata_download_url("pid-1", session=api, sleep=lambda s: None)
-
-    # The service hands back a complete single-use URL; it must be returned as-is.
-    assert url == LIVE_AUTHORIZE_RESPONSE["url"]
-    assert not any(u.endswith("/requests") for u, _ in api.posts), "should not request a new package"
-
-    # The parameter is cr_id: the service rejects `dataset` as an unknown field.
-    assert api.gets[0][1] == {"cr_id": "pid-1"}
-    assert api.posts[0][1] == {"cr_id": "pid-1", "package": LIVE_REQUESTS_RESPONSE["package"]}
+def _resolve(api, **kwargs):
+    """Run the resolver against ``api``; return the message of the error it must raise."""
+    with pytest.raises(di.FairdataResolutionError) as excinfo:
+        di.resolve_fairdata_download_url("pid-1", session=api, **kwargs)
+    return str(excinfo.value)
 
 
-def test_fairdata_requests_then_polls_until_ready():
-    """No ready package -> request one, poll until it appears."""
+def test_fairdata_resolver_stops_at_the_authorize_step_with_the_manual_route(tmp_path):
+    """A ready package no longer yields a URL: the error is the manual route, concretely.
 
-    pending = {**LIVE_REQUESTS_RESPONSE, "status": "PENDING"}
-    api = _FakeFairdata(statuses=[{}, pending, LIVE_REQUESTS_RESPONSE])
+    Etsin authorizes a download only after a proof-of-work challenge solved in the browser,
+    and Fairdata does not support automated downloads from Etsin, so the resolver makes the
+    one read-only lookup and stops — no POST (``_FakeEtsin.post`` raises), nothing to poll.
+    """
+    api = _FakeEtsin()
+    target = di.fairdata_manual_download_path(tmp_path, "pid-1")
 
-    url = di.resolve_fairdata_download_url("pid-2", session=api, sleep=lambda s: None)
+    message = _resolve(api, source_url="https://etsin.fairdata.fi/dataset/pid-1", target=target)
 
-    assert url == LIVE_AUTHORIZE_RESPONSE["url"]
-    assert api.posts[0] == (f"{_DEFAULT_BASE}/requests", {"cr_id": "pid-2"}), "should request generation"
+    assert "authorize step" in message
+    # The three steps, with the values a person copies...
+    assert '"Show download options"' in message and "https://etsin.fairdata.fi/dataset/pid-1" in message
+    assert f'curl -f --create-dirs -o {target} "<url>"' in message
+    assert f'extra_overrides: ["dataset_import.manual_download_local_file_names={target}"]' in message
+    assert "not to import_overrides" in message, "the override that applies to EVERY source must be ruled out"
+    # ...and what to check the hand-fetched file against.
+    assert LIVE_REQUESTS_RESPONSE["package"] in message
+    assert "79,363,785 bytes" in message and LIVE_REQUESTS_RESPONSE["checksum"] in message
 
-
-def test_fairdata_gives_up_with_the_manual_fallback():
-    """A package that never becomes ready raises, naming the manual route."""
-
-    api = _FakeFairdata(statuses=[{}] * 10)
-
-    with pytest.raises(di.FairdataResolutionError, match="manual_download_local_file_names"):
-        di.resolve_fairdata_download_url(
-            "pid-3",
-            session=api,
-            sleep=lambda s: None,
-            poll_attempts=3,
-            source_url="https://etsin.fairdata.fi/dataset/pid-3",
-        )
-
-
-def test_fairdata_unrecognised_shape_does_not_guess():
-    """An unfamiliar response shape raises rather than inventing a package name."""
-
-    # Plausible-looking, but no recognisable package entry.
-    api = _FakeFairdata(statuses=[{"data": {"files": ["a.zip", "b.zip"]}}] * 6)
-
-    with pytest.raises(di.FairdataResolutionError):
-        di.resolve_fairdata_download_url("pid-4", session=api, sleep=lambda s: None, poll_attempts=2)
+    (lookup,) = api.gets
+    assert lookup.url == f"{_DEFAULT_BASE}/requests"
+    # The parameter is cr_id: the service rejected `dataset` as an unknown field.
+    assert lookup.params == {"cr_id": "pid-1"}
 
 
-def test_fairdata_http_error_is_actionable():
-    """A non-OK response says which step failed and what to do instead."""
+def test_fairdata_resolver_names_the_whole_package_not_a_ready_partial():
+    """The live response holds a ready PARTIAL package too; the dataset is the top-level one.
 
-    class _Failing:
-        def get(self, url, params=None, timeout=None):
-            return _FakeResponse({}, ok=False, status_code=503)
+    sykezooscan2024's partial — the inner zip alone, 1,522 bytes short of the whole package —
+    has been ready since 2026-10-12, and the old lookup scanned `partial` before the
+    top-level package, so it named the partial.
+    """
+    message = _resolve(_FakeEtsin())
 
-    with pytest.raises(di.FairdataResolutionError, match="HTTP 503"):
-        di.resolve_fairdata_download_url("pid-5", session=_Failing(), sleep=lambda s: None)
+    assert LIVE_REQUESTS_RESPONSE["package"] in message
+    assert LIVE_REQUESTS_RESPONSE["partial"][0]["package"] not in message
 
-
-def test_fairdata_missing_url_is_an_error():
-    """Authorization without a url is a failure, not a broken URL built from parts."""
-
-    api = _FakeFairdata(statuses=[LIVE_REQUESTS_RESPONSE], authorize={"detail": "denied"})
-
-    with pytest.raises(di.FairdataResolutionError, match="no download url"):
-        di.resolve_fairdata_download_url("pid-6", session=api, sleep=lambda s: None)
+    entry = di._find_ready_package(LIVE_REQUESTS_RESPONSE)
+    assert entry["package"] == LIVE_REQUESTS_RESPONSE["package"]
+    assert entry["size"] == LIVE_REQUESTS_RESPONSE["size"], "the size comes from the SAME entry as the name"
+    assert di._find_ready_package({"partial": LIVE_REQUESTS_RESPONSE["partial"]}) is None, "a partial is never the dataset"
 
 
-def test_fairdata_network_failure_is_wrapped():
-    """A transport error becomes a FairdataResolutionError with the fallback."""
+def test_fairdata_resolver_explains_instead_of_requesting_a_package():
+    """No ready package used to mean POST /requests and poll; that POST needs a challenge now."""
+    message = _resolve(_FakeEtsin(lookup=_FakeHTTPResponse(payload={})))
+
+    assert "no package of the whole dataset generated yet" in message
+    assert "Show download options" in message
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "named"),
+    [
+        (404, None, "fairdata_pid is wrong"),
+        (403, None, "User-Agent"),
+        (503, None, "HTTP 503"),
+        (200, ValueError("not json"), "non-JSON"),
+    ],
+)
+def test_fairdata_resolver_gives_the_manual_route_even_when_the_lookup_fails(status_code, payload, named):
+    """The lookup only decorates the error, so its failure is reported IN the error, not instead of it."""
+    message = _resolve(_FakeEtsin(lookup=_FakeHTTPResponse(status_code=status_code, payload=payload)))
+
+    assert named in message
+    assert "Show download options" in message, "the way out is given whatever the lookup said"
+
+
+def test_fairdata_resolver_survives_a_dead_network():
+    """A transport error is the same: named in the error, which still carries the manual route."""
     import requests as _requests
 
-    class _Offline:
-        def get(self, url, params=None, timeout=None):
-            raise _requests.ConnectionError("dns failure")
+    message = _resolve(_FakeEtsin(lookup=_requests.ConnectionError("dns failure")))
 
-    with pytest.raises(di.FairdataResolutionError, match="Could not reach"):
-        di.resolve_fairdata_download_url("pid-7", session=_Offline(), sleep=lambda s: None)
+    assert "unreachable" in message and "dns failure" in message
+    assert "Show download options" in message
 
 
-def test_syke_importer_fetches_the_package_once_then_delegates(tmp_path, monkeypatch):
-    """The single-use URL is downloaded HERE, then handed to the manual-archive path.
+def test_fairdata_requests_identify_as_this_project():
+    """Etsin answers python-requests' default User-Agent with nginx's 403 on every path."""
+    implicit = _FakeEtsin()
+    _resolve(implicit)
+    assert implicit.gets[0].headers["User-Agent"] == di.default_user_agent()
 
-    Assigning it to ``download_uris`` instead — which is what this used to do — gives it
-    to DownloadManager, and that requests the URL TWICE: ``datasets`` calls
-    ``fsspec_head`` (which falls back to a ranged GET when the server discloses no size,
-    as this one does) and then ``fsspec_get``. Measured against the live service on
-    2026-08-04, a completed GET consumes the token and the next one is 401, so the real
-    download failed with UNAUTHORIZED after resolving perfectly.
+    explicit = _FakeEtsin()
+    _resolve(explicit, user_agent="my-mirror/2.0")
+    assert explicit.gets[0].headers["User-Agent"] == "my-mirror/2.0"
+
+
+@pytest.mark.parametrize("config_name", ["sykezooscan2024", "daplankton"])
+def test_fairdata_importer_stops_before_downloading_anything(config_name, tmp_path, monkeypatch):
+    """With only fairdata_pid set, an import raises with ITS OWN page and path, before any download.
+
+    The lookup is not handed http_timeout: it only decorates the error, and 3600 s — sized for
+    streaming archives — would let a hung Etsin delay the error by an hour.
     """
-    importer = _importer("sykezooscan2024", tmp_path)
-    monkeypatch.setattr(di, "resolve_fairdata_download_url", lambda pid, **kw: f"https://example.invalid/{pid}.zip")
+    importer = _importer(config_name, tmp_path)
+    api = _FakeEtsin()
+    monkeypatch.setattr(di.requests, "get", api.get)
+    monkeypatch.setattr(di.requests, "post", api.post)
 
-    package = tmp_path / "package.zip"
-    fetched = []
-    monkeypatch.setattr(
-        di.SYKEZooScan2024DatasetImporter,
-        "_fetch_single_use",
-        lambda self, url: (fetched.append(url), package)[1],
-    )
+    def _no_download(self):
+        raise AssertionError("nothing may be downloaded without the hand-fetched package")
 
-    delegated = {}
-    monkeypatch.setattr(
-        di.DatasetImporter,
-        "_download_and_extract",
-        lambda self: delegated.setdefault("manual", self.manual_download_local_file_names),
-    )
+    monkeypatch.setattr(di.DatasetImporter, "_download_and_extract", _no_download)
 
-    importer._download_and_extract()
+    with pytest.raises(di.FairdataResolutionError) as excinfo:
+        importer._download_and_extract()
 
-    assert fetched == ["https://example.invalid/6fa42787-9772-41a5-a6fc-0dde489ed908.zip"], "fetched exactly once"
-    assert not importer.download_uris, "the single-use URL must never reach DownloadManager"
+    target = (tmp_path / "manual_downloads" / f"{importer.fairdata_pid}.zip").resolve()
+    message = str(excinfo.value)
+    assert f"manual_download_local_file_names={target}" in message
+    assert importer.manual_download_url in message
 
-    # A bare string, not a one-element list: DownloadManager.extract MIRRORS the
-    # structure it is given, so a list makes extracted_dirs a list and every
-    # _prepare_imagefolder dies on Path(self.extracted_dirs). Cost an import to learn.
-    assert delegated["manual"] == str(package)
-    assert isinstance(delegated["manual"], str)
-
-
-class _FakeStreamedResponse:
-    """A streaming requests response: context manager, chunks, and a declared length."""
-
-    def __init__(self, chunks, declared=None):
-        self._chunks = chunks
-        total = sum(len(chunk) for chunk in chunks)
-        self.headers = {"Content-Length": str(declared if declared is not None else total)}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        return None
-
-    def iter_content(self, chunk_size=None):
-        yield from self._chunks
-
-
-def test_fetch_single_use_writes_atomically_and_reuses_what_it_wrote(tmp_path, monkeypatch):
-    """A .part file is renamed only on success, and a second call re-fetches nothing.
-
-    The token is spent by the first completed GET, so a retry cannot resume — which
-    makes "is the file on disk complete?" the only safe question to ask afterwards.
-    """
-    importer = _importer("sykezooscan2024", tmp_path)
-    calls = []
-
-    def _fake_get(url, **kwargs):
-        calls.append((url, kwargs["headers"]["User-Agent"]))
-        return _FakeStreamedResponse([b"PK\x03\x04", b"payload"])
-
-    monkeypatch.setattr(di.requests, "get", _fake_get)
-
-    package = importer._fetch_single_use("https://example.invalid/pkg.zip")
-
-    assert package.read_bytes() == b"PK\x03\x04payload"
-    assert package.name == f"{importer.fairdata_pid}.zip"
-    assert not list(package.parent.glob("*.part")), "the partial file must not survive"
-    assert calls[0][1] == importer.http_user_agent, "the package is fetched as this project"
-
-    # Already on disk: no second request, no second token spent.
-    assert importer._fetch_single_use("https://example.invalid/pkg.zip") == package
-    assert len(calls) == 1
-
-
-def test_fetch_single_use_refuses_a_truncated_package(tmp_path, monkeypatch):
-    """A short read is an error now, not a corrupt archive that fails hours later."""
-    importer = _importer("sykezooscan2024", tmp_path)
-
-    monkeypatch.setattr(
-        di.requests,
-        "get",
-        lambda url, **kwargs: _FakeStreamedResponse([b"only-this"], declared=99999),
-    )
-
-    with pytest.raises(RuntimeError, match="single-use"):
-        importer._fetch_single_use("https://example.invalid/pkg.zip")
-
-    assert not list(importer.raw_dir.glob("*")), "nothing partial is left to be mistaken for the package"
+    (lookup,) = api.gets
+    assert lookup.url == f"{importer.fairdata_api_base}/requests"
+    assert lookup.params == {"cr_id": importer.fairdata_pid}
+    assert lookup.headers["User-Agent"] == importer.http_user_agent
+    assert lookup.timeout < importer.http_timeout
 
 
 def test_syke_manual_override_skips_the_resolver(tmp_path, monkeypatch):
@@ -823,10 +767,10 @@ def test_taxonomy_csv_still_matches_the_recorded_syke_class_names():
 class _FakeHTTPResponse:
     """Minimal stand-in for a ``requests.Response``.
 
-    Separate from ``_FakeResponse`` above, which models the Fairdata JSON API and takes
-    ``ok`` explicitly: here ``ok`` is DERIVED from the status code, exactly as requests
-    derives it, because the probe branches on both and a double that let them disagree
-    would prove nothing about the real thing.
+    ``ok`` is DERIVED from the status code, exactly as requests derives it, because the
+    probe branches on both and a double that let them disagree would prove nothing about
+    the real thing. A ``payload`` that is an exception is raised by ``json()``, as a body
+    that is not JSON makes requests raise.
     """
 
     def __init__(self, status_code=200, headers=None, payload=None):
@@ -923,7 +867,7 @@ def test_download_targets_lensless_is_the_bundled_zip(tmp_path):
 
 
 def test_download_targets_syke_reports_fairdata_not_its_empty_url(tmp_path):
-    """sykezooscan2024 has download_uris="" and resolves through the packaging API."""
+    """sykezooscan2024 has download_uris="" and names its Fairdata PID instead."""
     assert _importer("sykezooscan2024", tmp_path).download_targets() == [("fairdata", "6fa42787-9772-41a5-a6fc-0dde489ed908")]
 
     archive = tmp_path / "SYKE.zip"
@@ -1100,61 +1044,149 @@ def test_probe_local_file_catches_a_truncated_archive(tmp_path):
     assert "NOT a readable zip" in result.detail
 
 
-def test_probe_fairdata_reports_a_ready_package_without_asking_for_one(tmp_path):
-    """Only the read-only step of the resolver's flow runs: GET, never POST.
+def _probe(api, pid="pid-1", **kwargs):
+    """Run the Fairdata probe against ``api`` under a host that cannot resolve by accident."""
+    return di.probe_fairdata_package(pid, api_base="https://api.invalid", session=api, **kwargs)
 
-    The POST asks Fairdata to build a package — a side effect on someone else's
-    infrastructure that can occupy it for minutes. _FakeHTTP.post raises if reached.
+
+def test_probe_fairdata_blocks_on_a_ready_package_and_gives_the_manual_route(tmp_path):
+    """A ready package is no longer a pass: a real run stops at the authorize step.
+
+    The probe reads exactly what Etsin's page reads before it offers a download — the
+    service status, then the package — and nothing else: both POSTs of the flow need a
+    challenge solved in a browser, and ``_FakeEtsin.post`` raises if reached. The verdict
+    still reports the package's size, for the disk estimate, and the three steps that get it.
     """
-    session = _FakeHTTP(get=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE))
+    api = _FakeEtsin()
+    target = di.fairdata_manual_download_path(tmp_path, "pid-1")
 
-    result = di.probe_fairdata_package("pid-1", api_base="https://api.invalid", session=session)
-
-    assert result.ok
-    assert result.size == LIVE_REQUESTS_RESPONSE["size"]
-    assert session.gets[0][0] == "https://api.invalid/requests"
-    assert session.gets[0][2] == {"cr_id": "pid-1"}
-
-
-def test_probe_fairdata_treats_a_200_without_a_package_as_reachable(tmp_path):
-    """No package yet is the normal state, not a failure: a real run would request one."""
-    result = di.probe_fairdata_package(
-        "pid-2", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(payload={}))
-    )
-
-    assert result.ok
-    assert "package" in result.warning
-
-
-def test_probe_fairdata_does_not_excuse_a_404(tmp_path):
-    """A 404 is where a real run STOPS, so the probe must stop there too.
-
-    resolve_fairdata_download_url's `_json` raises for any non-OK response, so reading a
-    404 as "no package generated yet" passed a source that could not be downloaded at
-    all: probed on 2026-08-04, the base URL this importer shipped with answered nginx's
-    404 page for every path, while the Etsin proxy returned the package JSON.
-    """
-    result = di.probe_fairdata_package(
-        "pid-9", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(status_code=404))
-    )
+    result = _probe(api, source_url="https://etsin.fairdata.fi/dataset/pid-1", target=target)
 
     assert not result.ok
-    assert "fairdata_api_base" in result.detail, "the likeliest cause must be named"
+    assert (result.kind, result.location) == ("fairdata", "pid-1")
+    assert result.size == LIVE_REQUESTS_RESPONSE["size"]
+    assert LIVE_REQUESTS_RESPONSE["package"] in result.detail and "authorize step" in result.detail
+    assert '"Show download options"' in result.detail and f"manual_download_local_file_names={target}" in result.detail
+
+    assert [get.url for get in api.gets] == ["https://api.invalid/status", "https://api.invalid/requests"]
+    assert api.gets[1].params == {"cr_id": "pid-1"}
 
 
-def test_probe_fairdata_reports_a_sick_service(tmp_path):
-    """A 503 or a non-JSON body is a blocking failure that names the endpoint."""
-    down = di.probe_fairdata_package(
-        "pid-3", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(status_code=503))
-    )
-    assert not down.ok and "503" in down.detail
+def test_probe_fairdata_without_a_package_still_blocks_with_the_route():
+    """No package yet used to pass ("a real run would request one"); that request needs a challenge now."""
+    result = _probe(_FakeEtsin(lookup=_FakeHTTPResponse(payload={})))
 
-    garbled = di.probe_fairdata_package(
-        "pid-4",
-        api_base="https://api.invalid",
-        session=_FakeHTTP(get=_FakeHTTPResponse(payload=ValueError("not json"))),
-    )
-    assert not garbled.ok and "non-JSON" in garbled.detail
+    assert not result.ok
+    assert result.size is None
+    assert "no package of the whole dataset generated yet" in result.detail
+    assert "Show download options" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("status_code", "named"),
+    [
+        # Measured 2026-12-13, for python-requests' default User-Agent: nginx's 403 page.
+        (403, "User-Agent"),
+        # The old base, /api/download, answered Werkzeug's 404 for every path by then; and on
+        # 2026-08-04 the base this importer first shipped with answered nginx's 404 for every
+        # path. A wrong base must be named as the likeliest cause, not read as "no package".
+        (404, "fairdata_api_base"),
+        (503, "service is down"),
+    ],
+)
+def test_probe_fairdata_reads_the_service_status_first(status_code, named):
+    """A sick or misaddressed service is reported as such, before the PID is looked up at all."""
+    api = _FakeEtsin(status=_FakeHTTPResponse(status_code=status_code))
+
+    result = _probe(api)
+
+    assert not result.ok
+    assert f"HTTP {status_code}" in result.detail and named in result.detail
+    assert [get.url for get in api.gets] == ["https://api.invalid/status"]
+
+
+def test_probe_fairdata_reports_an_unreachable_service():
+    """A transport error is a verdict, not an exception: one dead host must not hide the others."""
+    import requests as _requests
+
+    result = _probe(_FakeEtsin(status=_requests.ConnectionError("dns failure")))
+
+    assert not result.ok
+    assert "unreachable" in result.detail and "dns failure" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("lookup", "named"),
+    [
+        # The service answers, but not for this PID: Werkzeug's 404 is what an unknown PID gets.
+        (_FakeHTTPResponse(status_code=404), "fairdata_pid is wrong"),
+        (_FakeHTTPResponse(status_code=503), "HTTP 503"),
+        (_FakeHTTPResponse(payload=ValueError("not json")), "non-JSON"),
+    ],
+)
+def test_probe_fairdata_reports_a_failed_package_lookup(lookup, named):
+    """Past a healthy status, a failed lookup names the endpoint and the likeliest cause."""
+    result = _probe(_FakeEtsin(lookup=lookup))
+
+    assert not result.ok
+    assert "download service up, but" in result.detail
+    assert "https://api.invalid/requests" in result.detail and named in result.detail
+
+
+@pytest.mark.parametrize("config_name", ["sykezooscan2024", "daplankton"])
+def test_the_fairdata_probe_identifies_itself_as_the_import_does(config_name, tmp_path):
+    """Every Fairdata request a pre-flight sends carries the importer's own User-Agent.
+
+    Etsin answers python-requests' default with nginx's 403 on every path, which the
+    pre-flight used to report as a dead service. The route it prints is the importer's own:
+    its landing page, and a path under ITS data_dir.
+    """
+    importer = _importer(config_name, tmp_path)
+    api = _FakeEtsin()
+
+    (result,) = importer.probe_downloads(session=api)
+
+    assert not result.ok
+    assert [get.headers["User-Agent"] for get in api.gets] == [importer.http_user_agent] * 2
+    assert all(get.url.startswith(importer.fairdata_api_base) for get in api.gets)
+    target = (tmp_path / "manual_downloads" / f"{importer.fairdata_pid}.zip").resolve()
+    assert f"manual_download_local_file_names={target}" in result.detail
+    assert importer.manual_download_url in result.detail
+
+
+@pytest.mark.parametrize("config_name", ["sykezooscan2024", "daplankton"])
+def test_preflight_blocks_a_fairdata_source_until_its_package_is_fetched_by_hand(config_name, tmp_path):
+    """`pz_planktonzilla dry_run=true check_downloads=all`, for a Fairdata source, end to end.
+
+    Blocking while only the PID is set, with the steps to unblock it in the verdict; passing
+    once the override points at the hand-fetched package — which is then judged as a file,
+    with no request to Fairdata at all.
+    """
+    import zipfile
+
+    api = _FakeEtsin()
+    entry = {"name": config_name}
+    importer = _importer(config_name, tmp_path)
+
+    checks, _ = mk.check_source_downloads([(entry, importer)], [config_name], scope="all", timeout=5, session=api)
+
+    (verdict,) = checks
+    assert not verdict.ok and verdict.blocking
+    assert "not obtainable" in verdict.detail, "a source whose service answers is not 'unreachable'"
+    assert "Show download options" in verdict.detail
+
+    package = di.fairdata_manual_download_path(tmp_path, importer.fairdata_pid)
+    package.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("readme.md", "fetched by hand")
+    api.gets.clear()
+    fetched = _importer(config_name, tmp_path, extra=[f"dataset_import.manual_download_local_file_names={package}"])
+
+    checks, _ = mk.check_source_downloads([(entry, fetched)], [config_name], scope="all", timeout=5, session=api)
+
+    (verdict,) = checks
+    assert verdict.ok, verdict.detail
+    assert api.gets == [], "a hand-fetched package needs nothing from Fairdata"
 
 
 def test_the_probe_identifies_itself_exactly_as_the_download_does(tmp_path):

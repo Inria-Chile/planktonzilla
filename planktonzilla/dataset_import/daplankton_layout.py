@@ -35,13 +35,16 @@ logger = get_pylogger(__name__)
 
 # --- Deposit identity (Fairdata/Etsin record) ----------------------------------------
 
-# The Etsin dataset UUID, which is what the Download API's `cr_id` contract wants and
+# The Etsin dataset UUID, which is what the download API's `cr_id` contract wants and
 # therefore what `dataset_import.fairdata_pid` must be set to. NOT the DOI form: the
 # Metax record's `persistent_identifier` field holds
 # "doi:10.23729/32583bd0-38cd-4532-a8d6-fc9dc5967dce", which is the CITATION identifier
 # and 404s against the download service. Measured 2026-08-27: the UUID against
 # etsin.fairdata.fi/api/download/requests?cr_id=... returns 200 with a ready package,
-# the DOI form does not.
+# the DOI form does not. Re-measured 2026-12-13, after Etsin moved the API to
+# /api/v3/download: the same holds there. The PID now only drives the package lookup in
+# the pre-flight and in the error that gives the manual route — the package itself is
+# fetched by hand (KNOWN_ISSUES.md, KI-38).
 FAIRDATA_PID = "a53a55a9-a591-404a-a372-d657d7efb89f"
 
 SOURCE_URL = f"https://etsin.fairdata.fi/dataset/{FAIRDATA_PID}"
@@ -50,15 +53,15 @@ PAPER_ARXIV_ID = "2402.05615"
 
 # The single IDA file of the deposit, and its sha256 as published by Metax
 # (metax.fairdata.fi/v3/datasets/<pid>/files). Recorded for provenance, NOT verified at
-# import time: it is the hash of the INNER archive, while what the Download API hands
-# over is an on-demand *package* wrapping it. The package's own hash is a property of
+# import time: it is the hash of the INNER archive, while what Fairdata hands over from
+# the Etsin page is an on-demand *package* wrapping it. The package's own hash is a property of
 # that packaging run and changes if Fairdata re-packages, so it is deliberately not
 # pinned here — this one should not.
 INNER_ARCHIVE_NAME = "DAPlankton.zip"
 INNER_ARCHIVE_SHA256 = "765aa2204248454751f7f39f17a6b8067c34690fb82ebaf7ed8818a1f7b2abbf"
 INNER_ARCHIVE_SIZE = 2763526670
 
-# THE GOTCHA. The Download API package is a zip whose ONLY member is the IDA file, which
+# THE GOTCHA. The package Fairdata builds is a zip whose ONLY member is the IDA file, which
 # is itself a zip. Extracting once yields a zip, not class folders, so the importer must
 # unwrap twice. Verified: zipfile.ZipFile(package).namelist() == ["DAPlankton/DAPlankton.zip"].
 ARCHIVE_ROOT = "DAPlankton"

@@ -249,8 +249,11 @@ proceed. What it verifies:
   archive are opened, so a *truncated* one is caught here instead of hours later.
   A `403` or a dropped connection is reported as client filtering, with the manual-archive
   fallback spelled out; a `200` that returns HTML is flagged as the login wall it usually is.
-  `sykezooscan2024` and `daplankton` are checked through the Fairdata API **read-only** — the
-  pre-flight never asks the service to package anything.
+  `sykezooscan2024` and `daplankton` are fetched by hand (see
+  [below](#the-two-fairdata-sources-are-fetched-by-hand)): until their entry points at the
+  hand-fetched package, each is reported as **blocking**, with the three steps to unblock it.
+  The pre-flight reads Etsin's download service status and the package's size **read-only**,
+  and never asks the service to package or authorize anything.
 - **Sidecars** — inputs a source needs on *every* run outside its archive (FREPJ's three
   md5-pinned geodata tables and its committed site crosswalk), reported as `sidecars:<source>`:
   on disk with their pin, or *would be fetched* — the run obtains them itself, md5-verified,
@@ -658,6 +661,43 @@ five subset/instrument roots into one class dir per taxon — the same merge FRE
 magnifications — and preserves the provenance as a filename prefix (`lab_cs_`, `sea_ifcb_`, …) that
 stays readable in the `original_path` column. Its 31 sea classes are a strict subset of the 50 in
 SYKE IFCB 2022, whose label scheme it follows.
+
+#### The two Fairdata sources are fetched by hand
+
+`sykezooscan2024` and `daplankton` are published through Fairdata (Etsin), which offers no stable
+`.zip` link. Etsin builds a package of the dataset and authorizes a single-use download of it, and
+it now authorizes that only after a proof-of-work challenge solved **in the browser**. Fairdata's
+[service description](https://research.csc.fi/fairdata-service-description/) also says that its
+Etsin download *"does not support continuous, automated downloads"*. So these two packages are
+fetched by hand: an import with only `fairdata_pid` set stops at that source and prints these steps,
+with the run's own paths, and `dry_run=true check_downloads=all` reports the same steps in advance:
+
+1. On the dataset's Etsin page
+   ([SYKE ZooScan 2024](https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908),
+   [DAPlankton](https://etsin.fairdata.fi/dataset/a53a55a9-a591-404a-a372-d657d7efb89f)), open the
+   **Data** tab, click **Show download options** beside **Download all**, and copy the download URL.
+   It works once and expires after 72 hours.
+2. Fetch it (the path is the one the error prints; `<pid>` is the UUID in the page's address):
+
+   ```bash
+   curl -f --create-dirs -o "<data_dir>/manual_downloads/<pid>.zip" "<url>"
+   ```
+
+3. Give **that source's entry** in `configs/generate_planktonzilla.yaml` the override, and leave
+   the rest of the entry unchanged. Do not use `import_overrides`, which applies to every source:
+
+   ```yaml
+   - { name: sykezooscan2024, import_name: sykezooscan2024, cleanup: false, redefiner: none,
+       extra_overrides: ["dataset_import.manual_download_local_file_names=${data_dir}/manual_downloads/6fa42787-9772-41a5-a6fc-0dde489ed908.zip"] }
+   ```
+
+   With `pz_import_dataset`, pass the same `dataset_import.manual_download_local_file_names=…`
+   override on the command line.
+
+The packages are 79,363,785 bytes (SYKE ZooScan 2024) and 2,739,982,748 bytes (DAPlankton); the
+error and `configs/dataset_import/<source>.yaml` give their sha256 to check against. Why the import
+does not solve the challenge, with the terms quoted, is recorded in
+[KI-38](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md#ki-38--sykezooscan2024-and-daplankton-are-fetched-by-hand-etsins-download-now-needs-a-browser).
 
 #### The Tara Pacific sources have no archive
 

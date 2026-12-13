@@ -51,7 +51,8 @@ Entries are numbered in the order they were found, not the order they are read: 
 KI-16..25 are **code behavior**, KI-8..13 are **data** defects in the taxonomy table, KI-31 and
 KI-34..37 are **data** questions that the curation of the table on 2026-12-12 left for the
 taxonomists, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
-source's own sidecar tables; KI-27 through KI-30, KI-32 and KI-33 are decision logs like KI-24.
+source's own sidecar tables; KI-27 through KI-30, KI-32, KI-33 and KI-38 are decision logs like
+KI-24.
 Numbers are never reused or renumbered — commits, code comments and tests cite them.
 
 **This file lists only what is still open.** Nine resolved entries — KI-11, KI-17..KI-23 and
@@ -93,6 +94,7 @@ otherwise.
 | KI-35 | open, for the taxonomists | data-side | `ecotaxa_ID` mixes two id spaces and is no longer one value per label |
 | KI-36 | open, for the taxonomists | data-side | 49 rows leave a rank blank above a populated one |
 | KI-37 | open, for the taxonomists | data-side | open questions in the reviewed rows: two-parent taxa, association labels, look-alikes, … |
+| KI-38 | decision log | none | `sykezooscan2024` and `daplankton` are fetched by hand: Etsin's download now needs a browser |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -489,6 +491,10 @@ exactly once — was extracted unchanged into `FairdataPackagedDatasetImporter` 
 Copying it was the alternative; its whole reason for existing is a failure mode (a second GET on a
 consumed token returns 401) that is invisible until it happens.
 
+*Update 2026-12-13.* That flow is gone: Etsin now authorizes a download only after a proof-of-work
+challenge solved in the browser, and both Fairdata sources are fetched by hand (KI-38). The class is
+still shared, now for the lookup and the manual route.
+
 Two properties of the source drive the importer, both established by downloading the real
 2,739,982,748-byte package on 2026-08-27, matching its declared sha256, and enumerating all 112,040
 entries:
@@ -713,6 +719,100 @@ this entry is that a future reader does not re-run the five checks to learn the 
 *Recorded 2026-09-18 with the issue #13 assessment. Kept here rather than in the README's source
 table because the table lists sources that build; this one states, with its evidence, why a deposit
 does not.*
+
+---
+
+## KI-38 — `sykezooscan2024` and `daplankton` are fetched by hand: Etsin's download now needs a browser
+
+**Where:** `resolve_fairdata_download_url`, `probe_fairdata_package` and
+`FairdataPackagedDatasetImporter` in `planktonzilla/dataset_import/dataset_importer.py`;
+`configs/dataset_import/sykezooscan2024.yaml` and `daplankton.yaml`; their two entries in
+`configs/generate_planktonzilla.yaml`; `check_source_downloads` in `make_planktonzilla.py`. Output
+rows are **unchanged**: once a package is on disk it is the same package, imported the same way.
+
+**Change (2026-12-13).** Both sources were downloaded automatically through Etsin's download API
+(KI-28): look the package up, have it built if need be, poll, authorize a single-use URL, fetch it
+once. By 2026-12-13 that no longer worked from code, for two reasons:
+
+- The API had moved from `/api/download` to `/api/v3/download`. The old path answered
+  python-requests' User-Agent with nginx's 403 page, and curl's with Werkzeug's 404 page. The new
+  path also answers python-requests' User-Agent with 403.
+- Both POSTs, `requests` (build a package) and `authorize` (exchange it for a URL), now need a
+  proof-of-work challenge. Etsin's page fetches one from
+  `metax.fairdata.fi/v3/download/challenges/create`, solves it in the browser and sends
+  `challenge: {challenge, solution}` with the request. `/api/app_config` has
+  `DOWNLOAD_CHALLENGES: true`.
+
+**Decision: the challenge is not solved in code.** Fairdata states plainly that it does not support
+this kind of client:
+
+- [Service description](https://research.csc.fi/fairdata-service-description/) (updated 2025-06-13),
+  Restrictions: *"The data download functionality provided by Fairdata Etsin does not support
+  continuous, automated downloads."*
+- [Terms of Use](https://www.fairdata.fi/en/fairdata-tou/) (effective 2025-10-09), §1.1: users agree
+  *"to use the Services only through documented interfaces and APIs"*, and to use them in accordance
+  with the service description. `/api/v3/download` is Etsin's own backend and is not documented for
+  clients.
+- [v3 Dataset Download Guide](https://download-v3.fairdata.fi/guide/Dataset_Download_Guide_en.html):
+  download access is *"granted to users by a trusted service such as Etsin"*, meaning a person on
+  the dataset's page.
+
+A solver would get around the control that enforces those terms. So only the minimum was done:
+
+- `fairdata_api_base` now defaults to `https://etsin.fairdata.fi/api/v3/download`. Every Fairdata
+  request now sends `http_user_agent`, as every other download does.
+- `resolve_fairdata_download_url` makes one read-only lookup (`GET requests?cr_id=<pid>`) and then
+  **always raises** at the authorize step. The error gives the package's name, size and sha256, and
+  the three steps of the manual route with the run's own paths. It never sends a POST. The
+  single-use fetcher and the poll settings (`fairdata_poll_attempts`, `fairdata_poll_interval`) were
+  removed together with the flow they served.
+- The pre-flight reads `GET status`, then makes the same lookup. It **never passes** a Fairdata
+  target, because a run with only `fairdata_pid` set cannot finish. So
+  `pz_planktonzilla dry_run=true check_downloads=all` reports the source as blocking. The verdict
+  gives the reason (service down, wrong API base, unknown PID, or package ready) and the manual
+  route. The verdict for a failed source now reads *"not obtainable"* instead of *"unreachable"*,
+  which would be false when the service answers.
+
+Both the error and the pre-flight print this manual route:
+
+1. On the dataset's Etsin page, open the Data tab, click **Show download options** beside
+   **Download all** and copy the download URL. The URL works once and expires after 72 hours.
+2. `curl -f --create-dirs -o <data_dir>/manual_downloads/<pid>.zip "<url>"`
+3. Add `extra_overrides: ["dataset_import.manual_download_local_file_names=<that path>"]` to the
+   source's entry in `configs/generate_planktonzilla.yaml`. Do not put it in `import_overrides`,
+   which applies to every source. With `pz_import_dataset`, pass the override on the command line.
+
+A manual file takes precedence over `fairdata_pid`, so nothing else has to change. A source whose
+imagefolder is already built never reaches the download step and needs none of this. A package
+that the automatic download already fetched is still where it left it, unless cleanup removed it:
+`<pid>.zip` in the importer's raw directory, `<data_dir>/<importer class, lowercased>_raw_download/`
+(for example `sykezooscan2024datasetimporter_raw_download/`). Point the override at that file
+instead of downloading the package again.
+
+On 2026-12-13 both packages were the ones the automatic download had fetched and verified
+(generated 2026-07-07; SYKE was verified on 2026-08-01, DAPlankton on 2026-08-27):
+
+| source | package | bytes | sha256 |
+| --- | --- | ---: | --- |
+| `sykezooscan2024` | `6fa42787-9772-41a5-a6fc-0dde489ed908_nhungsie.zip` | 79,363,785 | `0a309fa8774b467de491115d40ab0cc95c7be75d0b7925ce4ddf8d513418710c` |
+| `daplankton` | `a53a55a9-a591-404a-a372-d657d7efb89f_vvb4w3j9.zip` | 2,739,982,748 | `a7174e3b60259a0cc537f7680792a19171a3ac3d9aeddddd9e2bf67127938a99` |
+
+**Found along the way: the lookup named the wrong package.** For `sykezooscan2024`, the live
+response also lists a ready `partial` package next to the whole-dataset package. The partial holds
+only the inner zip (scope `/SYKE-plankton_ZooScan_2024/SYKE-plankton_ZooScan_2024.zip`, 79,362,263
+bytes, generated 2026-10-12). The old `_find_ready_package` scanned `partial` first and returned it,
+so the automatic flow, had it still worked, would have authorized the partial package. The lookup
+now takes the top-level package and never a scoped one. `tests/test_dataset_import_configs.py`
+replays the live response.
+
+**Frozen-output risk: none.** The packages and the import are unchanged; only how a package reaches
+the disk is different. A from-scratch build now needs two hand downloads, about 2.8 GB in all. A
+run that reaches either source without its package stops at that source with the steps. With
+`check_downloads=needed`, the run refuses to start at all.
+
+**Exit condition.** Fairdata documents an API for automated downloads, or confirms in writing that
+this use is acceptable. Ask Fairdata; do not write a solver. The lookup and the `fairdata_pid`
+plumbing are kept, so that change would be small.
 
 ---
 

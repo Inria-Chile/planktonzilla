@@ -21,6 +21,7 @@ import gzip
 import importlib.metadata
 import os
 import re
+import shlex
 import shutil
 import stat
 import time
@@ -30,7 +31,7 @@ from functools import lru_cache
 from multiprocessing import cpu_count
 from pathlib import Path
 from shutil import copy2, copytree, move, rmtree
-from typing import ClassVar, Dict, Final, Optional, Union
+from typing import ClassVar, Dict, Final, NoReturn, Optional, Union
 from zipfile import ZipFile, is_zipfile
 
 import aiohttp
@@ -349,176 +350,232 @@ def resolve_imagefolder_glob(imagefolder_dir: Path) -> str:
 
 
 class FairdataResolutionError(RuntimeError):
-    """The Fairdata Download API did not yield a usable download URL.
+    """A Fairdata source cannot be downloaded automatically.
 
-    Always carries the manual fallback, because that is what the caller has to do next.
+    Raised by :func:`resolve_fairdata_download_url`, which no longer yields a URL at all.
+    Always carries the manual route, because that is what the caller has to do next.
     """
 
 
-def _find_ready_package(payload) -> str | None:
-    """Pull the name of a generated, ready-to-download package out of an API response.
+def _find_ready_package(payload) -> dict | None:
+    """The generated, ready-to-download package of the WHOLE dataset in an API response.
 
-    The live service returns a flat object::
+    The live service returns the whole-dataset package as a flat object, beside a
+    ``partial`` list of packages generated for single folders or files::
 
         {"package": "<pid>_nhungsie.zip", "status": "SUCCESS", "size": 79363785,
-         "checksum": "sha256:…", "generated": "…", "initiated": "…", "dataset": "<pid>"}
+         "checksum": "sha256:…", "generated": "…", "initiated": "…", "dataset": "<pid>",
+         "partial": [{"package": "<pid>_upvvvvsk.zip", "status": "SUCCESS",
+                      "scope": ["/SYKE-plankton_ZooScan_2024/SYKE-plankton_ZooScan_2024.zip"], …}]}
 
-    which the ``"package" in payload`` branch below handles. The nested forms are kept
-    because the endpoint is undocumented and its shape is the part most likely to move.
-    Tolerant about SHAPE, strict about MEANING: only a package whose status says it is
-    generated is accepted, and an unrecognised shape returns None so the caller raises
-    with the manual fallback rather than guessing a package name.
+    The flat object is the answer and a ``partial`` entry never is, however ready: it holds
+    only its ``scope``. Not hypothetical — sykezooscan2024 has had the ready partial above
+    (the inner zip alone, 1,522 bytes short of the whole package) since 2026-10-12, and the
+    previous version of this function, which scanned ``partial`` BEFORE the flat object,
+    returned it.
+
+    The nested ``complete``/``packages`` forms are still accepted because the endpoint is
+    undocumented and its shape is the part most likely to move. Tolerant about SHAPE, strict
+    about MEANING: only a package whose status says it is generated, and whose scope (if it
+    declares one) is the whole dataset, is accepted, and an unrecognised shape returns None
+    so the caller reports it rather than guessing a package name.
+
+    Returns:
+        The package's own entry, its name under ``package`` — so a caller reads the size and
+        checksum from the same entry it took the name from — or None.
     """
     if not isinstance(payload, dict):
         return None
 
-    candidates = []
-    for key in ("partial", "complete", "packages"):
+    candidates = [payload] if "package" in payload else []
+    for key in ("complete", "packages"):
         value = payload.get(key)
         if isinstance(value, dict):
             candidates.extend(value.values())
         elif isinstance(value, list):
             candidates.extend(value)
-    # A single top-level package object, rather than a collection of them.
-    if "package" in payload:
-        candidates.append(payload)
 
     for entry in candidates:
         if not isinstance(entry, dict):
             continue
         name = entry.get("package") or entry.get("filename") or entry.get("name")
-        if not name:
+        scope = entry.get("scope")
+        if not name or (scope and list(scope) != ["/"]):
             continue
         status = str(entry.get("status", "SUCCESS")).upper()
         if status in ("SUCCESS", "SUCCESSFUL", "COMPLETE", "COMPLETED", "READY", "GENERATED"):
-            return name
+            return {**entry, "package": name}
 
     return None
+
+
+def _fairdata_headers(user_agent: Optional[str]) -> dict:
+    """Headers for every request to Fairdata: always this project's User-Agent, never none.
+
+    Not optional, unlike :func:`probe_url`'s: Etsin answers python-requests' default
+    User-Agent with nginx's 403 on every path (measured 2026-12-13), so a request sent
+    without one fails for a reason that has nothing to do with the dataset.
+    """
+    return {"User-Agent": user_agent or default_user_agent()}
+
+
+def fairdata_manual_download_path(data_dir, pid: str) -> Path:
+    """Where the manual route suggests saving a Fairdata package: ``<data_dir>/manual_downloads/<pid>.zip``.
+
+    Absolute, because the override that points an import at it is read from wherever the
+    run happens to start. Named after the PID rather than the package, whose random suffix
+    changes every time Fairdata re-packages the dataset.
+    """
+    return (Path(data_dir) / "manual_downloads" / f"{pid}.zip").resolve()
+
+
+def _fairdata_manual_steps(pid: str, *, source_url: Optional[str] = None, target=None) -> list[str]:
+    """The three steps that replace the automatic Fairdata download, one string each.
+
+    Shared by the resolver's error (one step per line) and the pre-flight verdict (one
+    line), so the two cannot give different instructions.
+
+    Args:
+        pid: The dataset's Etsin id; builds the landing page when ``source_url`` is unset.
+        source_url: The dataset's Etsin landing page.
+        target: The path to save the package to; placeholders are used when unset.
+    """
+    page = source_url or f"https://etsin.fairdata.fi/dataset/{pid}"
+    file = shlex.quote(str(target)) if target else "<file>"
+    override = f"dataset_import.manual_download_local_file_names={target or '<absolute path of that file>'}"
+    return [
+        f'open {page}, go to the Data tab, click "Show download options" (beside "Download all") and copy the '
+        "download URL — it works once and expires after 72 hours",
+        f'curl -f --create-dirs -o {file} "<url>"',
+        f'add extra_overrides: ["{override}"] to this source\'s entry in configs/generate_planktonzilla.yaml — '
+        "not to import_overrides, which applies to every source; with pz_import_dataset, pass that override on "
+        "the command line instead",
+    ]
+
+
+def _lookup_fairdata_package(pid: str, *, api_base: str, timeout: int, session, user_agent) -> tuple:
+    """``GET {api_base}/requests?cr_id=<pid>``: the one read of the package that needs no challenge.
+
+    Etsin's own dataset page makes this request before it offers a download. Read-only.
+
+    Returns:
+        ``(entry, problem)``: the whole-dataset package's entry (None when none is ready, see
+        :func:`_find_ready_package`), or a one-line ``problem`` when the lookup itself failed.
+        Never raises for a network problem.
+    """
+    requester = session or requests
+    url = f"{api_base}/requests"
+
+    try:
+        response = requester.get(url, params={"cr_id": pid}, headers=_fairdata_headers(user_agent), timeout=timeout)
+    except requests.RequestException as e:
+        return None, f"{url} unreachable — {type(e).__name__}: {e}"
+
+    if response.status_code == 404:
+        # Measured 2026-12-13: Werkzeug's "Not Found" page for a PID Etsin does not know, and
+        # the same page for the path itself once the API had moved away from it.
+        return None, f"{url} answered HTTP 404 for this PID — fairdata_pid is wrong, or the API moved"
+    if response.status_code == 403:
+        return None, f"{url} answered HTTP 403 — Etsin refuses some clients by User-Agent"
+    if not response.ok:
+        return None, f"{url} answered HTTP {response.status_code}"
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, f"{url} returned a non-JSON body"
+
+    return _find_ready_package(payload), None
 
 
 def resolve_fairdata_download_url(
     pid: str,
     *,
-    api_base: str = "https://etsin.fairdata.fi/api/download",
-    timeout: int = 3600,
-    poll_attempts: int = 60,
-    poll_interval: int = 10,
-    source_url: str | None = None,
+    api_base: str = "https://etsin.fairdata.fi/api/v3/download",
+    timeout: int = 30,
+    source_url: Optional[str] = None,
+    target=None,
     session=None,
-    sleep=time.sleep,
-) -> str:
-    """Resolve a Fairdata dataset PID to a direct, authorized download URL.
+    user_agent: Optional[str] = None,
+) -> NoReturn:
+    """Stop a Fairdata import at the authorize step, with the manual route instead of a URL.
 
-    Fairdata serves no stable ``.zip`` link. A dataset is downloaded by asking the
-    Download API to *package* it, waiting for that, then authorizing a single-use
-    download. This walks that flow:
+    Fairdata serves no stable ``.zip`` link: Etsin builds a *package* of the dataset on
+    request, then authorizes a single-use download of it. This function used to walk that
+    flow — ``GET requests``, ``POST requests``, poll, ``POST authorize`` — and return the
+    URL (verified end to end on 2026-08-01). By 2026-12-13 Etsin had moved it from
+    ``/api/download`` to ``/api/v3/download`` and put both POSTs behind a proof-of-work
+    challenge (``DOWNLOAD_CHALLENGES`` in ``/api/app_config``): its page fetches a challenge
+    from ``metax.fairdata.fi/v3/download/challenges/create``, solves it in the browser, and
+    sends ``challenge: {challenge, solution}`` with the request.
 
-      1. ``GET  {api_base}/requests?cr_id=<pid>``  — reuse a ready package if there is one
-      2. ``POST {api_base}/requests``              — otherwise ask for one
-      3. poll (1) until a package reports SUCCESS
-      4. ``POST {api_base}/authorize``             — exchange it for a single-use URL
-      5. return that URL
+    That challenge is NOT solved here, deliberately. Fairdata's service description says "The
+    data download functionality provided by Fairdata Etsin does not support continuous,
+    automated downloads", and its Terms of Use (2025-10-09) bind every user to that
+    description and to using the services "only through documented interfaces and APIs".
+    ``/api/v3/download`` is Etsin's own undocumented backend, and the only documented way to a
+    download is a person in Etsin's Data tab — Fairdata's v3 Download Guide: access is
+    "granted to users by a trusted service such as Etsin". The challenge, and nginx's 403 for
+    python-requests' default User-Agent, are how that is enforced; solving it in code would be
+    working around both. Asking Fairdata is the way to reopen this, not a solver.
 
-    VERIFIED end to end against the live service on 2026-08-01 with
-    ``6fa42787-9772-41a5-a6fc-0dde489ed908`` (SYKE ZooScan 2024): the flow resolved and
-    downloaded the full 79,363,785-byte package, whose size and name matched what step
-    (1) reported. Recorded shapes::
+    So this makes the one request Etsin's page itself makes without a challenge — a read-only
+    ``GET {api_base}/requests?cr_id=<pid>`` — and raises where authorization would start. The
+    lookup only enriches the error (package name, size and sha256, to check the hand-fetched
+    file against), so when it fails that is said in the message rather than raised instead
+    of it. Live contract on 2026-12-13, with a non-library User-Agent::
 
-        GET  /requests?cr_id=<pid>
-          -> {"package": "<pid>_nhungsie.zip", "status": "SUCCESS", "size": 79363785,
-              "checksum": "sha256:…", "generated": "…", "initiated": "…",
-              "dataset": "<pid>"}
-        POST /requests  {"cr_id": "<pid>"}
-          -> the same object plus "created": false when a package already exists
-        POST /authorize {"cr_id": "<pid>", "package": "<name>"}
-          -> {"url": "https://download.fairdata.fi:443/download?token=<jwt>"}
-
-    Two details worth keeping: the query/body parameter is ``cr_id`` (``dataset`` is
-    rejected as an unknown field), and ``authorize`` returns a ready ``url`` rather than
-    a bare token — ``/download`` accepts only ``token``, so the URL must not be
-    reassembled from parts.
+        GET  {api_base}/requests?cr_id=<pid>
+          -> 200 {"package": "<pid>_nhungsie.zip", "status": "SUCCESS", "size": 79363785,
+                  "checksum": "sha256:…", "dataset": "<pid>", "partial": […], …}
+          -> 404, Werkzeug's "Not Found" page, for a PID Etsin does not know
+        POST {api_base}/requests, POST {api_base}/authorize
+          -> need a solved challenge; never sent from here
 
     Args:
-        pid: The dataset persistent identifier (the Etsin dataset id).
-        api_base: Download API root. Overridable so a contract change, a mirror or a
-            test double needs no code edit.
-        timeout: Per-request timeout in seconds.
-        poll_attempts: How many times to poll for package generation before giving up.
-        poll_interval: Seconds between polls.
-        source_url: Landing page, quoted in the error so the fallback is actionable.
-        session: ``requests``-compatible session; defaults to a fresh one.
-        sleep: Injected for tests, so polling does not actually wait.
-
-    Returns:
-        A single-use URL that downloads the packaged dataset.
+        pid: The dataset's Etsin id (the UUID, not the DOI).
+        api_base: Etsin's download API root. Overridable so a move or a test double needs no
+            code edit.
+        timeout: Seconds for the lookup. Short on purpose: the lookup only decorates an error,
+            and an importer's ``http_timeout`` (3600, sized for streaming archives) would let
+            a hung Etsin delay that error by an hour.
+        source_url: The dataset's landing page, quoted in the manual route.
+        target: Where the manual route suggests saving the package; a placeholder when unset.
+        session: ``requests``-compatible session; defaults to the module-level ``requests``.
+        user_agent: Identify as this; :func:`default_user_agent` when unset — never the
+            library default, which Etsin refuses.
 
     Raises:
-        FairdataResolutionError: On any unexpected response, or if the package is not
-            ready within ``poll_attempts * poll_interval`` seconds.
+        FairdataResolutionError: Always, with the manual route.
     """
-    manual_hint = (
-        f"Download the archive by hand from {source_url or 'the dataset landing page'} and point "
-        f"dataset_import.manual_download_local_file_names at it."
-    )
-    requester = session or requests
+    entry, problem = _lookup_fairdata_package(pid, api_base=api_base, timeout=timeout, session=session, user_agent=user_agent)
 
-    def _json(response, what):
-        if not response.ok:
-            raise FairdataResolutionError(
-                f"Fairdata {what} returned HTTP {response.status_code} for dataset «{pid}». {manual_hint}"
-            )
-        try:
-            return response.json()
-        except ValueError as e:
-            raise FairdataResolutionError(f"Fairdata {what} returned a non-JSON body for «{pid}». {manual_hint}") from e
-
-    try:
-        status = _json(requester.get(f"{api_base}/requests", params={"cr_id": pid}, timeout=timeout), "request status")
-        package = _find_ready_package(status)
-
-        if package is None:
-            # Asking for a package that already exists is harmless — the service returns
-            # the existing one with "created": false — so this is safe to reach.
-            created = _json(
-                requester.post(f"{api_base}/requests", json={"cr_id": pid}, timeout=timeout),
-                "package request",
-            )
-            package = _find_ready_package(created)
-
-            for _ in range(poll_attempts):
-                if package is not None:
-                    break
-                sleep(poll_interval)
-                status = _json(
-                    requester.get(f"{api_base}/requests", params={"cr_id": pid}, timeout=timeout),
-                    "request status",
-                )
-                package = _find_ready_package(status)
-
-        if package is None:
-            raise FairdataResolutionError(
-                f"Fairdata did not report a ready package for «{pid}» after "
-                f"{poll_attempts * poll_interval}s. Large datasets can take longer — raise "
-                f"dataset_import.fairdata_poll_attempts, or {manual_hint[0].lower() + manual_hint[1:]}"
-            )
-
-        authorized = _json(
-            requester.post(f"{api_base}/authorize", json={"cr_id": pid, "package": package}, timeout=timeout),
-            "authorization",
+    if problem:
+        found = f"(The package lookup failed as well — {problem} — so its size and checksum are not shown.)"
+    elif entry is None:
+        found = (
+            "Fairdata has no package of the whole dataset generated yet; Etsin builds one when asked, which can take minutes."
         )
-        # The service hands back a complete single-use URL. Do NOT rebuild it from
-        # parts: /download accepts only `token`, and rejects `dataset` and `file` as
-        # unknown fields, so a reassembled URL is a 400.
-        url = authorized.get("url") if isinstance(authorized, dict) else None
-        if not url:
-            raise FairdataResolutionError(
-                f"Fairdata authorization returned no download url for «{pid}» (package {package!r}). {manual_hint}"
-            )
+    else:
+        size, checksum = entry.get("size"), entry.get("checksum")
+        facts = [f"{size:,} bytes" if isinstance(size, int) else None, str(checksum) if checksum else None]
+        listed = ", ".join(fact for fact in facts if fact)
+        found = f"Fairdata has the whole-dataset package ready: {entry['package']}" + (
+            f" ({listed}) — check the file against that." if listed else "."
+        )
 
-    except requests.RequestException as e:
-        raise FairdataResolutionError(f"Could not reach the Fairdata API for «{pid}»: {e}. {manual_hint}") from e
-
-    return url
+    # Steps 2 and 3 of the old flow — POST {api_base}/requests to have a package built, POST
+    # {api_base}/authorize to exchange it for a single-use URL — would go here. Both need the
+    # challenge this function does not solve, so neither is sent: sending them would only
+    # fetch a refusal from someone else's service.
+    steps = _fairdata_manual_steps(pid, source_url=source_url, target=target)
+    raise FairdataResolutionError(
+        f"Fairdata dataset «{pid}» cannot be downloaded automatically: Etsin now authorizes a download only after "
+        "a proof-of-work challenge solved in the browser, and Fairdata does not support automated downloads from "
+        f"Etsin, so this import stops at the authorize step instead of solving it. {found}\n"
+        "Fetch it by hand:\n" + "\n".join(f"  {number}. {step}" for number, step in enumerate(steps, 1)) + "\n"
+        "A manual file takes precedence over fairdata_pid, so nothing else needs to change."
+    )
 
 
 # --------------------------------------------------------------------- pre-flight ---
@@ -567,17 +624,19 @@ class ProbeResult:
 
     Attributes:
         kind: How it is obtained — ``url``, ``file`` (hand-downloaded), ``bundled``
-            (shipped inside the package) or ``fairdata`` (packaged on demand by the
-            Etsin Download API). ``none`` means the source declares no way to get its
-            data at all, which is a configuration error rather than a reachability one.
+            (shipped inside the package) or ``fairdata`` (packaged on demand by Etsin,
+            which now authorizes the download only in a browser, so this kind never
+            passes: see :func:`probe_fairdata_package`). ``none`` means the source declares
+            no way to get its data at all, which is a configuration error rather than a
+            reachability one.
         location: The URL, path or dataset PID that was checked.
         ok: Whether a real run could obtain it.
         detail: One line for the report, e.g. ``HTTP 200, application/zip, 492.4 MB``.
         size: Total bytes when the server (or the filesystem) discloses it, else None.
             Summed across a run to estimate how much disk the build needs.
         warning: Set when the target answered but the answer is suspect — an HTML body
-            where an archive was expected, a package not yet generated. Not a failure:
-            it is reported and the run continues.
+            where an archive was expected, a size the server would not disclose. Not a
+            failure: it is reported and the run continues.
     """
 
     kind: str
@@ -592,9 +651,9 @@ def _as_uri_list(value) -> list[str]:
     """Normalise a ``download_uris`` value to a list of URLs.
 
     Sources declare it three ways — a bare string (zoolake), a list (whoi's nine
-    release archives), and the empty string (sykezooscan2024, which resolves its
-    download through Fairdata instead). Iterating the bare string would probe one URL
-    per character, so the string case is special-cased rather than left to ``list()``.
+    release archives), and the empty string (sykezooscan2024, whose archive comes from
+    Fairdata instead). Iterating the bare string would probe one URL per character, so
+    the string case is special-cased rather than left to ``list()``.
     Hydra hands these over as ``ListConfig`` unless converted, so no ``isinstance(...,
     list)`` test is used.
     """
@@ -749,57 +808,87 @@ def probe_local_file(path, *, kind: str = "file") -> ProbeResult:
     return ProbeResult(kind=kind, location=str(path), ok=True, detail=f"on disk, {naturalsize(size)}", size=size)
 
 
-def probe_fairdata_package(pid: str, *, api_base: str, timeout: int = 30, session=None) -> ProbeResult:
-    """Check the Fairdata Download API can serve ``pid``, WITHOUT asking it to package.
+def probe_fairdata_package(
+    pid: str,
+    *,
+    api_base: str,
+    timeout: int = 30,
+    session=None,
+    user_agent: Optional[str] = None,
+    source_url: Optional[str] = None,
+    target=None,
+) -> ProbeResult:
+    """Say what a real run would get from Fairdata for ``pid`` — which is now never the package.
 
-    Deliberately only step (1) of :func:`resolve_fairdata_download_url`'s flow — the
-    read-only ``GET /requests``. The POST that asks the service to build a package is a
-    side effect on someone else's infrastructure (and can occupy it for minutes on a
-    dataset this size), so a pre-flight must not trigger it.
+    Reads what Etsin's own dataset page reads before it offers a download, and nothing else::
 
-    The verdict mirrors the resolver's own contract exactly, which is what makes it
-    trustworthy: ``_json`` there raises for ANY non-OK response, so any non-OK response
-    here is a blocking failure — a real run would stop at the same request. Reporting a
-    404 as "no package yet" instead looked reasonable and was wrong: probing the base URL
-    this importer shipped with returned nginx's 404 page for every path, which that
-    reading turned into a pass for a source that could not be downloaded at all.
+        GET {api_base}/status               -> 200 "Downloads are available." while the service is up
+        GET {api_base}/requests?cr_id=<pid> -> the whole-dataset package, once one is generated
 
-    A 200 that simply names no ready package IS ``ok`` with a warning: that is the normal
-    state for a dataset nobody has requested lately, and a real run would ask for one.
+    Both are read-only; nothing here POSTs. The POSTs that follow on the page — having a
+    package built, authorizing a download of it — need a proof-of-work challenge solved in the
+    browser, which :func:`resolve_fairdata_download_url` deliberately does not automate. So a
+    real run with ``fairdata_pid`` set and no manual file stops at the authorize step, and the
+    verdict mirrors that exactly: never ``ok``. What the two reads add is the reason and the
+    next step — the service is down (the manual route through Etsin waits on it too), the PID
+    is unknown, or the package is ready, with its size for the disk estimate and the manual
+    route to fetch it.
+
+    Once ``manual_download_local_file_names`` names the hand-fetched file, the source's target
+    is that file and :func:`probe_local_file` judges it instead; this is not called.
+
+    Args:
+        pid: The dataset's Etsin id.
+        api_base: Etsin's download API root, as the importer's ``fairdata_api_base``.
+        timeout: Per-request timeout in seconds.
+        session: ``requests``-compatible session; defaults to the module-level ``requests``.
+        user_agent: Identify as this; :func:`default_user_agent` when unset. Callers pass the
+            importer's ``http_user_agent``, as for every other probe.
+        source_url: The dataset's landing page, for the manual route.
+        target: Where the manual route suggests saving the package.
+
+    Returns:
+        A :class:`ProbeResult` of kind ``fairdata``, never ``ok``. Never raises for a network
+        problem.
     """
     requester = session or requests
-    url = f"{api_base}/requests"
+    status_url = f"{api_base}/status"
+
+    def _blocked(detail, size=None):
+        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=detail, size=size)
 
     try:
-        response = requester.get(url, params={"cr_id": pid}, timeout=timeout)
+        status = requester.get(status_url, headers=_fairdata_headers(user_agent), timeout=timeout)
     except requests.RequestException as e:
-        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=f"unreachable — {type(e).__name__}: {e}")
+        return _blocked(f"{status_url} unreachable — {type(e).__name__}: {e}")
 
-    if not response.ok:
-        detail = f"{url} returned HTTP {response.status_code}, which is what a real run's first request would get"
-        if response.status_code == 404:
-            detail += " — the dataset PID or fairdata_api_base is wrong, or the service moved"
-        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=detail)
+    if not status.ok:
+        why = {
+            403: "Etsin refuses some clients by User-Agent (python-requests' default, for one)",
+            404: "fairdata_api_base is wrong, or Etsin moved its download API again (it left /api/download by 2026-12-13)",
+        }.get(status.status_code, "the Fairdata download service is down — the manual route through Etsin waits on it too")
+        return _blocked(f"{status_url} answered HTTP {status.status_code} — {why}")
 
-    try:
-        payload = response.json()
-    except ValueError:
-        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=f"{url} returned a non-JSON body")
+    entry, problem = _lookup_fairdata_package(pid, api_base=api_base, timeout=timeout, session=session, user_agent=user_agent)
+    if problem:
+        return _blocked(f"download service up, but {problem}")
 
-    package = _find_ready_package(payload)
-    if package is None:
-        return ProbeResult(
-            kind="fairdata",
-            location=pid,
-            ok=True,
-            detail=f"{url} reachable, no ready package reported",
-            warning="a real run would ask the service to package this dataset first, which can take minutes",
+    stop = (
+        "Etsin now authorizes downloads only after a proof-of-work challenge solved in the browser, so a real run "
+        "stops at the authorize step"
+    )
+    steps = _fairdata_manual_steps(pid, source_url=source_url, target=target)
+    route = "; ".join(f"({number}) {step}" for number, step in enumerate(steps, 1))
+
+    if entry is None:
+        return _blocked(
+            f"download service up, no package of the whole dataset generated yet — and {stop}. Fetch it by hand "
+            f"(Etsin builds the package first, which can take minutes): {route}"
         )
 
-    size = payload.get("size") if isinstance(payload, dict) else None
-    size = size if isinstance(size, int) else None
-    detail = f"package {package} ready" + (f", {naturalsize(size)}" if size else "")
-    return ProbeResult(kind="fairdata", location=pid, ok=True, detail=detail, size=size)
+    size = entry.get("size") if isinstance(entry.get("size"), int) else None
+    ready = f"package {entry['package']} ready" + (f", {naturalsize(size)}" if size else "")
+    return _blocked(f"{ready} — but {stop}. Fetch it by hand: {route}", size=size)
 
 
 def is_valid_image_file(image_filename):
@@ -896,20 +985,20 @@ class DatasetImporter:
     manual_download_notes: str = None
 
     # Fairdata (Etsin) sources publish through a package API rather than a stable direct
-    # URL. Set fairdata_pid to resolve the download automatically; leave it null to use
-    # the manual route. See resolve_fairdata_download_url.
+    # URL, and Etsin now authorizes a download only in the browser, so their archive is
+    # fetched by hand (see resolve_fairdata_download_url). fairdata_pid names the dataset:
+    # with it set and no manual file, an import stops with the manual route and the
+    # pre-flight reports the same. Keep it set — a manual file takes precedence over it.
     fairdata_pid: str = None
-    # The Etsin proxy, NOT https://download.fairdata.fi — which this defaulted to until
-    # the download pre-flight probed it on 2026-08-04 and got nginx's 404 HTML page for
-    # every path, while the value below returned the package JSON recorded in
-    # resolve_fairdata_download_url's docstring. Since _download_and_extract passes this
-    # field explicitly, the wrong host overrode the resolver's own (correct) default, so
-    # a sykezooscan2024 import raised "Fairdata request status returned HTTP 404".
-    # Keep it equal to resolve_fairdata_download_url's default; the two are pinned
-    # together by tests/test_dataset_import_configs.py.
-    fairdata_api_base: str = "https://etsin.fairdata.fi/api/download"
-    fairdata_poll_attempts: int = 60
-    fairdata_poll_interval: int = 10
+    # Etsin's own proxy for the Fairdata download API, only READ from here (the service
+    # status and the package lookup). Two moves so far: it defaulted to
+    # https://download.fairdata.fi, which answered nginx's 404 page for every path when the
+    # pre-flight probed it on 2026-08-04; and by 2026-12-13 Etsin had moved the API from
+    # /api/download (now 404, or 403 to python-requests' User-Agent) to /api/v3/download.
+    # Since the importer passes this field explicitly, a stale value here overrides the
+    # resolver's own default. Keep it equal to resolve_fairdata_download_url's default; the
+    # two are pinned together by tests/test_dataset_import_configs.py.
+    fairdata_api_base: str = "https://etsin.fairdata.fi/api/v3/download"
 
     # The four Tara Pacific sources have no archive at all: their SEANOE deposits publish
     # EcoTaxa TSV exports (metadata, no vignettes) and point at public EcoTaxa projects for
@@ -1126,10 +1215,11 @@ class DatasetImporter:
         API is only READ. Never raises for a network failure — each target's verdict is
         returned so one dead host does not hide the state of the other sources.
 
-        Each URL is probed AS the download identifies itself (:attr:`http_user_agent`),
-        since at least one of these hosts answers differently by User-Agent. The Fairdata
-        request deliberately does not: ``resolve_fairdata_download_url`` sends no custom
-        User-Agent either, and the probe's value is that it mirrors the real run.
+        Every request — URL or Fairdata — is sent AS the download identifies itself
+        (:attr:`http_user_agent`), since these hosts answer differently by User-Agent. The
+        Fairdata probe used to send none, to mirror a resolver that sent none either; by
+        2026-12-13 Etsin answered that default (python-requests') with nginx's 403 on every
+        path, which the pre-flight reported as a dead service. Both now send this one.
         """
         targets = self.download_targets()
         # Guaranteed here, not only in download_targets(): a subclass that overrides that
@@ -1156,7 +1246,15 @@ class DatasetImporter:
                 results.append(probe_url(location, timeout=timeout, session=session, user_agent=self.http_user_agent))
             elif kind == "fairdata":
                 results.append(
-                    probe_fairdata_package(location, api_base=self.fairdata_api_base, timeout=timeout, session=session)
+                    probe_fairdata_package(
+                        location,
+                        api_base=self.fairdata_api_base,
+                        timeout=timeout,
+                        session=session,
+                        user_agent=self.http_user_agent,
+                        source_url=self.manual_download_url or self.source_url,
+                        target=fairdata_manual_download_path(self.data_dir, location),
+                    )
                 )
             else:
                 results.append(probe_local_file(location, kind=kind))
@@ -1216,7 +1314,8 @@ class DatasetImporter:
           full GET whose body it abandons when no size is disclosed. Against an
           ON-DEMAND archive generator that means asking the server to build the whole
           tarball two or three times per attempt and throwing all but one away — the
-          same trap ``_fetch_single_use`` documents for Fairdata.
+          same double request that spent Fairdata's single-use tokens while that source
+          was still downloaded automatically (a completed GET consumed the token).
         - **Truncation is detected.** A ``.gz`` body is fed to a decompressor as it
           arrives, so a stream that stops early is caught by the gzip framing itself
           (``decompressor.eof`` is False) even when the server discloses no
@@ -1359,7 +1458,7 @@ class DatasetImporter:
                 # resumable, five-times-retried download; in reality every attempt restarts
                 # at byte 0 and none is retried, so the leftover `.incomplete` is not
                 # progress. A source that needs real resume must implement it itself — see
-                # _fetch_single_use for the in-house pattern.
+                # _fetch_archive_verified for the in-house pattern.
                 resume_download=self.resume_download,
                 max_retries=self.max_download_retries,
                 # 1, NOT self.num_proc — for downloads only. self.num_proc still drives
@@ -2217,21 +2316,21 @@ class SYKEIFCB2022DatasetImporter(DatasetImporter):
 class FairdataPackagedDatasetImporter(DatasetImporter):
     """Base for sources published through Fairdata (Etsin) rather than at a stable URL.
 
-    Fairdata serves no direct ``.zip``: a dataset is obtained by asking the Download
-    API to package it, waiting for that to finish, then authorizing a single-use
-    download. Setting ``fairdata_pid`` runs that flow automatically; leaving it unset
-    falls back to the usual ``manual_download_local_file_names`` route, which reports
-    exactly which file is missing and where to get it.
+    Fairdata serves no direct ``.zip``: Etsin packages a dataset on request and authorizes
+    a single-use download of the package — and, by 2026-12-13, authorizes it only after a
+    proof-of-work challenge solved in the browser, which this project deliberately does not
+    automate (see :func:`resolve_fairdata_download_url`). So the package is fetched BY HAND
+    and handed over through ``manual_download_local_file_names``, which takes precedence
+    over ``fairdata_pid``. With only the PID configured, an import stops before downloading
+    anything and says how: the same three steps the pre-flight reports.
 
     Everything here is source-independent, so a subclass supplies only
-    :meth:`_prepare_imagefolder`. Extracted from ``SYKEZooScan2024DatasetImporter``,
-    which was the sole Fairdata source until DAPlankton joined it — the alternative
-    was copying the single-use-token download below, whose whole reason for existing
-    is a failure mode that is invisible until it happens.
+    :meth:`_prepare_imagefolder`. Extracted from ``SYKEZooScan2024DatasetImporter`` when
+    DAPlankton became the second Fairdata source.
     """
 
     def download_targets(self) -> list[tuple[str, str]]:
-        """Fairdata packages this dataset on demand, unless a manual copy shadows it.
+        """The Fairdata dataset itself, unless a hand-fetched copy shadows it.
 
         The precedence is the one ``_download_and_extract`` applies below — manual file,
         then PID, then ``download_uris`` (empty in the shipped config).
@@ -2240,89 +2339,22 @@ class FairdataPackagedDatasetImporter(DatasetImporter):
             return [("fairdata", self.fairdata_pid)]
         return super().download_targets()
 
-    def _fetch_single_use(self, url: str) -> Path:
-        """Download an authorized Fairdata URL exactly once, into ``raw_dir``.
-
-        The URL authorises ONE download. Measured against the live service on
-        2026-08-04, per token: HEAD then GET both answer 200, but a *completed* GET
-        consumes it and the next GET is ``401 UNAUTHORIZED``.
-
-        That is fatal to the usual path, because it makes two requests: ``datasets``
-        calls ``fsspec_head`` (``HTTPFileSystem.info``, which falls back to a ranged GET
-        when HEAD discloses no size — this service discloses none) and then
-        ``fsspec_get``. The first consumes the token and the real download fails, which
-        is what an import did until this method existed. So the package is fetched once,
-        here, and handed to the ordinary hand-downloaded-archive path.
-
-        Written to a ``.part`` file and renamed only on success: a half-downloaded
-        package that looked complete would be reused by the next run and fail in
-        ``extract`` instead, hours later and nowhere near the cause.
-        """
-        self.raw_dir.mkdir(parents=True, exist_ok=True)
-        target = self.raw_dir / f"{self.fairdata_pid}.zip"
-
-        if target.exists() and not self.force_download:
-            logger.info(f"Reusing the Fairdata package already at {target} (force_download=True to re-fetch).")
-            return target
-
-        partial = target.with_suffix(".part")
-        logger.info(f"Downloading the Fairdata package to {target}.")
-
-        with requests.get(
-            url,
-            stream=True,
-            timeout=self.http_timeout,
-            headers={"User-Agent": self.http_user_agent},
-        ) as response:
-            response.raise_for_status()
-            declared = int(response.headers.get("Content-Length") or 0)
-            with (
-                open(partial, "wb") as handle,
-                tqdm(
-                    total=declared or None,
-                    unit="B",
-                    unit_scale=True,
-                    desc="Fairdata package",
-                    disable=not self.show_progress,
-                    leave=False,
-                ) as progress,
-            ):
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    handle.write(chunk)
-                    progress.update(len(chunk))
-
-        written = partial.stat().st_size
-        if declared and written != declared:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"The Fairdata package for «{self.fairdata_pid}» stopped at {naturalsize(written)} of "
-                f"{naturalsize(declared)}. The download token is single-use, so retry from the start rather than "
-                f"resuming — re-run the import."
-            )
-
-        partial.replace(target)
-        logger.info(f"Fairdata package downloaded ({naturalsize(written)}).")
-        return target
-
     def _download_and_extract(self):
-        """Resolve the archive through the Fairdata API when a PID is configured."""
+        """Import the hand-fetched package; with only a PID configured, stop and say how to get it.
+
+        Raises:
+            FairdataResolutionError: When ``fairdata_pid`` is set and no manual file is —
+                before anything is downloaded, with the manual route.
+        """
         if self.fairdata_pid and not self.manual_download_local_file_names:
-            resolved = resolve_fairdata_download_url(
+            # Always raises. Not passed http_timeout: see the resolver's `timeout`.
+            resolve_fairdata_download_url(
                 self.fairdata_pid,
                 api_base=self.fairdata_api_base,
-                timeout=self.http_timeout,
-                poll_attempts=self.fairdata_poll_attempts,
-                poll_interval=self.fairdata_poll_interval,
-                source_url=self.source_url,
+                source_url=self.manual_download_url or self.source_url,
+                target=fairdata_manual_download_path(self.data_dir, self.fairdata_pid),
+                user_agent=self.http_user_agent,
             )
-            logger.info(f"Fairdata resolved «{self.fairdata_pid}» to a download URL.")
-            # NOT assigned to download_uris: that hands the single-use URL to
-            # DownloadManager, which requests it twice. See _fetch_single_use.
-            #
-            # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
-            # structure it is given, so a list makes extracted_dirs a list, and every
-            # _prepare_imagefolder starts with Path(self.extracted_dirs).
-            self.manual_download_local_file_names = str(self._fetch_single_use(resolved))
 
         return super()._download_and_extract()
 
@@ -2330,12 +2362,11 @@ class FairdataPackagedDatasetImporter(DatasetImporter):
 class SYKEZooScan2024DatasetImporter(FairdataPackagedDatasetImporter):
     """Importer for the SYKE ZooScan 2024 set.
 
-    Copies each class folder from
-    ``0127422/2.3/data/FINAL_Plankton_Segments_12082014``.
+    Copies each class folder out of the nested archive described below.
 
-    The archive is published through Fairdata (Etsin), so the download itself is
-    inherited from :class:`FairdataPackagedDatasetImporter`; only the layout below is
-    specific to this source.
+    The archive is published through Fairdata (Etsin), so obtaining it — by hand, from
+    the dataset's Etsin page — is inherited from :class:`FairdataPackagedDatasetImporter`;
+    only the layout below is specific to this source.
 
     The package is a zip containing another zip, so the outer extraction must be
     unwrapped before the class folders are reachable — verified against the real
