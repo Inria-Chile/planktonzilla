@@ -87,6 +87,7 @@ planktonzilla/                          # repo root
 │   ├── import_dataset.yaml             # root config for pz_import_dataset
 │   ├── planktonzilla.yaml              # root config for pz_planktonzilla (create or update)
 │   ├── generate_planktonzilla.yaml     # deprecated; still owns the `datasets` registry
+│   ├── backup_sources.yaml             # root config for pz_backup_sources (raw-source backup)
 │   ├── update_planktonzilla.yaml       # deprecated root config for dataset update
 │   ├── augmentation/                   # data augmentation strategies
 │   ├── custom_loss/                    # imbalance-aware loss configs
@@ -116,6 +117,7 @@ planktonzilla/                          # repo root
 │   ├── planktonzilla_dataset/          # builds the master composite dataset from external sources
 │   │   ├── make_planktonzilla.py            # pz_planktonzilla — create or update (Hydra entry)
 │   │   ├── generate_planktonzilla.py        # deprecated build entry; hosts the shared pipeline
+│   │   ├── backup_sources.py                # pz_backup_sources — copy every source, unmodified, to the Hub
 │   │   ├── gen_planktonzilla_only_plankton.py
 │   │   ├── update_planktonzilla.py          # deprecated taxonomy re-sync (Hydra entry)
 │   │   ├── save_planktonzilla_for_clip.py   # export to WebDataset for CLIP
@@ -322,6 +324,50 @@ Two guards worth knowing, both of which stop a run before it does any I/O:
 > table they read is not frozen: it is curated by hand, and since the team's manual curation of
 > 2026-12-12 (KI-33) a build or a re-sync emits taxonomy values that differ from the published
 > ones (see [Curating the taxonomy table](#curating-the-taxonomy-table)).
+
+### Back up the raw sources
+
+`pz_backup_sources` copies the files of every source in the `datasets` registry, **unmodified**,
+into one Hugging Face dataset repo: `mofomo/raw-plankton-datasets` by default, created **public**.
+A build then no longer depends on every publisher's server staying up. It composes each source's
+importer from the same configuration as `pz_planktonzilla`, `extra_overrides` included, so it copies
+what a build downloads, obtained the same way:
+
+```bash
+pz_backup_sources dry_run=true                 # probe what it would download; uploads nothing
+pz_backup_sources                              # back up all 21 sources
+pz_backup_sources 'sources=[zoolake,frepj]'    # only these; sources backed up before stay listed
+pz_backup_sources push_to_hub=false            # stage the files, card and manifest locally only
+```
+
+The repo holds one folder per source, named after its registry `name`; a `README.md` card whose
+table gives every source's provenance, license and citation; and a `manifest.json` listing every
+file with its size, sha256 and origin.
+
+- **Downloads** are kept byte for byte under the server's file name, resumed where the server
+  allows it, and checked against the declared size. A file the build has already downloaded into
+  `data_dir` is staged from there (hard-linked where possible) rather than fetched again, so run
+  it with the build's `data_dir`.
+- **Hand-downloaded archives** (`extra_overrides`), **Fairdata packages** and FREPJ's **sidecar
+  tables** are copied as the build obtains them. Mirrors (`archive_mirrors`) are skipped: they are
+  copies of what is being backed up.
+- **lensless** is the exception: its original, on IBM Box, has no programmatic download, so the copy
+  bundled in this repository is backed up, and the card says it is not the original.
+- **The Tara Pacific sources** have no archive: EcoTaxa serves each image as a file of its own. Their
+  folders hold every vignette the EcoTaxa manifests name, unmodified, in tar shards whose member
+  names are the vault paths, plus the manifests themselves (planktonzilla's TSV of the EcoTaxa API
+  records, labelled as such). A vignette the vault does not serve fails the source, unless the
+  importer's `ecotaxa_max_missing_images` tolerates it; then it is listed in `missing-vignettes.txt`.
+
+Each source is uploaded in commits of its own. A file the Hub already holds with the same content is
+not uploaded again, so a re-run uploads only the files that changed, and a source that fails does
+not stop the others. When `planktonset1.0` is backed up, the run ends by printing the
+`archive_mirrors` entry that makes its importer download the archive from the backup first (KI-30).
+
+It needs write access to the target organization (`hf auth login`, or `HF_TOKEN`). Files are staged
+under `staging_dir` (default `<data_dir>/raw_backup`), as hard links where possible; the Tara Pacific
+vignettes the build did not import are fetched there, and `delete_after_upload=true` removes the
+staged copies once the Hub holds them.
 
 ### Licensing and schema changes
 

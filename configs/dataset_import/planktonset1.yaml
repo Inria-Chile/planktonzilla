@@ -25,11 +25,13 @@ description: |
 
 # The FIRST route: a copy of the labeled tree that we keep on the Hugging Face Hub (KI-30).
 # The data is immutable since 2015, so the archive scripts/mirror_planktonset1.py builds
-# from NOAA's FTP tree is uploaded once and pinned here: the URL names a COMMIT, so it
+# from NOAA's FTP tree is uploaded once, by pz_backup_sources, into the backup of every
+# source (mofomo/raw-plankton-datasets), and pinned here: the URL names a COMMIT, so it
 # cannot move, and sha256 + size are checked on every download and before every reuse.
 # A copy that does not match is refused and the next route is tried. The repo must be
-# public and ungated: the importer downloads anonymously. Shape of an entry:
-#   - url: "https://huggingface.co/datasets/<org>/<repo>/resolve/<commit hash>/0127422.2.3.tar.gz"
+# public and ungated: the importer downloads anonymously. pz_backup_sources prints the
+# entry to paste at the end of its run; its shape:
+#   - url: "https://huggingface.co/datasets/mofomo/raw-plankton-datasets/resolve/<commit hash>/planktonset1.0/0127422.2.3.tar.gz"
 #     sha256: "<64 hex digits>"
 #     size: <bytes>
 archive_mirrors: []

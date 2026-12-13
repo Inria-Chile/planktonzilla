@@ -694,17 +694,26 @@ ISO metadata returned `502 Proxy Error`. Three changes take NCEI off the critica
 - **`scripts/mirror_planktonset1.py` makes the copy** and no longer needs FTP to repackage a tree it
   already has (`--package-only`). It packages deterministically (sorted entries, one mtime, no owner
   names, no gzip timestamp), which also keeps the mirroring machine's user name and clock out of a
-  public file. It prints the size, sha256 and tree digest to pin, and writes an upload folder: the
-  archive and its dataset card. It also refuses listing names that would write outside the
-  destination (CODE_REVIEW.md #15).
+  public file. It prints the size, sha256 and tree digest to pin. It also refuses listing names that
+  would write outside the destination (CODE_REVIEW.md #15).
 
-Hugging Face rather than Zenodo or a GitHub release: the project already publishes there
-(`project-oceania`), downloads need no account, and a commit-pinned URL cannot change what it
-serves. Unlike a Zenodo DOI it can disappear: squashing the repository's history or deleting it
-breaks the pin, and the import then falls back to NCEI. So leave that repository's history alone.
-The copy must be **public and ungated**, because the importer downloads it anonymously; the
-per-source datasets in `project-oceania` are gated, and `planktonzilla-17M`, which already carries
-these 60,736 images, is not.
+**Where the copy lives (also 2026-12-13): in the backup of every source.** The copy is not a repository
+of its own. `pz_backup_sources` (`configs/backup_sources.yaml`) copies the files of all 21 registry
+sources, unmodified, into one public dataset repo, `mofomo/raw-plankton-datasets`, one folder per
+source, with a card that states each source's provenance, license and citation. Pointed at the
+archive above (an `extra_overrides` entry for `planktonset1.0`, as for any hand-downloaded archive),
+it uploads it as `planktonset1.0/0127422.2.3.tar.gz` and prints the `archive_mirrors` entry to pin.
+The card's note for this source says what the table cannot: NCEI builds its archive on request, so
+this file is the FTP-built one, the same images in the same folders, not a byte-identical NCEI
+download.
+
+Hugging Face rather than Zenodo or a GitHub release: the project already publishes there, downloads
+need no account, and a commit-pinned URL cannot change what it serves. Unlike a Zenodo DOI it can
+disappear: squashing the repository's history or deleting it breaks the pin, and the import then
+falls back to NCEI. So leave that repository's history alone. The copy must be **public and
+ungated**, because the importer downloads it anonymously; `pz_backup_sources` creates the repo
+public and reports a private or gated one. The per-source datasets in `project-oceania` are gated,
+while `planktonzilla-17M`, which already carries these 60,736 images, is not.
 
 ---
 

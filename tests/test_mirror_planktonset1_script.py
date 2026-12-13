@@ -170,33 +170,33 @@ def test_the_packaged_archive_passes_the_importers_checks(tmp_path, monkeypatch)
     importer._verify_class_tree(importer._segments_root())
 
 
-def test_package_only_packages_without_the_network_and_writes_the_upload_folder(tmp_path, monkeypatch, capsys):
-    """The lm-obe step: a finished tree in, an archive + card + pins out, no FTP."""
+def test_package_only_packages_without_the_network_and_says_how_to_back_it_up(tmp_path, monkeypatch, capsys):
+    """The lm-obe step: a finished tree in, an archive and its identity out, no FTP.
+
+    The archive is published by pz_backup_sources, in the backup of every source, so the
+    script writes nothing beside it: no card and no upload folder of its own.
+    """
     _tree(tmp_path, _LAYOUT)
     _expect_layout(monkeypatch)
     _no_network(monkeypatch)
 
-    assert mirror.main(["--destination", str(tmp_path), "--package-only", "--hf-repo", "org/repo"]) == 0
+    assert mirror.main(["--destination", str(tmp_path), "--package-only"]) == 0
 
     archive = tmp_path / mirror.ARCHIVE_NAME
     sha256 = di.file_sha256(archive)
     digest = mirror.tree_digest(mirror.class_tree_files(tmp_path / mirror.SEGMENTS_DIRNAME))
-    folder = tmp_path / mirror.UPLOAD_DIRNAME
-    assert sorted(path.name for path in folder.iterdir()) == ["0127422.2.3.tar.gz", "README.md"]
-    assert (folder / mirror.ARCHIVE_NAME).samefile(archive), "hard-linked, not a second copy"
-
-    card = (folder / "README.md").read_text()
-    assert card.startswith("---\nlicense: other\n")
-    assert "viewer: false" in card
-    assert sha256 in card and digest in card and str(archive.stat().st_size) in card.replace(",", "")
-    assert "https://doi.org/10.7289/v5d21vjd" in card
-    assert "{" not in card.split("```bibtex")[0], "every format field was filled in"
+    assert sorted(path.name for path in tmp_path.iterdir() if not path.name.startswith(".")) == [
+        mirror.ARCHIVE_NAME,
+        mirror.SEGMENTS_DIRNAME,
+    ]
 
     out = capsys.readouterr().out
+    assert f"size:        {archive.stat().st_size} bytes" in out
     assert f"sha256:      {sha256}" in out
     assert f"tree digest: {digest}" in out
-    assert f"uv run hf upload org/repo {folder} . --repo-type dataset --no-private" in out
-    assert f"size: {archive.stat().st_size}" in out
+    assert f'extra_overrides: ["dataset_import.manual_download_local_file_names={archive}"]' in out
+    assert "uv run pz_backup_sources 'sources=[planktonset1.0]'" in out
+    assert "hf upload" not in out
 
 
 def test_package_only_refuses_an_incomplete_tree(tmp_path, monkeypatch, capsys):

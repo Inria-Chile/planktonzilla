@@ -1,0 +1,110 @@
+# @package _global_
+#
+# Back up every public source dataset, unmodified, to one Hugging Face dataset repo:
+# the `pz_backup_sources` command (planktonzilla/planktonzilla_dataset/backup_sources.py).
+#
+# The `datasets` registry, data_dir and hf_token are INHERITED from
+# generate_planktonzilla.yaml, so the backup covers exactly the sources the build does,
+# and each source is composed with its `extra_overrides`: a source the build reads from a
+# hand-downloaded archive is backed up from that same archive.
+#
+#   pz_backup_sources dry_run=true             # what would be copied, and is it reachable?
+#   pz_backup_sources                          # copy every source to repo_id
+#   pz_backup_sources sources=[zoolake,frepj]  # only these; the card keeps listing the others
+#   pz_backup_sources exclude=[tara_pacific_hsn,tara_pacific_manta]
+#   pz_backup_sources push_to_hub=false        # stage files, card and manifest locally only
+#
+# Use the same data_dir as the build: files the build has already downloaded are then
+# hard-linked into staging_dir instead of being downloaded again.
+defaults:
+  - generate_planktonzilla
+  - _self_
+
+task_name: "backup_sources"
+tags: ["backup"]
+
+# =============================================================== the target ===
+# One dataset repo, one folder per source (named after the registry `name`), plus
+# README.md (the card: provenance, license and citation of every source) and
+# manifest.json (the same, with each file's size, sha256 and origin).
+repo_id: mofomo/raw-plankton-datasets
+
+# A run uploads, unlike pz_planktonzilla, whose push is opt-in: making this copy is the
+# point of the command. push_to_hub=false stages everything under staging_dir and stops.
+push_to_hub: true
+
+# Visibility given to the repo when this run creates it. An existing repo's visibility is
+# never changed, only reported. Public by default: a private or gated repo cannot serve
+# the anonymous downloads a build makes from an `archive_mirrors` entry.
+push_as_private: false
+
+# ============================================================== the sources ===
+# Which sources to back up: `all`, a list of registry names, or one bare name. Names are
+# `datasets[].name` values (whoi, zooscan, planktonset1.0, ...), as for pz_planktonzilla.
+sources: all
+
+# Registry names to leave out of this run (applied after `sources`). A source left out
+# keeps whatever the repo already holds for it.
+exclude: []
+
+# Passed to every importer as for the build. `redownload` makes this run fetch every file
+# again instead of reusing the copies already on disk.
+refresh: reuse
+import_overrides: []
+
+# ================================================================== staging ===
+# Where each source's files are gathered before upload: <staging_dir>/<name>/. Put it on
+# the same filesystem as data_dir, so the build's downloads can be hard-linked rather than
+# copied. Also holds the run's card and manifest, and the state that lets an interrupted
+# run resume (partial downloads, a cache of sha256 digests, packed shards).
+staging_dir: ${data_dir}/raw_backup
+
+# Delete a source's staged files once the Hub holds them. Files hard-linked from the
+# build's own downloads stay where the build keeps them; only the links go.
+delete_after_upload: false
+
+# ================================================================= the run ===
+# Probe every file a real run would download (one HEAD or one-byte ranged GET per URL),
+# report the files already on disk and the target repo, and exit; non-zero if any source
+# cannot be backed up now. Downloads and uploads nothing.
+dry_run: false
+
+# Per-request timeout, in seconds, for those probes and for asking a server the name of
+# a file the build downloaded.
+check_timeout: 30
+
+# Downloads: seconds without data before a read is abandoned (not a cap on the whole
+# transfer), and attempts per file. An interrupted download resumes where the server
+# allows it.
+download_timeout: 300
+download_attempts: 5
+
+# The Tara Pacific sources' vignettes are packed into tar shards of about this size.
+shard_max_bytes: 2000000000
+
+# A source is uploaded in commits of at most about this size, so an interruption loses at
+# most one of them. A single larger file still goes in a commit of its own.
+commit_max_bytes: 10000000000
+
+# =================================================================== notes ===
+# Shown in the card under the source's name, and recorded in the manifest. Say here what
+# a reader must know about a copy that the table cannot: a file that is not the
+# publisher's original, a license that does not obviously cover the images.
+notes:
+  planktonset1.0: >-
+    NCEI assembles this accession's archive on request, so no two downloads of it are
+    byte-identical. When the build was pointed at a copy made by hand with
+    scripts/mirror_planktonset1.py, which fetches every file of the accession over NCEI's
+    FTP and packs them into a deterministic tar.gz, that copy is the one kept here: the
+    accession's 60,736 images in their 121 class folders, in planktonzilla's container.
+    planktonzilla records no license for this accession, hence `other`; NCEI's record is
+    the authority on its terms of use.
+  lensless: >-
+    The original is on IBM Box (https://ibm.ent.box.com/v/PlanktonData), which offers no
+    programmatic download. The file kept here is the copy bundled in the planktonzilla
+    repository, which holds only the images, organized by label: it is not the original.
+  whoi: >-
+    The license given is the one planktonzilla records for this source: that of the
+    WHOI-Plankton GitHub repository (https://github.com/hsosik/WHOI-Plankton), the source's
+    landing page. The archives are served by the MBLWHOI Library's digital archive
+    (darchive.mblwhoilibrary.org); check its records for the terms that apply to the images.

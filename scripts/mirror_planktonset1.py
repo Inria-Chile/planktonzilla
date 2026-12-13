@@ -18,10 +18,11 @@ Why this exists
 The data itself, though, is 121 classes / 60,736 JPEGs / 103.7 MB, and has not changed
 since 2015. Re-fetching an immutable 104 MB dataset from a fragile generator on every
 fresh machine is the actual problem. So this script fetches the labeled tree ONCE,
-verifies it, and packages it. That archive is kept on the Hugging Face Hub and pinned in
-``configs/dataset_import/planktonset1.yaml`` (``archive_mirrors``: URL at a commit,
-sha256, size), and the importer downloads it from there before it ever tries NCEI
-(KNOWN_ISSUES.md, KI-30).
+verifies it, and packages it. The build reads that archive as a hand-downloaded file,
+``pz_backup_sources`` copies it to the backup of every source on the Hugging Face Hub
+(``mofomo/raw-plankton-datasets``), and ``configs/dataset_import/planktonset1.yaml`` pins
+that copy (``archive_mirrors``: URL at a commit, sha256, size), so the importer downloads
+it from there before it ever tries NCEI (KNOWN_ISSUES.md, KI-30).
 
 Making (or remaking) that copy::
 
@@ -29,8 +30,8 @@ Making (or remaking) that copy::
     # ~4.3 h at 4 workers, resumable. If <dir> already holds the whole tree, skip FTP:
     uv run python scripts/mirror_planktonset1.py --destination <dir> --package-only
 
-Either way it ends by printing the archive's size, sha256 and *tree digest*, and leaves an
-upload folder (the archive plus a dataset card) with the ``hf upload`` command for it.
+Either way it ends by printing the archive's size, sha256 and *tree digest*, and the steps
+that hand the archive to the build and to ``pz_backup_sources``.
 
 The tree digest is the sha256 of the sorted lines ``"<sha256 of file>  <class>/<file>"``,
 one per image. It identifies the CONTENT — every image's bytes and label — whatever tar
@@ -80,7 +81,6 @@ import io
 import json
 import os
 import queue
-import shutil
 import sys
 import tarfile
 import threading
@@ -91,8 +91,6 @@ HOST = "ftp-oceans.ncei.noaa.gov"
 ROOT = "/nodc/archive/arc0075/0127422/2.3/data/0-data/FINAL_Plankton_Segments_12082014"
 SEGMENTS_DIRNAME = "FINAL_Plankton_Segments_12082014"
 ARCHIVE_NAME = "0127422.2.3.tar.gz"
-UPLOAD_DIRNAME = "hf_upload"
-DEFAULT_HF_REPO = "project-oceania/planktonset1.0-source"
 
 # Surveyed against the live mirror 2026-08-27. The run refuses to package anything that
 # does not match these exactly, so a partial mirror can never be handed to the importer
@@ -355,132 +353,22 @@ def package(out_root, files, archive):
     return archive
 
 
-DATASET_CARD = """---
-license: other
-pretty_name: "PlanktonSet 1.0 — labeled images of NCEI Accession 0127422 v2.3"
-viewer: false
-tags:
-- plankton
-- image-classification
-size_categories:
-- 10K<n<100K
----
-
-# PlanktonSet 1.0 — labeled images of NCEI Accession 0127422 v2.3
-
-An unchanged copy of the labeled image tree `{segments}` of NOAA NCEI Accession 0127422,
-version 2.3 ("PlanktonSet 1.0", the 2015 National Data Science Bowl data): **{classes} class
-folders, {files:,} JPEG images, {size_bytes:,} bytes**, packed into one archive.
-
-| File | Bytes | sha256 |
-| --- | --- | --- |
-| `{archive}` | {archive_bytes:,} | `{archive_sha256}` |
-
-**Tree digest** `{tree}` — the sha256 of the sorted lines `"<sha256 of image>  <class>/<image>"`,
-one per image. It identifies the content, every image's bytes and label, independently of
-how tar and gzip packed it.
-
-## Why this copy exists
-
-NCEI serves this accession through an on-demand generator that builds an archive of the whole
-accession for every request, cannot resume an interrupted transfer, and is often slow or
-unavailable. The labeled images have not changed since 2015, so the
-[planktonzilla](https://github.com/Inria-Chile/planktonzilla) importer downloads this archive
-from a pinned commit of this repository, checks its sha256 and size, and checks the extracted
-tree against the counts and digest above. It falls back to NCEI only when this copy is
-unavailable.
-
-## Provenance
-
-Fetched file by file from NOAA's static copy of the accession,
-`ftp://{host}{root}`, by `scripts/mirror_planktonset1.py` in the planktonzilla repository.
-Every file was checked against the size the server lists, and the whole tree against the
-counts above, before packaging. Entries are sorted, with one fixed modification time
-(2014-12-08, the date in the tree's name) and no owner names; the gzip header carries no
-name or timestamp. Nothing else was changed: no image was added, removed, renamed or
-re-encoded.
-
-## License
-
-planktonzilla records no license for this accession, so this copy is marked `other`, as the
-project's other copies of it are. NCEI's record is the authority on its terms of use:
-<https://doi.org/10.7289/v5d21vjd>.
-
-## Citation
-
-Cowen, R. K., Sponaugle, S., Robinson, K. L., Luo, J., & Guigand, C. (2015). PlanktonSet 1.0:
-Plankton imagery data collected from F.G. Walton Smith in Straits of Florida from 2014-06-03 to
-2014-06-06 and used in the 2015 National Data Science Bowl (NCEI Accession 0127422)
-[PlanktonSet 1.0 (Version 2.3)]. NOAA National Centers for Environmental Information.
-https://doi.org/10.7289/v5d21vjd
-
-```bibtex
-@dataset{{dataset:planktonset1.0,
-  author    = {{Cowen, Robert K. and Sponaugle, Su and Robinson, Kelly L. and Luo, Jessica and Guigand, Cedric}},
-  title     = {{PlanktonSet 1.0: Plankton imagery data collected from F.G. Walton Smith in Straits of Florida
-               from 2014-06-03 to 2014-06-06 and used in the 2015 National Data Science Bowl (NCEI Accession 0127422)}},
-  year      = {{2015}},
-  publisher = {{NOAA National Centers for Environmental Information}},
-  doi       = {{10.7289/v5d21vjd}},
-  url       = {{https://doi.org/10.7289/v5d21vjd}}
-}}
-```
-"""
-
-
-def write_upload_folder(destination, archive, *, archive_sha256, tree, classes, files, size_bytes):
-    """Lay out ``<destination>/hf_upload``: the archive and its dataset card, nothing else.
-
-    A folder of its own so ``hf upload`` can take it whole: ``destination`` also holds the
-    60,736-file tree and the manifest, which must not be uploaded. The archive is
-    hard-linked in (copied where the filesystem refuses links), so it costs no space.
-    """
-    folder = destination / UPLOAD_DIRNAME
-    folder.mkdir(parents=True, exist_ok=True)
-
-    linked = folder / archive.name
-    linked.unlink(missing_ok=True)
-    try:
-        os.link(archive, linked)
-    except OSError:
-        shutil.copy2(archive, linked)
-
-    (folder / "README.md").write_text(
-        DATASET_CARD.format(
-            segments=SEGMENTS_DIRNAME,
-            classes=classes,
-            files=files,
-            size_bytes=size_bytes,
-            archive=archive.name,
-            archive_bytes=archive.stat().st_size,
-            archive_sha256=archive_sha256,
-            tree=tree,
-            host=HOST,
-            root=ROOT,
-        )
-    )
-    return folder
-
-
-def _report(archive, folder, *, archive_sha256, tree, hf_repo):
-    """Print what to pin and how to upload it."""
+def _report(archive, *, archive_sha256, tree):
+    """Print the archive's identity, and how the build and the backup take it."""
     size = archive.stat().st_size
     print(
         f"\nWrote {archive}\n"
         f"  size:        {size} bytes\n"
         f"  sha256:      {archive_sha256}\n"
         f"  tree digest: {tree}\n\n"
-        f"Upload folder: {folder} (the archive and its dataset card).\n"
-        f"Upload it to a PUBLIC, UNGATED dataset repo — the importer downloads it anonymously:\n"
-        f"  uv run hf upload {hf_repo} {folder} . --repo-type dataset --no-private \\\n"
-        f'    --commit-message "PlanktonSet 1.0 labeled tree (NCEI 0127422 v2.3), {size} bytes"\n\n'
-        f"Then pin the COMMIT it made in configs/dataset_import/planktonset1.yaml:\n"
-        f"  archive_mirrors:\n"
-        f'    - url: "https://huggingface.co/datasets/{hf_repo}/resolve/<commit hash>/{archive.name}"\n'
-        f'      sha256: "{archive_sha256}"\n'
-        f"      size: {size}\n"
-        f"and the tree digest as PlanktonSet1DatasetImporter.EXPECTED_TREE_SHA256.\n\n"
-        f"Without the Hub, the archive also works as a hand-downloaded file:\n"
+        f"1. Point the build at it: in configs/generate_planktonzilla.yaml, give the planktonset1.0 entry\n"
+        f'     extra_overrides: ["dataset_import.manual_download_local_file_names={archive}"]\n'
+        f"2. Copy it, unmodified, to the backup of the sources on the Hub (public and ungated by default,\n"
+        f"   so builds can download it anonymously):\n"
+        f"     uv run pz_backup_sources 'sources=[planktonset1.0]'\n"
+        f"   The run ends by printing the archive_mirrors entry to pin in configs/dataset_import/planktonset1.yaml.\n"
+        f"3. Set the tree digest above as PlanktonSet1DatasetImporter.EXPECTED_TREE_SHA256.\n\n"
+        f"Without the build, the archive also works as a hand-downloaded file:\n"
         f"  uv run pz_import_dataset action=import dataset_import=planktonset1 \\\n"
         f"    dataset_import.push_to_hub=false \\\n"
         f"    dataset_import.manual_download_local_file_names={archive}\n",
@@ -547,7 +435,7 @@ def main(argv=None):
         "--destination",
         type=Path,
         default=Path("data/manual_downloads/planktonset1"),
-        help="where the tree, the packaged archive and the upload folder are written",
+        help="where the tree and the packaged archive are written",
     )
     # 4, not more: an investigator stalled this host for ~10 minutes with 6 concurrent
     # streams, and the failure mode was a silent hang rather than an error.
@@ -557,11 +445,6 @@ def main(argv=None):
         "--package-only",
         action="store_true",
         help="do not touch the network: verify the tree already in --destination and package it",
-    )
-    parser.add_argument(
-        "--hf-repo",
-        default=DEFAULT_HF_REPO,
-        help="the dataset repo named in the printed upload command (default: %(default)s)",
     )
     args = parser.parse_args(argv)
     if args.package_only and args.no_archive:
@@ -600,17 +483,7 @@ def main(argv=None):
     print(f"Packaging {archive}…", flush=True)
     package(out_root, files, archive)
     archive_sha256 = _file_sha256(archive)
-    tree = tree_digest(files)
-    folder = write_upload_folder(
-        destination,
-        archive,
-        archive_sha256=archive_sha256,
-        tree=tree,
-        classes=classes,
-        files=len(files),
-        size_bytes=size_bytes,
-    )
-    _report(archive, folder, archive_sha256=archive_sha256, tree=tree, hf_repo=args.hf_repo)
+    _report(archive, archive_sha256=archive_sha256, tree=tree_digest(files))
     return 0
 
 

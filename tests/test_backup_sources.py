@@ -1,0 +1,1372 @@
+"""
+(c) Inria
+
+Network-free tests for ``planktonzilla.planktonzilla_dataset.backup_sources`` (the
+``pz_backup_sources`` entry point).
+
+They pin:
+
+  (a) the config: it inherits the build's registry intact and targets
+      mofomo/raw-plankton-datasets, public, uploading by default;
+  (b) what each kind of download target contributes, against fakes and against every
+      real importer the registry composes;
+  (c) that downloads are byte-exact and resumable, and that a short or mixed file is
+      never kept;
+  (d) the Tara Pacific vignettes: unmodified, named by vault path, in deterministic shards;
+  (e) the Hub sync: nothing uploaded twice, stale files removed, no empty commit;
+  (f) the manifest and the card: provenance, license and citation per source, and no
+      local path in anything published.
+
+All network and Hub access is faked.
+"""
+
+import pyrootutils
+
+root = pyrootutils.setup_root(
+    search_from=__file__,
+    indicator=[".git", "pyproject.toml"],
+    pythonpath=True,
+    dotenv=True,
+)
+
+import bz2
+import datetime
+import gzip
+import hashlib
+import io
+import json
+import logging
+import lzma
+import os
+import sys
+import tarfile
+import tomllib
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import hydra
+import pytest
+import requests
+from datasets.utils.file_utils import hash_url_to_filename
+from huggingface_hub import CommitOperationAdd
+from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
+from hydra.core.global_hydra import GlobalHydra
+from omegaconf import OmegaConf
+
+from planktonzilla.dataset_import import dataset_importer as di
+from planktonzilla.dataset_import import ecotaxa_client
+from planktonzilla.dataset_import.dataset_importer import ProbeResult
+from planktonzilla.dataset_import.tara_pacific_importer import manifest_paths
+from planktonzilla.planktonzilla_dataset import backup_sources as bs
+from planktonzilla.planktonzilla_dataset import constants
+from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
+from planktonzilla.planktonzilla_dataset.frepj_tables import FREPJ_TABLE_MANIFEST
+
+CONTENT = bytes(range(256)) * 64  # 16 KiB that no compression or framing check mistakes for anything
+
+
+# --- Helpers ------------------------------------------------------------------------------
+
+
+def _compose(config_name, overrides=()):
+    GlobalHydra.instance().clear()
+    hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_backup_sources")
+    return hydra.compose(config_name=config_name, overrides=list(overrides))
+
+
+def _zip_bytes(members):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _tar_bytes(members):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _git_sha1(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _hf_error(cls, message="not found"):
+    return cls(message, response=MagicMock())
+
+
+class FakeResponse:
+    """A streamed ``requests`` response; ``cut_after`` drops the connection after that many bytes."""
+
+    def __init__(self, status=200, body=b"", headers=None, *, url=None, cut_after=None):
+        self.status_code = status
+        self.ok = status < 400
+        self.headers = requests.structures.CaseInsensitiveDict(headers or {})
+        self.url = url
+        self._body = body
+        self._cut_after = cut_after
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size=1):
+        body = self._body if self._cut_after is None else self._body[: self._cut_after]
+        for start in range(0, len(body), 1000):
+            yield body[start : start + 1000]
+        if self._cut_after is not None:
+            raise requests.ConnectionError("connection reset by peer")
+
+
+class FakeSession:
+    """Answers from ``script``: a list of responses (or exceptions) used in order, or a
+    callable ``(method, url, headers) -> response``. Records every request."""
+
+    def __init__(self, script):
+        self.script = script
+        self.calls = []
+
+    def _answer(self, method, url, headers):
+        headers = dict(headers or {})
+        self.calls.append((method, url, headers))
+        answer = self.script(method, url, headers) if callable(self.script) else self.script.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def get(self, url, **kwargs):
+        return self._answer("GET", url, kwargs.get("headers"))
+
+    def head(self, url, **kwargs):
+        return self._answer("HEAD", url, kwargs.get("headers"))
+
+    def close(self):
+        pass
+
+
+def range_server(content, *, name="archive.tar.gz", etag='"v1"', honour_range=True, cut_first_at=None):
+    """A server holding ``content``: whole-body GETs, and 206 answers to an unconditional
+    Range or one whose If-Range still matches. The first whole-body GET can be cut short."""
+    pending_cut = {"at": cut_first_at}
+
+    def respond(method, url, headers):
+        whole = {"ETag": etag, "Content-Disposition": f'attachment; filename="{name}"', "Content-Length": str(len(content))}
+        if method == "HEAD":
+            return FakeResponse(200, b"", whole)
+        if "Range" in headers and honour_range and headers.get("If-Range") in (None, etag):
+            start = int(headers["Range"].removeprefix("bytes=").rstrip("-"))
+            body = content[start:]
+            ranged = {"ETag": etag, "Content-Range": f"bytes {start}-{len(content) - 1}/{len(content)}"}
+            return FakeResponse(206, body, {**ranged, "Content-Length": str(len(body))})
+        cut, pending_cut["at"] = pending_cut["at"], None
+        return FakeResponse(200, content, whole, cut_after=cut)
+
+    return respond
+
+
+def _download(url, staging, session, **kwargs):
+    kwargs.setdefault("sleep", lambda seconds: None)
+    return bs.download_unmodified(
+        url, staging, user_agent="test-agent/1.0", timeout=5, session=session, show_progress=False, **kwargs
+    )
+
+
+class FakeImporter(SimpleNamespace):
+    """The attributes and methods of a DatasetImporter that a backup reads."""
+
+    def __init__(self, tmp_path, *, targets=(), sidecars=(), sidecar_files=None, **attributes):
+        defaults = {
+            "raw_dir": tmp_path / "data" / "fake_raw_download",
+            "data_dir": tmp_path / "data",
+            "http_user_agent": "test-agent/1.0",
+            "http_timeout": 5,
+            "force_download": False,
+            "show_progress": False,
+            "manual_download_url": None,
+            "source_url": "https://example.org/landing",
+            "human_readable_name": "An example dataset",
+            "license": "cc-by-4.0",
+            "citation_apa": "Doe, J. (2020). An example dataset. Example Repository.",
+            "citation_bibtex": "@misc{doe2020,\n  title = {An example dataset}\n}",
+            "fairdata_api_base": "https://fairdata.example.org/api",
+            "fairdata_poll_attempts": 1,
+            "fairdata_poll_interval": 0,
+        }
+        super().__init__(**{**defaults, **attributes})
+        self._targets = list(targets)
+        self._sidecars = list(sidecars)
+        self._sidecar_files = dict(sidecar_files or {})
+
+    def download_targets(self):
+        return [*self._targets, *self._sidecars]
+
+    def sidecar_targets(self):
+        return list(self._sidecars)
+
+    def ensure_sidecars(self):
+        return dict(self._sidecar_files)
+
+
+class FakeTara(SimpleNamespace):
+    """The attributes and methods of a TaraPacificDatasetImporter that a backup reads."""
+
+    def __init__(self, tmp_path, rows, *, class_map, projects=(101,), **attributes):
+        data = tmp_path / "data"
+        defaults = {
+            "SOURCE_NAME": "tara_pacific_test",
+            "projects": tuple(projects),
+            "manifests_dir": data / "tara_pacific_manifests",
+            "imagefolder_dir": data / "tarapacifictest_imagefolder",
+            "class_map": class_map,
+            "http_user_agent": "test-agent/1.0",
+            "ecotaxa_image_workers": 2,
+            "ecotaxa_image_timeout": 5,
+            "max_download_retries": 1,
+            "show_progress": False,
+            "ecotaxa_max_missing_images": 0,
+        }
+        super().__init__(**{**defaults, **attributes})
+        self._rows = rows
+
+    def ensure_sidecars(self):
+        for path in manifest_paths(self.manifests_dir, self.projects):
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("objid\tclassif_id\timg_file_name\n", encoding="utf-8")
+        return {}
+
+    def load_manifest(self):
+        return list(self._rows)
+
+
+def fake_vault(monkeypatch, served, failing=()):
+    """Replace the vault fetch: write ``served[url]`` to each destination, fail ``failing``."""
+    requested = []
+
+    def download(jobs, *, session, user_agent, workers, timeout, retries, show_progress, desc):
+        failures = []
+        for url, destination in jobs:
+            requested.append(url)
+            if url in failing:
+                failures.append(f"{url}: HTTP 404")
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(served[url])
+        return len(jobs) - len(failures), 0, failures
+
+    monkeypatch.setattr(ecotaxa_client, "download_vault_images", download)
+    return requested
+
+
+LFS_SUFFIXES = (".zip", ".gz", ".tar")
+
+
+class FakeApi:
+    """The HfApi calls a backup makes, over an in-memory repo. Archives are listed as LFS
+    files (with their sha256), everything else as plain git blobs, as on the Hub."""
+
+    def __init__(self, tmp_path, *, exists=False, private=False, gated=False):
+        self.tmp_path = tmp_path
+        self.exists, self.private, self.gated = exists, private, gated
+        self.files = {}
+        self.commits = []
+        self.created = []
+
+    @property
+    def head(self):
+        return f"{len(self.commits):040d}"
+
+    def create_repo(self, repo_id, *, repo_type, private, exist_ok, token):
+        assert repo_type == "dataset" and exist_ok
+        self.created.append((repo_id, private))
+        if not self.exists:
+            self.exists, self.private = True, private
+
+    def repo_info(self, repo_id, *, repo_type, token):
+        if not self.exists:
+            raise _hf_error(RepositoryNotFoundError)
+        return SimpleNamespace(private=self.private, gated=self.gated, sha=self.head)
+
+    def list_repo_tree(self, repo_id, path_in_repo=None, *, recursive=False, repo_type=None, token=None):
+        if not self.exists:
+            raise _hf_error(RepositoryNotFoundError)
+        prefix = f"{path_in_repo}/" if path_in_repo else ""
+        paths = [
+            path for path in sorted(self.files) if path.startswith(prefix) and (recursive or "/" not in path[len(prefix) :])
+        ]
+        if path_in_repo and not paths:
+            raise EntryNotFoundError(path_in_repo)
+        for path in paths:
+            data = self.files[path]
+            if path.endswith(LFS_SUFFIXES):
+                lfs = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+                yield SimpleNamespace(path=path, size=len(data), blob_id=_git_sha1(b"pointer"), lfs=lfs)
+            else:
+                yield SimpleNamespace(path=path, size=len(data), blob_id=_git_sha1(data), lfs=None)
+
+    def create_commit(self, *, repo_id, repo_type, operations, commit_message, token):
+        operations = list(operations)
+        for operation in operations:
+            if isinstance(operation, CommitOperationAdd):
+                source = operation.path_or_fileobj
+                self.files[operation.path_in_repo] = source if isinstance(source, bytes) else Path(source).read_bytes()
+            else:
+                del self.files[operation.path_in_repo]
+        self.commits.append((commit_message, [(type(operation).__name__, operation.path_in_repo) for operation in operations]))
+        return SimpleNamespace(oid=self.head)
+
+    def hf_hub_download(self, repo_id, filename, *, repo_type, token):
+        if filename not in self.files:
+            raise EntryNotFoundError(filename)
+        path = self.tmp_path / f"downloaded-{filename}"
+        path.write_bytes(self.files[filename])
+        return str(path)
+
+
+class ExplodingApi:
+    def __getattr__(self, name):
+        raise AssertionError(f"the Hub must not be touched (HfApi.{name})")
+
+
+def _backup_file(tmp_path, name, data, route="download"):
+    path = tmp_path / "staged" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return bs.BackupFile(name, path, f"https://example.org/{name}", route, len(data), hashlib.sha256(data).hexdigest())
+
+
+def _cfg(tmp_path, names, **overrides):
+    """A backup config with the keys of configs/backup_sources.yaml (pinned below)."""
+    values = {
+        "datasets": [{"name": name, "import_name": name, "cleanup": False, "redefiner": "none"} for name in names],
+        "sources": "all",
+        "exclude": [],
+        "data_dir": str(tmp_path / "data"),
+        "refresh": "reuse",
+        "import_overrides": [],
+        "repo_id": "mofomo/raw-plankton-datasets",
+        "push_to_hub": False,
+        "push_as_private": False,
+        "hf_token": None,
+        "staging_dir": str(tmp_path / "staging"),
+        "delete_after_upload": False,
+        "dry_run": False,
+        "check_timeout": 5,
+        "download_timeout": 5,
+        "download_attempts": 1,
+        "shard_max_bytes": 10**9,
+        "commit_max_bytes": 10**9,
+        "notes": {},
+    }
+    values.update(overrides)
+    return OmegaConf.create(values)
+
+
+def _with_importers(monkeypatch, importers):
+    monkeypatch.setattr(
+        bs.mk, "instantiate_selected", lambda selected, cfg: [(entry, importers[entry["name"]]) for entry in selected]
+    )
+
+
+# --- (a) The configuration ---------------------------------------------------------------
+
+
+def test_config_targets_the_public_backup_repo_and_inherits_the_build_registry(tmp_path):
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
+    assert cfg.repo_id == "mofomo/raw-plankton-datasets"
+    assert cfg.push_to_hub is True
+    assert cfg.push_as_private is False
+    assert cfg.sources == "all" and list(cfg.exclude) == []
+    assert cfg.refresh == "reuse" and list(cfg.import_overrides) == []
+    assert cfg.staging_dir == f"{tmp_path}/raw_backup"
+    assert cfg.dry_run is False and cfg.delete_after_upload is False
+    assert set(_cfg(tmp_path, []).keys()) <= set(cfg.keys())
+
+    build = _compose("generate_planktonzilla", [f"data_dir={tmp_path}"])
+    registry = OmegaConf.to_container(build.datasets, resolve=True)
+    assert OmegaConf.to_container(cfg.datasets, resolve=True) == registry
+    assert len(registry) == 21
+    assert set(cfg.notes) <= {entry["name"] for entry in registry}
+
+
+def test_the_entry_point_is_declared():
+    scripts = tomllib.loads((Path(root) / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
+    assert scripts["pz_backup_sources"] == "planktonzilla.planktonzilla_dataset.backup_sources:main"
+
+
+def test_the_cli_composes_backup_sources(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(bs, "backup_sources", lambda cfg: seen.setdefault("cfg", cfg))
+    argv = ["pz_backup_sources", f"data_dir={tmp_path}", "dry_run=true", f"hydra.run.dir={tmp_path / 'hydra'}"]
+    monkeypatch.setattr(sys, "argv", argv)
+    GlobalHydra.instance().clear()
+    bs.main()
+    cfg = seen["cfg"]
+    assert (cfg.task_name, cfg.repo_id, cfg.dry_run) == ("backup_sources", "mofomo/raw-plankton-datasets", True)
+
+
+REGISTRY = [
+    {"name": "whoi", "import_name": "whoi-plankton", "cleanup": True, "redefiner": "whoi"},
+    {"name": "zoolake", "import_name": "zoolake", "cleanup": False, "redefiner": "none"},
+    {"name": "frepj", "import_name": "frepj", "cleanup": False, "redefiner": "frepj"},
+]
+
+
+def test_selection_keeps_registry_order_and_applies_exclude():
+    cfg = OmegaConf.create({"datasets": REGISTRY, "sources": ["frepj", "whoi"], "exclude": []})
+    assert [entry["name"] for entry in bs.select_backup_sources(cfg)] == ["whoi", "frepj"]
+    cfg = OmegaConf.create({"datasets": REGISTRY, "sources": "all", "exclude": ["zoolake"]})
+    assert [entry["name"] for entry in bs.select_backup_sources(cfg)] == ["whoi", "frepj"]
+
+
+def test_selection_rejects_unknown_names():
+    with pytest.raises(ValueError, match="exclude: nope"):
+        bs.select_backup_sources(OmegaConf.create({"datasets": REGISTRY, "sources": "all", "exclude": ["nope"]}))
+    with pytest.raises(ValueError, match="import_name"):
+        bs.select_backup_sources(OmegaConf.create({"datasets": REGISTRY, "sources": ["whoi-plankton"], "exclude": []}))
+
+
+def test_every_registry_source_has_something_to_back_up(tmp_path):
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
+    importers = dict(
+        (entry["name"], importer) for entry, importer in mk.instantiate_selected(bs.select_backup_sources(cfg), cfg)
+    )
+    assert len(importers) == 21
+    targets = {name: bs.backup_targets(importer) for name, importer in importers.items()}
+    for name, found in targets.items():
+        assert found, name
+        assert {kind for kind, _ in found} <= {"url", "file", "fairdata", "bundled"}, (name, found)
+
+    # The one bundled file is lensless's; the bundled sidecars (FREPJ's crosswalk, the
+    # Tara Pacific class map) are planktonzilla's own files and never part of a backup.
+    assert [kind for name, found in targets.items() for kind, _ in found if kind == "bundled"] == ["bundled"]
+    [(kind, location)] = targets["lensless"]
+    lensless = Path(root) / "planktonzilla" / "dataset_import" / "public_data" / "lensless_dataset.zip"
+    assert kind == "bundled" and Path(location).resolve() == lensless.resolve()
+    assert bs._repository_url(location) == (
+        "https://github.com/Inria-Chile/planktonzilla/blob/main/planktonzilla/dataset_import/public_data/lensless_dataset.zip"
+    )
+
+    assert targets["sykezooscan2024"] == [("fairdata", "6fa42787-9772-41a5-a6fc-0dde489ed908")]
+    assert len(targets["whoi"]) == 9
+    assert ("url", di.GlobalUVP5NetDatasetImporter.OBJECTS_URL) in targets["global_uvp5"]
+    assert {entry["url"] for entry in FREPJ_TABLE_MANIFEST} <= {location for kind, location in targets["frepj"]}
+    for name in ("tara_pacific_bongo", "tara_pacific_decknet", "tara_pacific_hsn", "tara_pacific_manta"):
+        assert targets[name] == [("url", ecotaxa_client.project_url(project)) for project in importers[name].projects]
+
+
+# --- (b) File names, staging and the build's cache -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        ('attachment; filename="PlanktonSet.tar.gz"', "PlanktonSet.tar.gz"),
+        ("attachment; filename*=UTF-8''na%C3%AFve%20set.zip; filename=\"naive.zip\"", "naïve set.zip"),
+        ('attachment; filename="../../etc/passwd"', "passwd"),
+        ('attachment; filename=".hidden.zip"', "hidden.zip"),
+        ("attachment; filename=plain.zip", "plain.zip"),
+        ("inline", None),
+        (None, None),
+    ],
+)
+def test_filename_from_disposition(header, expected):
+    assert bs.filename_from_disposition(header) == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        (
+            "https://darchive.mblwhoilibrary.org/bitstreams/5bf89ef0-0155-5ac2-923b-f2a8578c963a/download",
+            "5bf89ef0-0155-5ac2-923b-f2a8578c963a",
+        ),
+        ("https://example.org/data/archive%20v2.zip?token=abc", "archive v2.zip"),
+        ("https://example.org/", None),
+        (None, None),
+    ],
+)
+def test_name_from_url(url, expected):
+    assert bs.name_from_url(url) == expected
+
+
+def test_a_name_with_an_extension_wins():
+    response = SimpleNamespace(
+        headers={"Content-Disposition": 'attachment; filename="data"'}, url="https://cdn.example.org/x/a.zip"
+    )
+    assert bs.name_for_response(response, "https://example.org/get/download") == "a.zip"
+    nameless = SimpleNamespace(headers={}, url=None)
+    assert bs.name_for_response(nameless, "https://example.org/") == bs._url_key("https://example.org/")
+
+
+def test_sniff_suffix_names_archives_saved_without_one(tmp_path):
+    samples = {
+        ".zip": _zip_bytes({"a.txt": b"x"}),
+        ".gz": gzip.compress(b"x"),
+        ".tar": _tar_bytes({"a.txt": b"x"}),
+        ".bz2": bz2.compress(b"x"),
+        ".xz": lzma.compress(b"x"),
+        "": b"plain text",
+    }
+    for index, (suffix, data) in enumerate(samples.items()):
+        path = tmp_path / f"blob{index}"
+        path.write_bytes(data)
+        assert bs.sniff_suffix(path) == suffix
+        assert bs.with_sniffed_suffix("download", path) == f"download{suffix}"
+        assert bs.with_sniffed_suffix("named.bin", path) == "named.bin"
+
+
+def test_completeness_problem_spots_cut_archives(tmp_path):
+    samples = {
+        "a.tar.gz": gzip.compress(os.urandom(4000)),
+        "a.zip": _zip_bytes({"a.txt": os.urandom(3000)}),
+        "a.tar": _tar_bytes({"a.txt": b"y" * 3000}),
+    }
+    for name, data in samples.items():
+        whole = tmp_path / f"whole-{name}"
+        whole.write_bytes(data)
+        assert bs.completeness_problem(whole, name) is None, name
+        cut = tmp_path / f"cut-{name}"
+        cut.write_bytes(data[:1536])
+        assert bs.completeness_problem(cut, name), name
+    other = tmp_path / "notes.txt"
+    other.write_bytes(b"abc")
+    assert bs.completeness_problem(other, "notes.txt") is None
+
+
+def test_stage_file_links_and_follows_a_replaced_source(tmp_path):
+    source = tmp_path / "raw" / "archive.zip"
+    source.parent.mkdir()
+    source.write_bytes(b"v1")
+    staging = tmp_path / "staging"
+    staged = bs.stage_file(source, staging)
+    assert staged == staging / "archive.zip" and os.path.samefile(staged, source)
+    assert bs.stage_file(source, staging) == staged
+
+    replacement = tmp_path / "raw" / "new"
+    replacement.write_bytes(b"version two")
+    os.replace(replacement, source)
+    staged = bs.stage_file(source, staging)
+    assert staged.read_bytes() == b"version two" and os.path.samefile(staged, source)
+
+
+def test_stage_file_copies_when_it_cannot_link(tmp_path, monkeypatch):
+    source = tmp_path / "a.bin"
+    source.write_bytes(b"data")
+
+    def refuse(*args):
+        raise OSError("Invalid cross-device link")
+
+    monkeypatch.setattr(bs.os, "link", refuse)
+    staged = bs.stage_file(source, tmp_path / "staging")
+    assert staged.read_bytes() == b"data" and not os.path.samefile(staged, source)
+    assert not list((tmp_path / "staging").glob(".*.part"))
+    with pytest.raises(FileNotFoundError):
+        bs.stage_file(tmp_path / "missing.bin", tmp_path / "staging")
+
+
+def test_find_local_copy_reads_the_build_cache_with_or_without_an_etag(tmp_path):
+    url = "https://example.org/a.zip"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    blob = raw / hash_url_to_filename(url, etag='"abc"')
+    blob.write_bytes(b"cached")
+    (raw / f"{hash_url_to_filename(url)}.incomplete").write_bytes(b"partial")
+    (raw / f"{blob.name}.json").write_text("{}")
+    (raw / f"{blob.name}.lock").write_text("")
+    (raw / hash_url_to_filename("https://example.org/other.zip")).write_bytes(b"other")
+    assert bs.find_local_copy(url, tmp_path / "staging", [tmp_path / "absent", raw]) == (blob, None)
+
+    newer = raw / hash_url_to_filename(url)
+    newer.write_bytes(b"newer")
+    later = blob.stat().st_mtime_ns + 10**9
+    os.utime(newer, ns=(later, later))
+    assert bs.find_local_copy(url, tmp_path / "staging", [raw]) == (newer, None)
+    assert bs.find_local_copy("https://example.org/nowhere.zip", tmp_path / "staging", [raw]) == (None, None)
+
+
+def test_hash_cache_reads_a_file_once(tmp_path, monkeypatch):
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"abc")
+    cache = bs.HashCache(tmp_path / "cache.json")
+    assert cache.sha256(path) == hashlib.sha256(b"abc").hexdigest()
+    cache.save()
+    monkeypatch.setattr(bs, "file_sha256", lambda path: pytest.fail("the digest is cached"))
+    assert bs.HashCache(tmp_path / "cache.json").sha256(path) == hashlib.sha256(b"abc").hexdigest()
+
+
+# --- (c) Downloads -------------------------------------------------------------------------
+
+
+def test_a_download_keeps_the_served_bytes_under_the_served_name(tmp_path):
+    url = "https://example.org/get?id=1"
+    session = FakeSession(range_server(CONTENT, name="PlanktonSet.tar.gz"))
+    path, name = _download(url, tmp_path, session)
+    assert (name, path, path.read_bytes() == CONTENT) == ("PlanktonSet.tar.gz", tmp_path / name, True)
+    _, _, headers = session.calls[0]
+    assert headers["Accept-Encoding"] == "identity" and headers["User-Agent"] == "test-agent/1.0"
+    assert "Range" not in headers
+    assert not list(tmp_path.glob(".*.part")) and not (tmp_path / f".{bs._url_key(url)}.json").exists()
+    assert json.loads((tmp_path / ".downloads.json").read_text()) == {url: name}
+
+
+def test_an_interrupted_download_resumes_with_a_conditional_range(tmp_path):
+    session = FakeSession(range_server(CONTENT, cut_first_at=5000))
+    sleeps = []
+    path, _ = _download("https://example.org/a.tar.gz", tmp_path, session, sleep=sleeps.append)
+    assert path.read_bytes() == CONTENT
+    assert len(session.calls) == 2
+    assert (session.calls[1][2]["Range"], session.calls[1][2]["If-Range"]) == ("bytes=5000-", '"v1"')
+    assert sleeps == [10]
+
+
+def test_a_server_that_ignores_range_restarts_the_file(tmp_path):
+    session = FakeSession(range_server(CONTENT, cut_first_at=5000, honour_range=False))
+    path, _ = _download("https://example.org/a.tar.gz", tmp_path, session)
+    assert path.read_bytes() == CONTENT
+    assert session.calls[1][2]["Range"] == "bytes=5000-"
+
+
+def test_a_file_changed_between_attempts_is_taken_whole_from_its_new_version(tmp_path):
+    new = CONTENT[::-1]
+    session = FakeSession(
+        [
+            FakeResponse(200, CONTENT, {"Content-Length": str(len(CONTENT)), "ETag": '"v1"'}, cut_after=4000),
+            FakeResponse(200, new, {"Content-Length": str(len(new)), "ETag": '"v2"'}),
+        ]
+    )
+    path, _ = _download("https://example.org/a.bin", tmp_path, session)
+    assert path.read_bytes() == new
+    assert session.calls[1][2]["If-Range"] == '"v1"'
+
+
+def test_a_weak_etag_is_not_used_to_resume(tmp_path):
+    modified = "Sat, 12 Dec 2026 10:00:00 GMT"
+    session = FakeSession(
+        [
+            FakeResponse(
+                200, CONTENT, {"Content-Length": str(len(CONTENT)), "ETag": 'W/"w"', "Last-Modified": modified}, cut_after=3000
+            ),
+            FakeResponse(206, CONTENT[3000:], {"Content-Range": f"bytes 3000-{len(CONTENT) - 1}/{len(CONTENT)}"}),
+        ]
+    )
+    path, _ = _download("https://example.org/a.bin", tmp_path, session)
+    assert path.read_bytes() == CONTENT and session.calls[1][2]["If-Range"] == modified
+
+
+def test_http_416_discards_the_partial_copy(tmp_path):
+    session = FakeSession(
+        [
+            FakeResponse(200, CONTENT, {"Content-Length": str(len(CONTENT))}, cut_after=4000),
+            FakeResponse(416),
+            FakeResponse(200, CONTENT, {"Content-Length": str(len(CONTENT))}),
+        ]
+    )
+    path, _ = _download("https://example.org/a.bin", tmp_path, session)
+    assert path.read_bytes() == CONTENT
+    assert "Range" in session.calls[1][2] and "Range" not in session.calls[2][2]
+
+
+def test_a_range_answered_from_another_offset_restarts(tmp_path):
+    # Asked for the bytes from 4000, the server sends 12,384 bytes from offset 100: appended,
+    # they would make a file of exactly the declared size with the wrong bytes in it.
+    misplaced = CONTENT[100 : 100 + len(CONTENT) - 4000]
+    session = FakeSession(
+        [
+            FakeResponse(200, CONTENT, {"Content-Length": str(len(CONTENT))}, cut_after=4000),
+            FakeResponse(206, misplaced, {"Content-Range": f"bytes 100-{100 + len(misplaced) - 1}/{len(CONTENT)}"}),
+            FakeResponse(200, CONTENT, {"Content-Length": str(len(CONTENT))}),
+        ]
+    )
+    path, _ = _download("https://example.org/a.bin", tmp_path, session)
+    assert path.read_bytes() == CONTENT
+    assert "Range" not in session.calls[2][2]
+
+
+def test_a_body_shorter_than_declared_is_never_kept(tmp_path):
+    session = FakeSession(lambda method, url, headers: FakeResponse(200, CONTENT[:100], {"Content-Length": str(len(CONTENT))}))
+    sleeps = []
+    with pytest.raises(RuntimeError, match=r"after 3 attempts.*stopped at 100 of 16384 bytes"):
+        _download("https://example.org/a.bin", tmp_path, session, attempts=3, sleep=sleeps.append)
+    assert sleeps == [10, 20]
+    assert [path.name for path in tmp_path.iterdir() if not path.name.startswith(".")] == []
+
+
+def test_without_a_declared_size_a_cut_archive_is_fetched_again(tmp_path):
+    data = gzip.compress(os.urandom(20000))
+    disposition = {"Content-Disposition": 'attachment; filename="t.tar.gz"'}
+    session = FakeSession([FakeResponse(200, data[: len(data) // 2], disposition), FakeResponse(200, data, disposition)])
+    path, name = _download("https://example.org/t", tmp_path, session)
+    assert name == "t.tar.gz" and path.read_bytes() == data
+
+
+def test_a_compressed_transfer_is_judged_by_its_content_not_its_length(tmp_path):
+    data = _zip_bytes({"a.txt": b"hello" * 100})
+    headers = {"Content-Encoding": "gzip", "Content-Length": "10", "Content-Disposition": 'attachment; filename="a.zip"'}
+    path, _ = _download("https://example.org/a.zip", tmp_path, FakeSession([FakeResponse(200, data, headers)]))
+    assert path.read_bytes() == data
+
+
+def test_two_urls_with_one_name_keep_both_files(tmp_path):
+    first, second = "https://one.example.org/data.zip", "https://two.example.org/data.zip"
+    one, two = _zip_bytes({"a": b"1"}), _zip_bytes({"b": b"2"})
+    session = FakeSession(
+        [FakeResponse(200, one, {"Content-Length": str(len(one))}), FakeResponse(200, two, {"Content-Length": str(len(two))})]
+    )
+    assert _download(first, tmp_path, session)[1] == "data.zip"
+    assert _download(second, tmp_path, session)[1] == f"{bs._url_key(second)[:8]}-data.zip"
+    assert (tmp_path / "data.zip").read_bytes() == one
+
+
+def test_an_endpoint_url_gets_the_archive_extension(tmp_path):
+    url = "https://darchive.mblwhoilibrary.org/bitstreams/5bf89ef0-0155-5ac2-923b-f2a8578c963a/download"
+    data = _zip_bytes({"a": b"1"})
+    _, name = _download(url, tmp_path, FakeSession([FakeResponse(200, data, {"Content-Length": str(len(data))})]))
+    assert name == "5bf89ef0-0155-5ac2-923b-f2a8578c963a.zip"
+
+
+def test_obtain_url_links_the_builds_download_and_asks_the_server_its_name(tmp_path):
+    url = "https://example.org/get/download"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    blob = raw / hash_url_to_filename(url, etag='"e"')
+    blob.write_bytes(CONTENT)
+    session = FakeSession([FakeResponse(200, b"", {"Content-Disposition": 'attachment; filename="Zoo.zip"'})])
+    got = bs.obtain_url(
+        url, tmp_path / "staging", user_agent=None, timeout=5, cache_dirs=[raw], session=session, show_progress=False
+    )
+    assert (got.name, got.route, got.origin) == ("Zoo.zip", "download", url)
+    assert os.path.samefile(got.local_path, blob)
+    assert [method for method, _, _ in session.calls] == ["HEAD"]
+
+    # The next run needs neither the server nor the cache.
+    again = bs.obtain_url(url, tmp_path / "staging", user_agent=None, timeout=5, session=FakeSession([]), show_progress=False)
+    assert (again.name, again.local_path) == ("Zoo.zip", got.local_path)
+
+
+def test_obtain_url_names_a_cached_download_from_its_url_when_the_server_is_silent(tmp_path):
+    url = "https://example.org/files/table.csv"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / hash_url_to_filename(url)).write_bytes(b"a,b\n")
+    session = FakeSession([requests.ConnectionError("no route to host")])
+    got = bs.obtain_url(
+        url, tmp_path / "staging", user_agent=None, timeout=5, cache_dirs=[raw], session=session, show_progress=False
+    )
+    assert got.name == "table.csv" and got.local_path.read_bytes() == b"a,b\n"
+
+
+def test_obtain_url_downloads_again_when_forced(tmp_path):
+    url = "https://example.org/a.zip"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / hash_url_to_filename(url)).write_bytes(b"old")
+    data = _zip_bytes({"new": b"1"})
+    session = FakeSession([FakeResponse(200, data, {"Content-Length": str(len(data))})])
+    got = bs.obtain_url(
+        url,
+        tmp_path / "staging",
+        user_agent=None,
+        timeout=5,
+        cache_dirs=[raw],
+        force=True,
+        session=session,
+        show_progress=False,
+    )
+    assert got.local_path.read_bytes() == data
+
+
+# --- (b) What each kind of target contributes --------------------------------------------
+
+
+def test_a_hand_downloaded_archive_is_linked_and_attributed_to_its_download_page(tmp_path):
+    manual = tmp_path / "manual_downloads" / "0127422.2.3.tar.gz"
+    manual.parent.mkdir()
+    manual.write_bytes(b"made by hand")
+    importer = FakeImporter(tmp_path, targets=[("file", str(manual))], manual_download_url="ftp://ftp.example.org/0127422/")
+    files = bs.collect_source({"name": "planktonset1.0"}, importer, tmp_path / "staging" / "planktonset1.0", timeout=5)
+    assert [(f.name, f.route, f.origin) for f in files] == [("0127422.2.3.tar.gz", "manual", "ftp://ftp.example.org/0127422/")]
+    assert os.path.samefile(files[0].local_path, manual)
+
+
+def test_mirrors_are_not_copied(tmp_path):
+    data = _zip_bytes({"a": b"1"})
+    session = FakeSession([FakeResponse(200, data, {"Content-Length": str(len(data))})])
+    mirror = "https://huggingface.co/datasets/someone/copy/resolve/abc/a.tar.gz"
+    importer = FakeImporter(tmp_path, targets=[("mirror", mirror), ("url", "https://publisher.example.org/a.zip")])
+    files = bs.collect_source({"name": "x"}, importer, tmp_path / "staging" / "x", timeout=5, session=session)
+    assert [f.name for f in files] == ["a.zip"]
+    assert [url for _, url, _ in session.calls] == ["https://publisher.example.org/a.zip"]
+    assert bs.backup_targets(importer) == [("url", "https://publisher.example.org/a.zip")]
+
+
+def test_a_bundled_file_is_attributed_to_the_repository_never_to_a_local_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(bs, "root", tmp_path / "repo")
+    bundled = tmp_path / "repo" / "planktonzilla" / "dataset_import" / "public_data" / "lensless_dataset.zip"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"zip")
+    importer = FakeImporter(tmp_path, targets=[("bundled", str(bundled))])
+    [backup] = bs.collect_source({"name": "lensless"}, importer, tmp_path / "staging" / "lensless", timeout=5)
+    assert backup.route == "bundled"
+    assert backup.origin == (
+        "https://github.com/Inria-Chile/planktonzilla/blob/main/planktonzilla/dataset_import/public_data/lensless_dataset.zip"
+    )
+    elsewhere = tmp_path / "elsewhere.zip"
+    elsewhere.write_bytes(b"x")
+    assert bs._repository_url(elsewhere) == "https://github.com/Inria-Chile/planktonzilla (elsewhere.zip)"
+
+
+def test_a_fairdata_package_on_disk_is_reused_without_asking_fairdata(tmp_path, monkeypatch):
+    importer = FakeImporter(tmp_path, targets=[("fairdata", "6fa42787")])
+    importer.raw_dir.mkdir(parents=True)
+    (importer.raw_dir / "6fa42787.zip").write_bytes(b"package")
+    monkeypatch.setattr(bs, "resolve_fairdata_download_url", lambda *a, **k: pytest.fail("must not ask Fairdata"))
+    [backup] = bs.collect_source({"name": "sykezooscan2024"}, importer, tmp_path / "staging" / "s", timeout=5)
+    assert (backup.name, backup.route, backup.origin) == ("6fa42787.zip", "fairdata", "https://example.org/landing")
+
+
+def test_a_fairdata_package_is_resolved_and_fetched_as_the_importer_does(tmp_path, monkeypatch):
+    calls = []
+
+    def resolve(pid, **kwargs):
+        calls.append((pid, kwargs["user_agent"], kwargs["source_url"], kwargs["api_base"]))
+        return "https://download.example.org/once?token=t"
+
+    importer = FakeImporter(tmp_path, targets=[("fairdata", "6fa42787")])
+
+    def fetch(url):
+        importer.raw_dir.mkdir(parents=True, exist_ok=True)
+        target = importer.raw_dir / "6fa42787.zip"
+        target.write_bytes(b"fresh package")
+        return target
+
+    importer._fetch_single_use = fetch
+    monkeypatch.setattr(bs, "resolve_fairdata_download_url", resolve)
+    [backup] = bs.collect_source({"name": "sykezooscan2024"}, importer, tmp_path / "staging" / "s", timeout=5)
+    assert backup.local_path.read_bytes() == b"fresh package"
+    assert calls == [("6fa42787", "test-agent/1.0", "https://example.org/landing", "https://fairdata.example.org/api")]
+
+
+def test_fetched_sidecars_are_kept_and_bundled_ones_are_not(tmp_path):
+    tables = tmp_path / "data" / "frepj_tables"
+    tables.mkdir(parents=True)
+    (tables / "Table_S1.csv").write_text("a,b\n")
+    (tables / "Table_S3.csv").write_text("c,d\n")
+    crosswalk = tmp_path / "crosswalk.csv"
+    crosswalk.write_text("x\n")
+    manifest = [
+        {"name": "Table_S1.csv", "url": "https://figshare.example.org/files/1", "md5": "0"},
+        {"name": "Table_S3.csv", "url": "https://figshare.example.org/files/3", "md5": "0"},
+    ]
+    archive = tmp_path / "frepj.zip"
+    archive.write_bytes(b"zip")
+    importer = FakeImporter(
+        tmp_path,
+        targets=[("file", str(archive))],
+        sidecars=[*(("url", entry["url"]) for entry in manifest), ("bundled", str(crosswalk))],
+        sidecar_files={
+            "Table_S1.csv": tables / "Table_S1.csv",
+            "Table_S3.csv": tables / "Table_S3.csv",
+            "crosswalk": crosswalk,
+        },
+        SIDECAR_MANIFEST=manifest,
+    )
+    files = bs.collect_source({"name": "frepj"}, importer, tmp_path / "staging" / "frepj", timeout=5)
+    assert [(f.name, f.route, f.origin) for f in files] == [
+        ("frepj.zip", "manual", "https://example.org/landing"),
+        ("Table_S1.csv", "sidecar", "https://figshare.example.org/files/1"),
+        ("Table_S3.csv", "sidecar", "https://figshare.example.org/files/3"),
+    ]
+    assert bs.backup_targets(importer) == [("file", str(archive)), *(("url", entry["url"]) for entry in manifest)]
+
+
+def test_two_files_with_one_name_are_refused(tmp_path):
+    first, second = tmp_path / "a" / "same.zip", tmp_path / "b" / "same.zip"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"one")
+    second.write_bytes(b"second file")
+    importer = FakeImporter(tmp_path, targets=[("file", str(first)), ("bundled", str(second))])
+    with pytest.raises(RuntimeError, match=r"same\.zip"):
+        bs.collect_source({"name": "x"}, importer, tmp_path / "staging" / "x", timeout=5)
+
+
+def test_an_unknown_target_kind_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="weird"):
+        bs.collect_source({"name": "x"}, FakeImporter(tmp_path, targets=[("weird", "x")]), tmp_path / "s", timeout=5)
+
+
+# --- (d) Tara Pacific -------------------------------------------------------------------------
+
+
+def test_tara_vignettes_are_kept_unmodified_under_their_vault_paths(tmp_path, monkeypatch):
+    rows = [
+        {"objid": 1, "classif_id": 10, "img_file_name": "0001/1.jpg"},  # imported: the build holds it
+        {"objid": 2, "classif_id": 99, "img_file_name": "0001/2.png"},  # taxon not imported: from the vault
+        {"objid": 3, "classif_id": 10, "img_file_name": "0002/3.jpg"},  # imported, not on disk: from the vault
+        {"objid": 4, "classif_id": 10, "img_file_name": ""},  # no image
+    ]
+    importer = FakeTara(tmp_path, rows, class_map={10: "Copepoda"})
+    built = importer.imagefolder_dir / "Copepoda" / "1.jpg"
+    built.parent.mkdir(parents=True)
+    built.write_bytes(b"vignette one")
+    served = {
+        ecotaxa_client.vault_url("0001/2.png"): b"vignette two",
+        ecotaxa_client.vault_url("0002/3.jpg"): b"vignette three",
+    }
+    requested = fake_vault(monkeypatch, served)
+    staging = tmp_path / "staging" / "tara"
+
+    files = bs.collect_ecotaxa_source(importer, staging, shard_max_bytes=10**9)
+    assert sorted(requested) == sorted(served)
+    [manifest] = [f for f in files if f.route == "ecotaxa-manifest"]
+    assert (manifest.name, manifest.origin) == ("ecotaxa_project_101.tsv", f"{ecotaxa_client.API_BASE}/object_set/101/query")
+    [shard] = [f for f in files if f.route == "ecotaxa-vault"]
+    assert (shard.name, shard.origin) == ("vignettes-00000-of-00001.tar", ecotaxa_client.VAULT_BASE)
+    with tarfile.open(shard.local_path) as tar:
+        members = tar.getmembers()
+        assert {member.name: tar.extractfile(member).read() for member in members} == {
+            "0001/1.jpg": b"vignette one",
+            "0001/2.png": b"vignette two",
+            "0002/3.jpg": b"vignette three",
+        }
+        assert all((member.mtime, member.uid, member.gid, member.mode) == (0, 0, 0, 0o644) for member in members)
+
+    # A second run fetches nothing and leaves the shard as it is.
+    requested.clear()
+    before = shard.local_path.stat().st_mtime_ns
+    again = bs.collect_ecotaxa_source(importer, staging, shard_max_bytes=10**9)
+    assert requested == [] and again[-1].local_path.stat().st_mtime_ns == before
+
+
+def test_shards_are_deterministic_and_follow_their_content(tmp_path):
+    members = {}
+    for index in range(5):
+        path = tmp_path / "src" / f"{index}.jpg"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(bytes([index]) * (700 + index))
+        members[f"dir/{index}.jpg"] = path
+    one = bs.pack_shards(members, tmp_path / "one", prefix="vignettes", max_bytes=3100)
+    assert [path.name for path in one] == [f"vignettes-{index:05d}-of-00003.tar" for index in range(3)]
+    two = bs.pack_shards(members, tmp_path / "two", prefix="vignettes", max_bytes=3100)
+    assert [path.read_bytes() for path in one] == [path.read_bytes() for path in two]
+
+    os.utime(members["dir/0.jpg"], ns=(10**18, 10**18))  # touched, same bytes: rebuilt identically
+    assert [path.read_bytes() for path in bs.pack_shards(members, tmp_path / "one", prefix="vignettes", max_bytes=3100)] == [
+        path.read_bytes() for path in two
+    ]
+
+    del members["dir/3.jpg"], members["dir/4.jpg"]
+    fewer = bs.pack_shards(members, tmp_path / "one", prefix="vignettes", max_bytes=3100)
+    assert sorted(path.name for path in (tmp_path / "one").glob("vignettes-*.tar")) == [path.name for path in fewer]
+    assert len(fewer) == 2
+
+
+@pytest.mark.parametrize("unsafe", ["../escape.jpg", "/abs/1.jpg", "a/../../b.jpg", "a\\b.jpg", "a/\x00.jpg", ""])
+def test_unsafe_vault_paths_are_refused(unsafe):
+    with pytest.raises(ValueError):
+        bs.safe_member_name(unsafe)
+
+
+def test_safe_vault_paths_are_kept():
+    assert bs.safe_member_name("0001/12345.jpg") == "0001/12345.jpg"
+
+
+def test_missing_vignettes_beyond_the_tolerance_fail_the_source(tmp_path, monkeypatch):
+    rows = [
+        {"objid": 1, "classif_id": 99, "img_file_name": "0001/1.jpg"},
+        {"objid": 2, "classif_id": 99, "img_file_name": "0001/2.jpg"},
+    ]
+    importer = FakeTara(tmp_path, rows, class_map={})
+    present, missing = (ecotaxa_client.vault_url(row["img_file_name"]) for row in rows)
+    fake_vault(monkeypatch, {present: b"one"}, failing={missing})
+    with pytest.raises(RuntimeError, match="1 vignette"):
+        bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9)
+    importer.ecotaxa_max_missing_images = 1
+    files = bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9)
+    (shard,) = (item for item in files if item.route == "ecotaxa-vault")
+    with tarfile.open(shard.local_path) as tar:
+        assert tar.getnames() == ["0001/1.jpg"]
+    # The backup says what it lacks: the vignette the vault did not serve is listed.
+    (listing,) = (item for item in files if item.route == "ecotaxa-missing")
+    assert listing.name == bs.MISSING_VIGNETTES_NAME
+    assert listing.local_path.read_text() == "0001/2.jpg\n"
+    record = {"files": [{"route": item.route, "origin": item.origin} for item in files]}
+    assert f"those it did not are listed in {bs.MISSING_VIGNETTES_NAME}" in bs.provenance_text(record)
+    # Once the vault serves it, the listing goes.
+    fake_vault(monkeypatch, {present: b"one", missing: b"two"})
+    files = bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9)
+    (shard,) = (item for item in files if item.route == "ecotaxa-vault")
+    with tarfile.open(shard.local_path) as tar:
+        assert tar.getnames() == ["0001/1.jpg", "0001/2.jpg"]
+    assert not any(item.route == "ecotaxa-missing" for item in files)
+    assert not (tmp_path / "staging" / bs.MISSING_VIGNETTES_NAME).exists()
+    record = {"files": [{"route": item.route, "origin": item.origin} for item in files]}
+    assert "every vignette, as the EcoTaxa vault serves it" in bs.provenance_text(record)
+
+
+# --- (e) The Hub ----------------------------------------------------------------------------
+
+
+def test_git_blob_sha1_matches_git():
+    import tempfile
+
+    with tempfile.NamedTemporaryFile() as handle:
+        assert bs.git_blob_sha1(Path(handle.name)) == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_same_on_hub_compares_content(tmp_path):
+    backup = _backup_file(tmp_path, "a.zip", b"payload")
+    sha256 = hashlib.sha256(b"payload").hexdigest()
+    assert bs.same_on_hub(backup, SimpleNamespace(size=7, lfs={"sha256": sha256}, blob_id="x"))
+    assert bs.same_on_hub(backup, SimpleNamespace(size=7, lfs=SimpleNamespace(sha256=sha256), blob_id="x"))
+    assert not bs.same_on_hub(backup, SimpleNamespace(size=7, lfs={"sha256": "0" * 64}, blob_id="x"))
+    assert not bs.same_on_hub(backup, SimpleNamespace(size=8, lfs={"sha256": sha256}, blob_id="x"))
+    assert bs.same_on_hub(backup, SimpleNamespace(size=7, lfs=None, blob_id=_git_sha1(b"payload")))
+    assert not bs.same_on_hub(backup, SimpleNamespace(size=7, lfs=None, blob_id=_git_sha1(b"Payload")))
+    assert not bs.same_on_hub(backup, None)
+
+
+def test_sync_uploads_once_then_only_what_changed(tmp_path):
+    api = FakeApi(tmp_path, exists=True)
+    files = [_backup_file(tmp_path, "a.zip", b"A" * 10), _backup_file(tmp_path, "notes.csv", b"x,y\n")]
+    assert len(bs.sync_source(api, "o/r", "zoolake", files, token=None, commit_max_bytes=10**9)) == 1
+    assert set(api.files) == {"zoolake/a.zip", "zoolake/notes.csv"}
+    assert bs.sync_source(api, "o/r", "zoolake", files, token=None, commit_max_bytes=10**9) == []
+    assert len(api.commits) == 1
+    changed = [_backup_file(tmp_path, "a.zip", b"B" * 10), files[1]]
+    bs.sync_source(api, "o/r", "zoolake", changed, token=None, commit_max_bytes=10**9)
+    assert api.commits[-1][1] == [("CommitOperationAdd", "zoolake/a.zip")]
+
+
+def test_sync_batches_a_large_source_and_removes_stale_files_last(tmp_path):
+    api = FakeApi(tmp_path, exists=True)
+    api.files = {"whoi/old.zip": b"old", "zoolake/keep.zip": b"another source"}
+    files = [_backup_file(tmp_path, f"{index}.zip", bytes([index]) * 60) for index in range(3)]
+    assert len(bs.sync_source(api, "o/r", "whoi", files, token=None, commit_max_bytes=100)) == 3
+    assert [operations for _, operations in api.commits] == [
+        [("CommitOperationAdd", "whoi/0.zip")],
+        [("CommitOperationAdd", "whoi/1.zip")],
+        [("CommitOperationAdd", "whoi/2.zip"), ("CommitOperationDelete", "whoi/old.zip")],
+    ]
+    assert "part 3 of 3" in api.commits[-1][0] and "zoolake/keep.zip" in api.files
+
+    api.files["whoi/stale.csv"] = b"s"
+    bs.sync_source(api, "o/r", "whoi", files, token=None, commit_max_bytes=100)
+    assert api.commits[-1][1] == [("CommitOperationDelete", "whoi/stale.csv")]
+
+
+def test_root_files_are_committed_only_when_they_change(tmp_path):
+    api = FakeApi(tmp_path, exists=True)
+    contents = {"README.md": b"card", "manifest.json": b"{}"}
+    assert bs.sync_root_files(api, "o/r", contents, token=None) is not None
+    assert bs.sync_root_files(api, "o/r", contents, token=None) is None
+    bs.sync_root_files(api, "o/r", {**contents, "README.md": b"card v2"}, token=None)
+    assert api.commits[-1][1] == [("CommitOperationAdd", "README.md")]
+
+
+def test_ensure_repo_creates_a_public_repo_and_reports_what_it_will_not_change(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=bs.__name__)
+    api = FakeApi(tmp_path)
+    bs.ensure_repo(api, "mofomo/raw-plankton-datasets", private=False, token=None)
+    assert api.created == [("mofomo/raw-plankton-datasets", False)] and api.private is False
+    assert not caplog.records
+
+    existing = FakeApi(tmp_path, exists=True, private=True, gated="auto")
+    bs.ensure_repo(existing, "o/r", private=False, token=None)
+    assert existing.private is True
+    assert "is private, not public" in caplog.text and "gated" in caplog.text
+
+
+def test_the_remote_manifest_is_empty_until_written(tmp_path):
+    assert bs.read_remote_manifest(FakeApi(tmp_path), "o/r", token=None) == {}
+    api = FakeApi(tmp_path, exists=True)
+    api.files["manifest.json"] = b'{"sources": {"zoolake": {}}}'
+    assert bs.read_remote_manifest(api, "o/r", token=None) == {"sources": {"zoolake": {}}}
+
+
+# --- (f) Manifest and card ----------------------------------------------------------------
+
+
+def _record(name, files, **extra):
+    return {
+        "title": f"{name} title",
+        "landing_page": f"https://example.org/{name}",
+        "license": "cc-by-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "citation_apa": f"Doe, J. (2020). {name}.",
+        "citation_bibtex": "@misc{x,\n  title = {X}\n}",
+        "retrieved": "2026-12-13",
+        "note": None,
+        "files": files,
+        **extra,
+    }
+
+
+def _files(*routes_and_origins):
+    return [
+        {"path": f"s/{index}", "size": 1, "sha256": "0" * 64, "origin": origin, "route": route}
+        for index, (route, origin) in enumerate(routes_and_origins)
+    ]
+
+
+def test_source_record_takes_the_projects_license_and_holds_no_local_path(tmp_path):
+    importer = FakeImporter(tmp_path, license="other", citation_apa="Sosik, H. M.   (2015).\n   WHOI-Plankton.")
+    files = [_backup_file(tmp_path, "a.zip", b"a")]
+    record = bs.source_record({"name": "whoi"}, importer, files, retrieved="2026-12-13", note="check the terms")
+    assert (record["license"], record["license_url"]) == (
+        constants.DATASET_LICENSES["whoi"]["license"],
+        constants.DATASET_LICENSES["whoi"]["license_url"],
+    )
+    assert record["citation_apa"] == "Sosik, H. M. (2015). WHOI-Plankton."
+    assert record["files"] == [
+        {
+            "path": "whoi/a.zip",
+            "size": 1,
+            "sha256": hashlib.sha256(b"a").hexdigest(),
+            "origin": "https://example.org/a.zip",
+            "route": "download",
+        }
+    ]
+    assert str(tmp_path) not in json.dumps(record)
+
+
+def test_merge_manifest_replaces_this_runs_sources_and_keeps_the_others():
+    existing = {"updated": "2026-12-01", "sources": {"zoolake": _record("zoolake", []), "whoi": _record("whoi", [])}}
+    whoi = _record("whoi", _files(("download", "https://example.org/a.zip")))
+    merged = bs.merge_manifest(existing, {"whoi": whoi}, repo_id="o/r", updated="2026-12-13", order=["whoi", "zoolake"])
+    assert list(merged["sources"]) == ["whoi", "zoolake"]
+    assert merged["sources"] == {"whoi": whoi, "zoolake": existing["sources"]["zoolake"]}
+    assert (merged["updated"], merged["repo_id"], merged["format"]) == ("2026-12-13", "o/r", bs.MANIFEST_FORMAT)
+    # Nothing new: the same manifest, so nothing to commit.
+    assert bs.merge_manifest(merged, {"whoi": whoi}, repo_id="o/r", updated="2026-12-20", order=["whoi", "zoolake"]) == merged
+
+
+def test_provenance_names_each_route():
+    text = bs.provenance_text(
+        {
+            "files": _files(
+                ("download", "https://a.example.org/1.zip"),
+                ("download", "https://a.example.org/2.zip"),
+                ("sidecar", "https://figshare.com/ndownloader/files/1"),
+            ),
+            "landing_page": "https://example.org",
+            "retrieved": "2026-12-13",
+        }
+    )
+    assert text == (
+        "Downloaded from 2 URLs (see Files); plus 1 table(s) from figshare.com. Landing page: https://example.org. "
+        "Retrieved 2026-12-13."
+    )
+    assert "Fairdata" in bs.provenance_text({"files": _files(("fairdata", "https://etsin.example.org"))})
+    assert bs.provenance_text({"files": _files(("manual", "ftp://ftp.example.org/x/"))}).startswith(
+        "A copy downloaded by hand from ftp://ftp.example.org/x/"
+    )
+    assert "not the publisher's original" in bs.provenance_text({"files": _files(("bundled", "https://github.com/x"))})
+    tara = bs.provenance_text(
+        {
+            "files": _files(
+                ("ecotaxa-manifest", bs.manifest_origin(11370)),
+                ("ecotaxa-manifest", bs.manifest_origin(11369)),
+                ("ecotaxa-vault", ecotaxa_client.VAULT_BASE),
+            )
+        }
+    )
+    assert "EcoTaxa project(s) 11370, 11369" in tara and "not a publisher file" in tara
+    assert bs.provenance_text({"files": []}) == "Not recorded."
+
+
+def test_the_card_tables_each_source_with_provenance_license_and_citation():
+    manifest = {
+        "sources": {
+            "zoolake": _record(
+                "zoolake",
+                [
+                    {
+                        "path": "zoolake/data.zip",
+                        "size": 2048,
+                        "sha256": "a" * 64,
+                        "origin": "https://zenodo.example.org/data.zip",
+                        "route": "download",
+                    }
+                ],
+                license="cc0-1.0",
+                license_url="https://creativecommons.org/publicdomain/zero/1.0/",
+            ),
+            "lensless": _record(
+                "lensless", _files(("bundled", "https://github.com/x/lensless.zip")), citation_apa="A | B (2020)."
+            ),
+            "extra": _record("extra", [], license="other", license_url=None),
+        }
+    }
+    card = bs.render_card(
+        manifest, repo_id="mofomo/raw-plankton-datasets", order=["lensless", "zoolake"], notes={"lensless": "Not the original."}
+    )
+    front = card.split("---\n")[1]
+    assert front.startswith("license:\n- cc-by-4.0\n- cc0-1.0\n- other\n") and "viewer: false" in front
+
+    table = card.split("| Dataset | Files | Provenance | License | Citation |\n")[1].split("\n\n")[0]
+    rows = table.splitlines()[1:]
+    assert [row.split(" | ")[0].removeprefix("| ").split("<br>")[0] for row in rows] == [
+        "**lensless**",
+        "**zoolake**",
+        "**extra**",
+    ]
+    assert "A \\| B (2020)." in rows[0] and "not the publisher's original" in rows[0] and "See the notes." in rows[0]
+    assert "[cc0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)" in rows[1]
+    assert "Downloaded from https://zenodo.example.org/data.zip" in rows[1] and "Doe, J. (2020). zoolake." in rows[1]
+    assert "| other |" in rows[2]
+
+    assert "- **lensless**: Not the original." in card
+    assert (
+        "| [`zoolake/data.zip`](https://huggingface.co/datasets/mofomo/raw-plankton-datasets/blob/main/zoolake/data.zip)"
+        " | 2,048 |" in card
+    )
+    assert card.count("```bibtex") == 3
+
+
+# --- The run -------------------------------------------------------------------------------------
+
+
+def test_a_local_run_stages_files_card_and_manifest(tmp_path, monkeypatch):
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a.jpg": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    outcomes = bs.backup_sources(_cfg(tmp_path, ["zoolake"]), api=ExplodingApi())
+    assert outcomes["zoolake"].startswith("staged: 1 file(s)")
+    staging = tmp_path / "staging"
+    assert os.path.samefile(staging / "zoolake" / "z.zip", archive)
+    manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+    assert [item["path"] for item in manifest["sources"]["zoolake"]["files"]] == ["zoolake/z.zip"]
+    card = (staging / "README.md").read_text(encoding="utf-8")
+    assert "| **zoolake**<br>An example dataset |" in card
+    for published in (card, json.dumps(manifest)):
+        assert str(tmp_path) not in published
+
+
+def test_a_run_uploads_and_a_second_run_changes_nothing(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=bs.__name__)
+    today = {"day": datetime.date(2026, 12, 13)}
+    monkeypatch.setattr(bs, "date", SimpleNamespace(today=lambda: today["day"]))
+    archive = tmp_path / "manual" / "0127422.2.3.tar.gz"
+    archive.parent.mkdir()
+    archive.write_bytes(gzip.compress(b"a tar"))
+    other = tmp_path / "manual" / "z.zip"
+    other.write_bytes(_zip_bytes({"a": b"1"}))
+    importers = {
+        "planktonset1.0": FakeImporter(tmp_path, targets=[("file", str(archive))], SUPPORTS_ARCHIVE_MIRRORS=True),
+        "zoolake": FakeImporter(tmp_path, targets=[("file", str(other))]),
+    }
+    _with_importers(monkeypatch, importers)
+    api = FakeApi(tmp_path)
+    cfg = _cfg(tmp_path, ["planktonset1.0", "zoolake"], push_to_hub=True, notes={"planktonset1.0": "Made by hand."})
+
+    outcomes = bs.backup_sources(cfg, api=api)
+    assert api.created == [("mofomo/raw-plankton-datasets", False)]
+    assert set(api.files) == {"planktonset1.0/0127422.2.3.tar.gz", "zoolake/z.zip", "README.md", "manifest.json"}
+    assert outcomes["zoolake"].startswith("uploaded: 1 file(s)")
+    manifest = json.loads(api.files["manifest.json"])
+    assert manifest["updated"] == "2026-12-13" and list(manifest["sources"]) == ["planktonset1.0", "zoolake"]
+    assert manifest["sources"]["planktonset1.0"]["note"] == "Made by hand."
+    card = api.files["README.md"].decode()
+    assert "- **planktonset1.0**: Made by hand." in card
+    for published in (card, api.files["manifest.json"].decode()):
+        assert str(tmp_path) not in published
+    pin = f"https://huggingface.co/datasets/mofomo/raw-plankton-datasets/resolve/{api.head}/planktonset1.0/0127422.2.3.tar.gz"
+    assert f'url: "{pin}"' in caplog.text
+    assert f'sha256: "{hashlib.sha256(archive.read_bytes()).hexdigest()}"' in caplog.text
+
+    commits = len(api.commits)
+    today["day"] = datetime.date(2026, 12, 14)
+    outcomes = bs.backup_sources(cfg, api=api)
+    assert len(api.commits) == commits
+    assert outcomes["zoolake"].startswith("unchanged on the Hub")
+    assert json.loads(api.files["manifest.json"])["sources"]["zoolake"]["retrieved"] == "2026-12-13"
+
+
+def test_a_run_over_some_sources_keeps_the_others_in_the_card(tmp_path, monkeypatch):
+    first, second = tmp_path / "manual" / "a.zip", tmp_path / "manual" / "b.zip"
+    first.parent.mkdir()
+    first.write_bytes(_zip_bytes({"a": b"1"}))
+    second.write_bytes(_zip_bytes({"b": b"2"}))
+    importers = {
+        "whoi": FakeImporter(tmp_path, targets=[("file", str(first))]),
+        "zoolake": FakeImporter(tmp_path, targets=[("file", str(second))]),
+    }
+    _with_importers(monkeypatch, importers)
+    api = FakeApi(tmp_path)
+    bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], push_to_hub=True), api=api)
+    bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], push_to_hub=True, sources=["zoolake"]), api=api)
+    assert list(json.loads(api.files["manifest.json"])["sources"]) == ["whoi", "zoolake"]
+    assert "**whoi**" in api.files["README.md"].decode() and "whoi/a.zip" in api.files
+
+
+def test_one_failing_source_does_not_cost_the_others_their_backup(tmp_path, monkeypatch):
+    good = tmp_path / "manual" / "z.zip"
+    good.parent.mkdir()
+    good.write_bytes(b"zip")
+    importers = {
+        "whoi": FakeImporter(tmp_path, targets=[("file", str(tmp_path / "missing.zip"))]),
+        "zoolake": FakeImporter(tmp_path, targets=[("file", str(good))]),
+    }
+    _with_importers(monkeypatch, importers)
+    with pytest.raises(RuntimeError, match=r"(?s)1 source\(s\) could not be backed up.*whoi: FileNotFoundError"):
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"]), api=ExplodingApi())
+    manifest = json.loads((tmp_path / "staging" / "manifest.json").read_text(encoding="utf-8"))
+    assert list(manifest["sources"]) == ["zoolake"]
+
+
+def test_delete_after_upload_frees_only_the_staged_copies(tmp_path, monkeypatch):
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    api = FakeApi(tmp_path)
+    bs.backup_sources(_cfg(tmp_path, ["zoolake"], push_to_hub=True, delete_after_upload=True), api=api)
+    assert not (tmp_path / "staging" / "zoolake").exists()
+    assert archive.exists() and "zoolake/z.zip" in api.files
+
+
+def test_a_dry_run_probes_what_it_would_download_and_touches_nothing(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=bs.__name__)
+    cached, remote, gone = "https://example.org/cached.zip", "https://example.org/remote.zip", "https://example.org/gone.zip"
+    zoolake = FakeImporter(tmp_path, targets=[("url", cached), ("url", remote)])
+    zoolake.raw_dir.mkdir(parents=True)
+    (zoolake.raw_dir / hash_url_to_filename(cached)).write_bytes(b"x" * 100)
+    fairdata = FakeImporter(tmp_path / "fd", targets=[("fairdata", "6fa4")])
+    fairdata.raw_dir.mkdir(parents=True)
+    (fairdata.raw_dir / "6fa4.zip").write_bytes(b"package")
+    probed = []
+
+    def probe(url, *, timeout, session, user_agent):
+        probed.append((url, user_agent))
+        return ProbeResult("url", url, url != gone, "HTTP 404" if url == gone else "HTTP 200", size=5000)
+
+    monkeypatch.setattr(bs, "probe_url", probe)
+    monkeypatch.setattr(bs, "probe_fairdata_package", lambda *a, **k: pytest.fail("the package is on disk"))
+    _with_importers(
+        monkeypatch,
+        {"zoolake": zoolake, "sykezooscan2024": fairdata, "whoi": FakeImporter(tmp_path, targets=[("url", gone)])},
+    )
+    api = FakeApi(tmp_path)
+    with pytest.raises(RuntimeError, match=r"gone\.zip"):
+        bs.backup_sources(_cfg(tmp_path, ["zoolake", "sykezooscan2024", "whoi"], dry_run=True, push_to_hub=True), api=api)
+    assert sorted(probed) == [(gone, "test-agent/1.0"), (remote, "test-agent/1.0")]
+    assert not (tmp_path / "staging").exists() and api.created == [] and api.commits == []
+    assert "A real run creates it, public" in caplog.text
+
+    assert bs.backup_sources(_cfg(tmp_path, ["zoolake", "sykezooscan2024"], dry_run=True), api=api) == {}
