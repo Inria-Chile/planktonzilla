@@ -44,13 +44,13 @@ import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import hydra
 import pytest
 import requests
 from datasets.utils.file_utils import hash_url_to_filename
-from huggingface_hub import CommitOperationAdd
+from huggingface_hub import CommitOperationAdd, HfApi
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
@@ -336,9 +336,11 @@ class FakeApi:
         return str(path)
 
 
-class ExplodingApi:
-    def __getattr__(self, name):
-        raise AssertionError(f"the Hub must not be touched (HfApi.{name})")
+def recording_api():
+    """An HfApi stand-in that answers nothing and records every call, for runs that must
+    never reach the Hub: the test then asserts ``api.mock_calls == []``, which also
+    catches a call that the per-source error handling swallowed."""
+    return create_autospec(HfApi, instance=True)
 
 
 def _backup_file(tmp_path, name, data, route="download"):
@@ -1246,7 +1248,9 @@ def test_a_local_run_stages_files_card_and_manifest(tmp_path, monkeypatch):
     archive.parent.mkdir()
     archive.write_bytes(_zip_bytes({"a.jpg": b"1"}))
     _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
-    outcomes = bs.backup_sources(_cfg(tmp_path, ["zoolake"]), api=ExplodingApi())
+    api = recording_api()
+    outcomes = bs.backup_sources(_cfg(tmp_path, ["zoolake"]), api=api)
+    assert api.mock_calls == []  # push_to_hub=false: the Hub is never reached
     assert outcomes["zoolake"].startswith("staged: 1 file(s)")
     staging = tmp_path / "staging"
     assert os.path.samefile(staging / "zoolake" / "z.zip", archive)
@@ -1324,8 +1328,10 @@ def test_one_failing_source_does_not_cost_the_others_their_backup(tmp_path, monk
         "zoolake": FakeImporter(tmp_path, targets=[("file", str(good))]),
     }
     _with_importers(monkeypatch, importers)
+    api = recording_api()
     with pytest.raises(RuntimeError, match=r"(?s)1 source\(s\) could not be backed up.*whoi: FileNotFoundError"):
-        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"]), api=ExplodingApi())
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"]), api=api)
+    assert api.mock_calls == []
     manifest = json.loads((tmp_path / "staging" / "manifest.json").read_text(encoding="utf-8"))
     assert list(manifest["sources"]) == ["zoolake"]
 

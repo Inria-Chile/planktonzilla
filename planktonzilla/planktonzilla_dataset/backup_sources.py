@@ -1149,13 +1149,19 @@ def render_card(manifest: dict, *, repo_id: str, order=(), notes=None) -> str:
         "- image-classification",
     ]
     lines += ["---", "", "# Raw plankton datasets", ""]
+    # One list item is one line of the card; a paragraph split over several literals is
+    # parenthesized, so it reads as one item.
     lines += [
-        f"Copies of the public plankton image datasets that [planktonzilla]({REPOSITORY_URL}) builds on, one folder per "
-        "source. Each file is the one its publisher serves, byte for byte, unless the table or a note below says "
-        "otherwise. The copies keep these datasets available when a publisher's server is down or a dataset moves.",
+        (
+            f"Copies of the public plankton image datasets that [planktonzilla]({REPOSITORY_URL}) builds on, one folder "
+            "per source. Each file is the one its publisher serves, byte for byte, unless the table or a note below says "
+            "otherwise. The copies keep these datasets available when a publisher's server is down or a dataset moves."
+        ),
         "",
-        "This collection adds no terms of its own: each dataset keeps its license, given in the table. Cite the "
-        "original publication of every dataset you use.",
+        (
+            "This collection adds no terms of its own: each dataset keeps its license, given in the table. Cite the "
+            "original publication of every dataset you use."
+        ),
         "",
         "## Sources",
         "",
@@ -1200,11 +1206,13 @@ def render_card(manifest: dict, *, repo_id: str, order=(), notes=None) -> str:
     lines += [
         "## How this collection is made",
         "",
-        f"`pz_backup_sources`, in [planktonzilla]({REPOSITORY_URL}), composes each source's importer from the "
-        "configuration the build uses, and copies the files a build of that source downloads, unmodified. "
-        f"[`{MANIFEST_NAME}`](https://huggingface.co/datasets/{repo_id}/blob/main/{MANIFEST_NAME}) lists every file with "
-        "its size, sha256 and origin. A file the Hub already holds with the same content is never uploaded again, so "
-        "a new commit in a source's folder means one of its files changed.",
+        (
+            f"`pz_backup_sources`, in [planktonzilla]({REPOSITORY_URL}), composes each source's importer from the "
+            "configuration the build uses, and copies the files a build of that source downloads, unmodified. "
+            f"[`{MANIFEST_NAME}`](https://huggingface.co/datasets/{repo_id}/blob/main/{MANIFEST_NAME}) lists every file "
+            "with its size, sha256 and origin. A file the Hub already holds with the same content is never uploaded "
+            "again, so a new commit in a source's folder means one of its files changed."
+        ),
         "",
     ]
     return "\n".join(lines)
