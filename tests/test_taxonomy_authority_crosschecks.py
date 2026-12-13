@@ -14,11 +14,18 @@ Two kinds of test live here, and the distinction matters:
   * ENGINE tests build tiny synthetic CSV+snapshot pairs and assert the checker fires (and does
     not fire) where it should. They are what makes a green data-state test meaningful.
   * DATA-STATE tests run the checker over the real shipped table. The gate is "no UNWAIVED
-    ERROR": the published table is frozen on HuggingFace Hub under the zero-behavioural-drift
-    rule, so a genuine defect found here is recorded in `utils/AUTHORITY_WAIVERS.json` with its
-    justification rather than silently corrected. Adding a waiver is a reviewed act; a NEW
-    discrepancy — from a CSV edit or from an authority revising a name — arrives unwaived and
-    turns this suite red.
+    ERROR": the table is curated by hand by the project's taxonomists and is the source of
+    truth, so a genuine defect found here is put to them and recorded in
+    `utils/AUTHORITY_WAIVERS.json` with its justification rather than silently corrected by a
+    script. Adding a waiver is a reviewed act; a NEW discrepancy — from a CSV edit or from an
+    authority revising a name — arrives unwaived and turns this suite red.
+
+    Until the team's manual curation of 2026-12-12 (KI-33) the table was treated as frozen, so
+    every ERROR finding was recorded instead of corrected: 59 findings on 30 taxa, 19 of them
+    genuine defects on 10 taxa and 40 expected differences between registers on the other 20.
+    That curation removed 54 of the 59. What is waived now is the 18 findings it left or
+    introduced, on 6 taxa, and `test_the_shipped_inventory_is_exactly_what_was_adjudicated`
+    pins that state.
 
 Refresh the snapshot with:
     python -m planktonzilla.planktonzilla_dataset.utils.verify_taxonomy_ids --refresh-snapshot
@@ -35,6 +42,7 @@ root = pyrootutils.setup_root(
 
 import hashlib
 import json
+from collections import Counter
 
 import pytest
 import requests
@@ -176,7 +184,14 @@ def test_engine_ncbi_higher_ranks_are_info_not_error(tmp_path):
 
 
 def test_engine_replays_the_wikidata_id_harvest(tmp_path):
-    """The CSV's aphia/NCBI/BOLD ids came from these Wikidata claims; divergence must surface."""
+    """The harvest filled the CSV's aphia/NCBI/BOLD ids from these Wikidata claims; an aphia or NCBI divergence must surface.
+
+    A BOLD divergence does not surface: the checker loads only `aphia_ID`, `NCBI_ID` and `wikidata_ID` for a
+    taxon, so the BOLD part of the replay never fires ("Coverage" in `utils/AUTHORITY_VERIFICATION.md`).
+
+    Since the team's manual curation of 2026-12-12 (KI-33) an aphia or NCBI id may also have been entered by hand,
+    and the check reads it the same way: a hand-entered id that differs from the Qcode's claim surfaces here too.
+    """
     row = "ds,raw_lbl,animalia,cnidaria,hydrozoa,,abylidae,,,abylidae,True,True,living,full_body,Q3386609,999999.0,,,"
     snap = {
         "wikidata": {
@@ -297,6 +312,72 @@ def test_no_stale_waivers(findings, waivers):
     """A waiver matching nothing means the finding is gone and the waiver should be deleted."""
     _, _, stale = vti.apply_waivers(findings, waivers)
     assert not stale, f"{len(stale)} waiver(s) no longer match any finding: {stale}"
+
+
+# ── The adjudicated state, pinned ──────────────────────────────────────────────────────────
+def test_the_shipped_inventory_is_exactly_what_was_adjudicated(snapshot, findings, waivers):
+    """Pins the measured state, so an unreviewed change in the number of findings of any check shows in a diff of this test.
+
+    The gate below only sees UNWAIVED ERRORs. A CSV edit or a snapshot refresh that changes how
+    many WARN or INFO findings a check raises passes it unnoticed; here it changes a literal, and
+    whoever changes the literal has looked at the findings. Same purpose as the inventory pin of
+    the other checker in `tests/test_taxonomy_label_consistency.py`.
+
+    Every literal was measured on the table as the team's manual curation of 2026-12-12 (KI-33)
+    left it, against the snapshot harvested that day. Before that curation the same measures
+    read 2,331 findings (59 ERROR / 718 WARN / 1,554 INFO) and 59 waivers on 30 taxa
+    (31 nomenclature_drift, 11 defect_wrong_identifier, 9 register_silence, 8 defect_csv_cell).
+    """
+    summary = vti.summarize(findings)
+    assert summary["total"] == 1530
+    assert summary["by_severity"] == {"ERROR": 18, "WARN": 205, "INFO": 1307}
+    # One entry per line of the Results table in `utils/AUTHORITY_VERIFICATION.md`, in the order of that table.
+    # Without it a change that moves findings from one check to another of the same severity would pass.
+    assert summary["by_check"] == {
+        "ERROR:wikidata_name_mismatch": 5,
+        "ERROR:worms_lineage_contradiction": 5,
+        "ERROR:ncbi_name_mismatch": 4,
+        "ERROR:worms_name_mismatch": 4,
+        "WARN:ncbi_rank_slot_drift": 81,
+        "WARN:ncbi_lineage_contradiction": 67,
+        "WARN:worms_status_not_accepted": 34,
+        "WARN:id_reused_across_taxa": 9,
+        "WARN:wikidata_ncbi_claim_divergence": 5,
+        "WARN:wikidata_worms_claim_divergence": 4,
+        "WARN:wikidata_rank_mismatch": 2,
+        "WARN:authority_depth_disagreement": 1,
+        "WARN:worms_id_coarser_than_label": 1,
+        "WARN:worms_rank_slot_drift": 1,
+        "INFO:ncbi_higher_rank_divergence": 1137,
+        "INFO:wikidata_ncbi_claim_absent": 109,
+        "INFO:wikidata_worms_claim_absent": 34,
+        "INFO:worms_rank_outside_seven": 27,
+    }
+
+    # The waiver file holds the ERROR findings and nothing else (its `_comment` says so), so the
+    # categories below describe all 18 of them.
+    assert set(waivers) == {f.finding_id for f in findings if f.severity == "ERROR"}
+    assert len(waivers) == 18
+    assert Counter(entry["category"] for entry in waivers.values()) == {
+        "association_label": 9,  # new category: 3 labels naming two organisms x 3 registers
+        "defect_wrong_identifier": 5,  # the 5 on `echidnophaga`, a row the curation sheet omits (KI-34)
+        "defect_csv_cell": 3,  # `tripos_muelleri_like` x 3 registers
+        "nomenclature_drift": 1,  # `alciopini`
+    }
+    # The identities, not only the counts: the six taxa that carry an ERROR now, one category each.
+    assert sorted({(entry["proposed_label"], entry["category"]) for entry in waivers.values()}) == [
+        ("alciopini", "nomenclature_drift"),
+        ("chaetoceros inter ciliate", "association_label"),
+        ("chaetoceros inter. calothrix", "association_label"),
+        ("climacodium crocosphaera", "association_label"),
+        ("echidnophaga", "defect_wrong_identifier"),
+        ("tripos_muelleri_like", "defect_csv_cell"),
+    ]
+
+    # The waiver file says which snapshot it was adjudicated against; that must be the committed one,
+    # or a refreshed snapshot would be carrying an adjudication nobody made.
+    header = json.loads(vti.DEFAULT_WAIVERS_PATH.read_text(encoding="utf-8"))
+    assert header["snapshot_generated_utc"] == snapshot["provenance"]["generated_utc"]
 
 
 # ── The gate ───────────────────────────────────────────────────────────────────────────────

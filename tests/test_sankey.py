@@ -7,6 +7,10 @@ Everything here exercises the pure data core — domain derivation, the non-livi
 rule, ribbon construction and template assembly — against a hand-built fixture with
 hand-computed expectations, plus a smoke pass over the real bundled taxonomy CSV. Nothing
 touches the network: ``fetch_fonts`` / ``fetch_logo`` / ``scan_dataset`` are never called.
+
+The pass over the real CSV also pins the ribbons that skip a rank. There were none until
+the team's manual curation of 2026-12-12 (KI-33); ``RIBBONS_WITH_A_HOLE`` lists the ones
+there are now, and says what the page does with them.
 """
 
 import pyrootutils
@@ -164,6 +168,48 @@ def test_a_ribbon_ends_at_the_deepest_rank_the_taxonomy_fills():
     chaeto = next(p for p in paths if p[8] == "Chaetoceros")
     assert chaeto[8] == "Chaetoceros"
     assert chaeto[9] == ""  # Species is absent, not blank-filled
+
+
+def test_a_rank_gap_is_encoded_as_absent_in_the_middle_of_a_ribbon():
+    """A blank rank above a filled one becomes ``ABSENT`` in place: nothing raises, nothing shifts.
+
+    The bundled taxonomy has such rows since the team's manual curation of 2026-12-12 (KI-33),
+    and the last section of this file pins which. This is the generator's side of it, on one
+    row built by hand: the fixture's Chaetoceros lineage with its Order left out, which is
+    the commonest of the real gaps. The slot of the blank rank is ``ABSENT``, the ranks on
+    either side keep their own columns, no placeholder is invented for the empty column, and
+    the ribbon carries its full weight.
+    """
+    row = _row(
+        "whoi",
+        "chaetoceros",
+        "living",
+        Kingdom="chromista",
+        Phylum="ochrophyta",
+        Class="bacillariophyceae",
+        Family="chaetocerotaceae",
+        Genus="chaetoceros",
+    )
+    payload = sk.build_ribbons([row], Counter({("whoi", "chaetoceros", "living"): 50}))
+
+    (ribbon,) = payload["ribbons"]
+    order = [key for key, _ in sk.COLUMNS].index("order")
+    assert ribbon[order] == sk.ABSENT  # the gap, in the middle of the path
+    assert ribbon[order - 1] != sk.ABSENT and ribbon[order + 1] != sk.ABSENT  # Class before it, Family after it
+    assert _decode(payload, ribbon) == [
+        "whoi",
+        "Living",
+        "Eukaryota",
+        "Chromista",
+        "Ochrophyta",
+        "Bacillariophyceae",
+        "",
+        "Chaetocerotaceae",
+        "Chaetoceros",
+        "",
+    ]
+    assert payload["vocab"][order] == []  # no "(blank)" node stands in for the missing Order
+    assert (ribbon[IMG], ribbon[MAP]) == (50, 1)
 
 
 def test_bacteria_reach_the_domain_column_as_their_own_domain():
@@ -366,20 +412,99 @@ def _real_rows():
         return list(csv.DictReader(fh))
 
 
+# The ribbons of the bundled taxonomy that skip a column, which is new with the team's manual
+# curation of 2026-12-12 (KI-33): {(the taxon the ribbon ends at, the columns it skips): how
+# many ribbons}. A ribbon is one (dataset, root_class, lineage) path, so the number is the
+# number of source datasets whose rows take that path. 38 ribbons under 22 lineages, where
+# there were none before the curation.
+#
+# The rows behind them are the 49 rows, under 23 labels, that tests/test_taxonomy_known_issues.py
+# pins as the known issue KI-36. The two views differ by one label: the tara_pacific_bongo row
+# labelled `chaetoceros inter. calothrix` has the lineage of the genus Chaetoceros, so it
+# travels in that dataset's Chaetoceros ribbon. 28 of the 38 ribbons skip the Order above the
+# family Chaetocerotaceae (Chaetoceros and Bacteriastrum).
+#
+# The key is the name a ribbon ends at and not its whole lineage: re-spelling a higher rank
+# leaves the pin alone, while filling or emptying a slot does not. The pin sees what the page
+# draws, and the generator takes the lineage of a label from the FIRST row that carries it, so
+# a gap on a later row of a label that the first row does not have would not show here. No
+# label has two lineages on the curated table of 2026-12-12, and the row-by-row pin of KI-36 is
+# the one that would see it.
+RIBBONS_WITH_A_HOLE = {
+    ("Azadinium caudatum", ("Order",)): 1,
+    ("Bacteriastrum", ("Order",)): 5,
+    ("Branchiostoma lanceolatum", ("Order",)): 1,
+    ("Chaetoceros", ("Order",)): 8,
+    ("Chaetoceros affinis", ("Order",)): 1,
+    ("Chaetoceros anastomosans", ("Order",)): 1,
+    ("Chaetoceros dadayi", ("Order",)): 1,
+    ("Chaetoceros danicus", ("Order",)): 2,
+    ("Chaetoceros decipiens", ("Order",)): 1,
+    ("Chaetoceros didymus", ("Order",)): 1,
+    ("Chaetoceros diversus", ("Order",)): 1,
+    ("Chaetoceros peruvianus", ("Order",)): 4,
+    ("Chaetoceros protuberans", ("Order",)): 1,
+    ("Chaetoceros socialis", ("Order",)): 1,
+    ("Chaetoceros tortissimus", ("Order",)): 1,
+    ("Katablepharis remigera", ("Class", "Order")): 2,
+    ("Levanderina fissa", ("Order", "Family")): 1,
+    ("Lithoptera", ("Order", "Family")): 1,
+    ("Mediopyxis", ("Class", "Order", "Family")): 1,
+    ("Pseliodinium fusus", ("Class", "Order", "Family")): 1,
+    ("Pseudochattonella farcimen", ("Family",)): 1,
+    ("Sticholonche", ("Family",)): 1,
+}
+
+
+def _skipped_columns(path):
+    """The labels of the columns a decoded path leaves empty before its deepest filled one; `()` when it has no hole."""
+    filled = [col for col in range(sk.DOMAIN_COL, len(sk.COLUMNS)) if path[col]]
+    return tuple(sk.COLUMNS[col][1] for col in range(sk.DOMAIN_COL, filled[-1]) if not path[col]) if filled else ()
+
+
 def test_the_bundled_taxonomy_builds_a_consistent_payload():
+    """The real table builds, keeps the non-living rule, and has exactly the pinned ribbons with a hole.
+
+    Until the team's manual curation of 2026-12-12 (KI-33) this test asserted that no ribbon
+    resumes after it stops: "a hole would silently skip a rank". That is no longer what the
+    table says. 49 of its rows now leave a rank blank above a populated one (KI-36), and they
+    make 38 ribbons that skip a column. The assertion that there is no hole was therefore
+    replaced by a pin of the holes there are; every other assertion is what it was.
+
+    A hole is not an error, either for the generator or for the page. ``build_ribbons`` writes
+    ``ABSENT`` for an empty slot wherever it sits
+    (``test_a_rank_gap_is_encoded_as_absent_in_the_middle_of_a_ribbon``). The page
+    (``buildGraph`` in templates/sankey_flow.html) strings each ribbon through its FILLED
+    slots only, so a ribbon with a hole is drawn as one link from the last filled column
+    before the hole straight to the first one after it. The skipped column gets no node from
+    that ribbon, and no weight is lost or invented; the Mermaid export writes the same links.
+    What a hole costs is the reading: the diagram shows Chaetocerotaceae hanging directly off
+    Bacillariophyceae, for instance, with no order between them.
+
+    The pin is exact in both directions. A new ribbon with a hole turns this red, and so does
+    a hole that was closed, or only partly filled.
+    """
     payload = sk.build_ribbons(_real_rows(), Counter())
     paths = [_decode(payload, r) for r in payload["ribbons"]]
     assert len(paths) > 500
 
-    for path in paths:
+    holes = Counter()
+    mappings_through_a_hole = 0
+    for ribbon, path in zip(payload["ribbons"], paths, strict=True):
         # The spec's rule holds for every non-living row in the real CSV.
         if path[1].lower() != "living":
             assert path[sk.DOMAIN_COL], path
             assert all(v == "" for v in path[sk.DOMAIN_COL + 1 :]), path
-        # A ribbon never resumes after it stops — a hole would silently skip a rank.
-        values = path[sk.DOMAIN_COL :]
-        first_gap = next((i for i, v in enumerate(values) if not v), len(values))
-        assert all(v == "" for v in values[first_gap:]), path
+        skipped = _skipped_columns(path)
+        if skipped:
+            deepest = next(v for v in reversed(path) if v)
+            holes[(deepest, skipped)] += 1
+            mappings_through_a_hole += ribbon[MAP]
+
+    # Changed by the curation: this was `assert all(v == "" for v in values[first_gap:])` on every path, that is,
+    # no hole anywhere. It is now exactly these holes: 38 ribbons under 22 lineages, carrying the 49 rows of KI-36.
+    assert dict(holes) == RIBBONS_WITH_A_HOLE
+    assert (len(holes), sum(holes.values()), mappings_through_a_hole) == (22, 38, 49)
 
 
 def test_the_domain_column_mixes_real_domains_and_non_living_labels():

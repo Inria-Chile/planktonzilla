@@ -102,8 +102,8 @@ NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 # client and gives a contact point. https://w.wiki/4wJS
 USER_AGENT = "planktonzilla-taxonomy-verifier/1.0 (+https://github.com/Inria-Chile/planktonzilla)"
 
-# Politeness. WoRMS is a single-record REST service with no batch endpoint, so the 746 distinct
-# AphiaIDs cost two requests each; a small thread pool keeps that to a few minutes without
+# Politeness. WoRMS is a single-record REST service with no batch endpoint, so the several hundred
+# distinct AphiaIDs cost two requests each; a small thread pool keeps that to a few minutes without
 # hammering the host. Wikidata and NCBI both batch, so they need no concurrency at all.
 WORMS_WORKERS = 4
 WORMS_MAX_RETRIES = 4
@@ -116,8 +116,12 @@ KEY_COLS = ("Dataset", "Raw_Labels")
 ID_COLS = (*ID_STR_COLS, *ID_NUM_COLS)
 # The authority behind each ID column. ``BOLD_ID`` and ``ecotaxa_ID`` have no verification
 # authority wired up here: BOLD's taxonomy browser exposes no stable by-id JSON record, and
-# EcoTaxa category ids are a per-project UI vocabulary, not a nomenclatural authority. Both are
-# still checked INDIRECTLY, through Wikidata's P3606 round-trip for BOLD.
+# EcoTaxa is not a nomenclatural authority (since the team's manual curation of 2026-12-12 the
+# ``ecotaxa_ID`` column also mixes EcoTaxa taxon ids with a legacy crosswalk in another id space,
+# KI-35). Only the three columns below are loaded into ``Taxon.ids``, so neither is checked, not
+# even indirectly: the P3606 (BOLD) branch of the claim replay in ``check_wikidata`` never fires.
+# An earlier version of this comment said BOLD was covered through that round-trip; it was not
+# (utils/AUTHORITY_VERIFICATION.md, "Coverage").
 ID_COL_AUTHORITY = {"aphia_ID": "worms", "NCBI_ID": "ncbi", "wikidata_ID": "wikidata"}
 
 # Severity ladder. ERROR = evidence the identifier denotes a different organism than the row
@@ -1102,8 +1106,13 @@ def check_ncbi(taxon: Taxon, ncbi: dict) -> list[Finding]:
 def check_wikidata(taxon: Taxon, wikidata: dict) -> list[Finding]:
     """Verify a taxon's ``wikidata_ID`` and replay the original ID harvest against Wikidata.
 
-    The CSV's ``aphia_ID`` / ``NCBI_ID`` / ``BOLD_ID`` were read off this Qcode's P850 / P685 /
-    P3606 claims. Re-reading them says whether the harvest is still what Wikidata asserts.
+    The harvest read the CSV's ``aphia_ID`` / ``NCBI_ID`` / ``BOLD_ID`` off this Qcode's P850 /
+    P685 / P3606 claims. Re-reading the claims says whether the CSV still holds what Wikidata
+    asserts. Since the team's manual curation of 2026-12-12 (KI-33) some of these ids were
+    entered by hand instead, and they are compared the same way, so a divergence is either a
+    claim Wikidata changed or a hand-entered id that differs from the Qcode's claim. Only the
+    aphia and NCBI claims are replayed in practice: ``BOLD_ID`` is not among the columns loaded
+    into ``Taxon.ids`` (``ID_COL_AUTHORITY``), so the BOLD branch below never fires.
 
     Args:
         taxon: The taxon under test.
@@ -1331,9 +1340,9 @@ def crosscheck(rows: list[dict], snapshot: dict, authorities: tuple[str, ...] = 
 def load_waivers(path: Path = DEFAULT_WAIVERS_PATH) -> dict[str, dict]:
     """Load the waiver file keyed by ``finding_id``.
 
-    A waiver records a finding that has been reviewed and accepted — most of them because the
-    published table is frozen under the zero-behavioural-drift rule, so a real defect is
-    documented rather than corrected.
+    A waiver records a finding that has been reviewed and adjudicated, with its category and
+    reason: a difference between registers that is not an error of the table, a label that is
+    not a taxon, or a defect that stands, on record, until the taxonomists correct the table.
 
     Args:
         path: Waiver JSON file. A missing file means "no waivers".

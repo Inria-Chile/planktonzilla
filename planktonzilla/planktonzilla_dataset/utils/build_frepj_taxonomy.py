@@ -3,10 +3,76 @@
 
 build_frepj_taxonomy.py
 =======================
-Deterministic, network-free curation engine that turns the frozen 229 FREPJ
+STATUS, 2026-12-12 — A RECORD OF HOW THE BLOCK WAS DRAFTED, NOT A STEP TO RE-RUN.
+
+The 229 ``frepj`` rows this module wrote on 2026-07-10 were revised by hand in the team's
+manual curation of 2026-12-12 (KI-33): 189 of them now differ from the rows as they stood
+before it. 68 differ in the lineage, label or qualifier that this module derives (99
+cells), and 170 in the external IDs that ``resolve_frepj_ids.py`` filled in afterwards
+(422 cells). The committed ``planktonzilla_taxonomy.csv`` is the source of truth. The
+module is kept, with its behaviour unchanged, as the record of how the block was first
+derived. Nothing in the repository imports it. Corrections now reach the table as part of
+a curated sheet, which ``pz_apply_curation`` (``apply_taxonomy_curation.py``) writes into it.
+
+* NEVER run it against the committed CSV, and never call :func:`write_csv` on that file.
+  There is no dry-run option: :func:`main` always writes. :func:`write_csv` keeps the
+  lines above the first ``frepj`` row and replaces EVERYTHING from that row to the end of
+  the file with the rows it is given. That was an append while the block was the last one
+  in the table. The DAPlankton and Tara Pacific blocks have been appended after it since,
+  and the block itself has been curated, so one run, measured on a copy of the committed
+  table on 2026-12-12:
+
+  - deletes the 644 rows that follow the block (44 ``daplankton`` rows and 600 Tara
+    Pacific rows), which takes the table from 2,358 rows to 1,714;
+  - replaces the curated ``frepj`` rows with rebuilt ones, which changes 223 of the 229:
+    all 629 external IDs the block carries are blanked, and 98 lineage, label and
+    qualifier cells go back to the draft;
+  - regenerates ``FREPJ_TAXONOMY_RECONCILIATION.md`` from the curated table, without the
+    status note that file now carries. ``--csv`` redirects the table only: the report is
+    still written to its committed path unless ``--report`` is given too.
+
+  The run ends normally and logs "(idempotent, append-only)". It is neither: a second run
+  changes the file once more, because the first one deleted the Tara Pacific row that the
+  ``Order`` of ``Vorticella`` was reconciled against. If it has been run by mistake,
+  restore the table and the report from git; it writes nothing else.
+* The header and the 1,485 rows above the block are copied byte for byte by
+  :func:`write_csv`, but they are no longer the rows that were there when the block was
+  appended: the curation rewrote 1,249 of them. ``tests/test_frepj_taxonomy_coverage.py``
+  pins their curated bytes. That pin cannot see the damage described above, which begins
+  below the lines it covers; the whole-file digest that
+  ``tests/test_taxonomy_authority_crosschecks.py`` checks does.
+* To see the draft again without writing anything, call :func:`build_rows` with
+  :data:`DEFAULT_CLASS_DIRS_TSV` and a copy of the table as it stood before the curation
+  (``git show 963024a:planktonzilla/planktonzilla_dataset/planktonzilla_taxonomy.csv``,
+  sha256 ``95de6c499744b2a1dea390f911c754a2d4ca1e6c920084eb4d361a5160629ee4``). The rows it
+  returns are the draft, row for row: the lineage, label and flags the block had before
+  the curation, and blank external-ID columns, as this module always wrote them.
+
+Everything below this note describes the draft, and "the existing CSV" in it and in the
+comments of the module is the table as it stood then. Checked against the committed block
+on 2026-12-12, these statements no longer describe it:
+
+* Point 5, the flags. ``plankton``, ``living`` and ``root_class`` are as written on all 229
+  rows. ``qualifier`` is ``full_body`` on 221 of them: on the eight rows whose class-dir
+  names a life stage the team set ``juvenile`` (four copepodid rows) or ``larvae`` (two
+  nauplius rows and two insect-larva rows).
+* Point 6, the external IDs. The block carries 629 of them, filled in by
+  ``resolve_frepj_ids.py`` and then curated. ``ecotaxa_ID`` is still blank on all 229 rows.
+* The first paragraph and the paragraph on idempotence. The "append-only" invariant ended
+  with the curation, and a re-run is no longer an append, so both now speak in the past
+  tense.
+
+The curation decided some of the conflicts that point 4 leaves to a human decision. The
+status note at the top of ``FREPJ_TAXONOMY_RECONCILIATION.md`` says which, item by item.
+
+What follows is the module's description as it was written for the draft, apart from the
+tense of those two paragraphs.
+
+Deterministic, network-free curation engine that turned the frozen 229 FREPJ
 image-folder class-dir tuples into complete ``planktonzilla_taxonomy.csv`` rows
-and APPENDS them to the master CSV — leaving the pre-existing header + 1485 rows
-byte-unchanged (append-only / output-preserving milestone invariant).
+and APPENDED them to the master CSV — leaving the pre-existing header + 1485 rows
+byte-unchanged. That was the append-only / output-preserving invariant of the
+milestone; the class-dir list is still frozen, the table no longer is.
 
 What it does
 ------------
@@ -43,8 +109,9 @@ What it does
 7. Emits ``FREPJ_TAXONOMY_RECONCILIATION.md`` (Section A = overlap reuse table,
    Section B = flagged-conflict list).
 
-The append is IDEMPOTENT: re-running rewrites the frepj block in place so a second
-run leaves the CSV byte-identical.
+The append was IDEMPOTENT while the frepj block was the last block of the table:
+re-running rewrote the block in place, so a second run left the CSV byte-identical.
+That no longer holds; see the status note above and :func:`write_csv`.
 
 Network-free BY CONSTRUCTION: reads only the committed TSV fixture and the committed
 CSV. No HTTP, no downloads.
@@ -433,15 +500,27 @@ def _encode_rows(csv_rows: list[dict]) -> str:
 
 
 def write_csv(csv_path: Path, csv_rows: list[dict]) -> None:
-    """Idempotently append the frepj rows after the pristine 1486-line prefix.
+    """Write the frepj rows after the lines that precede the first frepj row.
 
-    The pre-existing header + 1485 rows are preserved byte-for-byte: the append
+    DO NOT CALL THIS ON THE COMMITTED TABLE: it would delete the 644 rows that follow the
+    frepj block and undo the curation of the block (see the status note in the module
+    docstring).
+
+    The header + 1485 rows above the block are preserved byte-for-byte: the
     boundary is the first CSV row whose ``Dataset`` column parses to ``frepj``
     (WR-04) — the row's first field is parsed with ``csv.reader`` rather than raw
     substring search, so a literal ``frepj,`` embedded in some other quoted field
     can never be mistaken for the boundary. The prefix bytes up to that row are
-    copied verbatim (never re-serialised), so a re-run rewrites only the frepj block
-    and leaves the file byte-identical.
+    copied verbatim (never re-serialised). They were the pristine pre-frepj table when
+    this was written; since the team's manual curation of 2026-12-12 (KI-33), which
+    rewrote 1,249 of those rows, they are the curated base, and the function copies
+    whatever is there.
+
+    Everything FROM the boundary to the end of the file is replaced by ``csv_rows``.
+    While the frepj block ended the file that made the function an idempotent append:
+    a re-run rewrote only the frepj block and left the file byte-identical. The
+    DAPlankton and Tara Pacific blocks now follow the frepj block and would be
+    deleted, so on the committed table the function is no longer an append.
     """
     raw = csv_path.read_bytes()
     prefix = bytearray()
@@ -644,7 +723,12 @@ def write_report(md_path: Path, parsed: list[Parsed]) -> None:
 
 
 def main() -> None:
-    """Curate the 229 FREPJ rows, append them, and emit the reconciliation report."""
+    """Curate the 229 FREPJ rows, append them, and emit the reconciliation report.
+
+    This is how the block was drafted on 2026-07-10. Do not run it against the committed
+    table or the committed report: both writes below are unconditional, and the status
+    note in the module docstring says what they would destroy.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tsv", type=Path, default=DEFAULT_CLASS_DIRS_TSV)

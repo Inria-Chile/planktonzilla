@@ -3,6 +3,65 @@
 
 build_tara_pacific_taxonomy.py
 ==============================
+STATUS, 2026-12-12 — A RECORD OF HOW THE BLOCK WAS DRAFTED, NOT A STEP TO RE-RUN.
+
+The 600 Tara Pacific rows this module wrote were revised by hand in the team's manual
+curation of 2026-12-12 (KI-33): 478 of them now differ from the rows it wrote. The committed
+``planktonzilla_taxonomy.csv`` is the source of truth. The module is kept, with its
+behaviour unchanged, as the record of how the block was first derived. Nothing in the
+pipeline calls it; only its tests import it.
+
+* NEVER run it without ``--dry-run``, and never call :func:`append_to_master` on the
+  committed CSV. The write path replaces the WHOLE block with rebuilt rows, which would
+  discard the curation, and it regenerates ``TARA_PACIFIC_TAXONOMY_RECONCILIATION.md``
+  without the status note that file now carries. ``--csv`` redirects the table only: the
+  report is still written to its committed path unless ``--reconciliation`` is given too.
+* ``--dry-run`` writes nothing, but it no longer completes against the committed table.
+  :func:`build_rows` stops in :func:`_assert_no_rank_gaps` with a ``ValueError``, because
+  eight of the rows it would build take a lineage with no ``Order`` from rows of the other
+  sources that the curation changed (KI-36). A run without ``--dry-run`` would stop at the
+  same point, before the write. That is a side effect of today's data, not a safeguard: the
+  next edit of the table can remove it.
+* To see the draft again, give ``--csv`` a copy of the table as it stood before the curation
+  (``git show 963024a:planktonzilla/planktonzilla_dataset/planktonzilla_taxonomy.csv``,
+  sha256 ``95de6c499744b2a1dea390f911c754a2d4ca1e6c920084eb4d361a5160629ee4``), together
+  with ``--dry-run``. :func:`build_rows` then returns the draft row for row: 323 verbatim,
+  182 anchor, 95 derived. The run prints nothing unless logging is configured, because its
+  summary is logged at INFO.
+
+Everything below this note describes the draft, and every comment in the module that speaks
+of "the master CSV" describes the table as it stood then. The curation also changed 1,475 of
+the 1,758 rows of the other sources, so the precedents the comments cite and the row counts
+in the notes are those of that table, and the "append-only" invariant of the first paragraph
+below has ended. Checked against the committed block on 2026-12-12, these records no longer
+describe it:
+
+* :data:`HOMONYM_NOTES` — none of the three. The team corrected the ``ctenophora`` homonym
+  in the whole table, so ``Ctenophora<Animalia`` and ``part<Ctenophora`` are now
+  ``animalia > ctenophora``, as in EcoTaxa. ``Odontella sp.`` has the label
+  ``odontella_sp.`` and no lineage.
+* :data:`RANK_DEPARTURES` — four of the seven. ``chaetocerotanae`` is gone from the table
+  and its rows now have no ``Order``; the two ``Rhizosolenids`` rows are under
+  ``bacillariophyta``; ``Vorticella`` is in the order ``sessilida``; the ``Creseidae``
+  defect is repaired. Three still describe committed rows: ``proteobacteria`` /
+  ``cyanobacteria``, ``tintinnidiidae`` / ``codonellopsidae`` and ``neoceratium`` /
+  ``tripos``. Two rank names that differ from EcoTaxa's tree are new and have no entry: the
+  class ``insecta`` on four rows, and ``Chaetoceros inter ciliate`` filed under
+  ``ciliophora``. (The curation also left blank, on twelve rows, ranks the tree names, and
+  named, on three rows, ranks the tree leaves blank; this record never covered either kind.)
+* :data:`RANK_GAP_FILLS` — its one entry. The ``Order`` of ``branchiostoma lanceolatum`` is
+  blank again, and that row is one of eight in the block that skip a rank (KI-36).
+* The ``ecotaxa_ID`` paragraph below, the comment on that column in :func:`build_rows`, and
+  ``_ECOTAXA_ID_NOTE`` in the report. The 464 rows the team reviewed now carry one id each, an
+  EcoTaxa taxon id on all but the two that carry 840627, which is not one, and the legacy
+  crosswalk survives on 47 non-living rows only (KI-35).
+
+The records are left as written, because the reconciliation report was generated from them.
+``tests/test_tara_pacific_taxonomy.py`` pins how the committed block differs from EcoTaxa's
+tree, and which of these records still describe a committed row.
+
+What follows is the module's description as it was written for the draft.
+
 Deterministic, network-free curation engine that turns the 600 frozen Tara Pacific
 ``(dataset, class_dir, ecotaxa_taxon_id)`` tuples into complete
 ``planktonzilla_taxonomy.csv`` rows and APPENDS them to the master CSV, leaving every
@@ -33,7 +92,11 @@ How a row is decided — four cascading rules, most-specific first
    exists as a ``proposed_label``, reuse that label, its seven ranks and its five external
    IDs verbatim. Reusing the IDs (rather than EcoTaxa's aphia id) is what keeps
    ``tests/test_taxonomy_known_issues.py::test_forward_id_mapping_is_clean`` green: one
-   taxon must never carry two values of one ID column.
+   taxon must never carry two values of one ID column. (Status 2026-12-12: since the team's
+   manual curation of 2026-12-12 (KI-33) that test covers the four authority identifier
+   columns only, ``wikidata_ID``, ``aphia_ID``, ``NCBI_ID`` and ``BOLD_ID``, not
+   ``ecotaxa_ID`` (KI-35), and it also fails when a label is filled on some of its rows and
+   blank on others.)
 3. DERIVE. Otherwise build the seven ranks from the EcoTaxa lineage, then RECONCILE the
    higher ranks against the CSV: the deepest ancestor that already exists as a
    ``proposed_label`` donates its own rank and everything above it, so a genus new to this
@@ -58,7 +121,8 @@ authoritative EcoTaxa taxon id per label lives in ``tara_pacific_classes.tsv``, 
 where the importer reads it from anyway.
 
 The append is IDEMPOTENT: re-running rewrites the Tara Pacific block in place, so a second
-run leaves the CSV byte-identical.
+run leaves the CSV byte-identical. (That held while the block was this module's output. On
+the committed, curated CSV a run would not be a no-op: see STATUS at the top.)
 """
 
 import argparse
@@ -337,6 +401,13 @@ MORPH_LABELS = {
 # They are listed here — and asserted by tests/test_tara_pacific_taxonomy.py to be the ONLY
 # ones — so the divergence is a recorded decision rather than an accident of rule ordering,
 # and so a NEW one cannot slip in unremarked.
+#
+# Status 2026-12-12: a record of the draft. The team's manual curation of 2026-12-12 (KI-33)
+# revised the rows of all three, so none of these notes describes the committed block:
+# `ctenophora` was corrected to the comb jellies on every row that carries it, and
+# `Odontella sp.` now has the label `odontella_sp.` and no lineage. The tests that asserted
+# these to be the only ones were retired; tests/test_tara_pacific_taxonomy.py now pins, row
+# by row, how the committed block differs from EcoTaxa's tree.
 HOMONYM_NOTES = {
     "Odontella sp.": (
         "EcoTaxa hangs this node under `Hexapoda>Collembola>Odontella` — the springtail genus, not the "
@@ -370,6 +441,14 @@ HOMONYM_NOTES = {
 # compared `Kingdom` alone, saw 3 departures and reported them as the whole story; there are
 # 19 (docs/CODE_REVIEW.md finding 1.7). Row counts below are of the table as it stood before
 # this block was appended.
+#
+# Status 2026-12-12: a record of the draft. The tests named above were retired with the
+# team's manual curation of 2026-12-12 (KI-33), which overtook four of the seven entries
+# (`chaetocerotanae`, `bacillariophyta`/`heterokontophyta`, `sessilida`/`peritrichida`,
+# `creseidae`/`cliidae`) and introduced two differences that have no entry here; the module
+# docstring says what became of each. For the record, the 3 and the 19 above count
+# class-directory names, not rows (the 19 were 29 rows of the draft), and the "seven"
+# `chaetocerotanae` rows were in fact eight rows of the draft under six names.
 RANK_DEPARTURES = {
     ("Order", "chaetocerotanae incertae sedis", "chaetocerotanae"): (
         "EcoTaxa's order node carries the *incertae sedis* uncertainty marker inside its name. All 33 "
@@ -421,10 +500,10 @@ RANK_DEPARTURES = {
 }
 
 # A rank the frozen EcoTaxa lineage leaves blank while asserting DEEPER ones, filled by
-# hand. The master CSV has no such hole in any of its 1714 pre-existing rows, and
-# tests/test_sankey.py enforces that: a ribbon that stops must not resume, or a rank is
-# silently skipped in the published label graph. `_assert_no_rank_gaps` fails the build if a
-# hole survives, so this table can never be quietly outgrown.
+# hand. When the block was drafted the master CSV had no such hole in any of its 1714
+# pre-existing rows, and tests/test_sankey.py enforced that: a ribbon that stops must not
+# resume, or a rank is silently skipped in the published label graph. `_assert_no_rank_gaps`
+# fails the build if a hole survives, so this table can never be quietly outgrown.
 #
 # Keyed by proposed_label -> {rank: value}. One entry today:
 #
@@ -436,6 +515,11 @@ RANK_DEPARTURES = {
 #     away, and the CSV's rank columns are already a pragmatic seven-level ladder rather
 #     than a WoRMS transcription (it records `hexapoda` as a Class and the legacy diatom
 #     orders `centrales`/`pennales` the same way).
+#
+# Status 2026-12-12: a record of the draft. The team's manual curation of 2026-12-12 (KI-33)
+# blanked this `Order` again, and the committed table is no longer free of such holes: 49 of
+# its rows skip a rank, eight of them in this block (KI-36), and tests/test_sankey.py now pins
+# the ribbons that carry a hole instead of forbidding them.
 RANK_GAP_FILLS = {
     "branchiostoma lanceolatum": {"Order": "amphioxiformes"},
 }
@@ -511,6 +595,10 @@ def _existing_indexes(rows):
 
     Tara Pacific rows are excluded so a re-run reads the same pre-existing table the first
     run did — that is what makes the append idempotent rather than self-reinforcing.
+
+    Status 2026-12-12: the committed table is no longer the one the first run read. The
+    team's manual curation of 2026-12-12 (KI-33) changed 1,475 of the 1,758 rows of the
+    other sources, so a rebuild from it would not reproduce even the draft.
     """
     by_raw, by_label = {}, defaultdict(list)
     for row in rows:
@@ -646,6 +734,10 @@ def _anchor_donor(anchor, by_raw, by_label):
     ``chromista``, ``Crustacea`` to ``arthropoda``, ``Insecta`` to ``hexapoda`` — and a row
     anchored on one of them must say the same thing rather than mint a finer label beside
     the existing one.
+
+    Status 2026-12-12: those three readings are the table's as it stood when the block was
+    drafted. The team's manual curation of 2026-12-12 (KI-33) gave the same rows the finer
+    labels ``rhizaria``, ``crustacea`` and ``insecta``.
     """
     if anchor is None:
         return None
@@ -693,9 +785,16 @@ def _assert_no_rank_gaps(rows) -> None:
     """Fail the build if any row asserts a rank below one it left blank.
 
     The published label graph walks Kingdom -> Species as a ladder; a hole in the middle
-    silently skips a rank (``tests/test_sankey.py`` enforces the same invariant over the
-    committed CSV). :data:`RANK_GAP_FILLS` closes the one hole the frozen EcoTaxa lineages
-    contain — this makes a NEW one an error at build time rather than a broken ribbon.
+    silently skips a rank. :data:`RANK_GAP_FILLS` closes the one hole the frozen EcoTaxa
+    lineages contain — this makes a NEW one an error at build time rather than a broken
+    ribbon.
+
+    Status 2026-12-12: this guards what the builder builds, not the committed table. When
+    the block was drafted the committed CSV had no such hole either, and
+    ``tests/test_sankey.py`` enforced that. Since the team's manual curation of 2026-12-12
+    (KI-33) it has 49, eight of them in this block (KI-36). Rows built from the committed
+    table inherit them, so this check is also where :func:`build_rows` now stops when it is
+    fed that table.
     """
     offenders = []
     for row in rows:
@@ -769,6 +868,9 @@ def build_rows(class_map, taxa, master_rows):
             # when there is no donor — it is never minted here, because it is a legacy
             # crosswalk in a DIFFERENT id space from today's EcoTaxa taxon ids. See the
             # module docstring; the authoritative id lives in tara_pacific_classes.tsv.
+            # Status 2026-12-12: that describes the column as it was when the block was
+            # drafted. The team's manual curation of 2026-12-12 (KI-33) wrote EcoTaxa taxon
+            # ids into it on the rows it reviewed, so it now mixes two id spaces (KI-35).
             row.setdefault("ecotaxa_ID", "")
 
         rows.append(row)
@@ -805,12 +907,19 @@ def _serialize(rows) -> str:
 
 
 def append_to_master(rows, path=None) -> int:
-    """Append (or, on a re-run, replace in place) the Tara Pacific block. Idempotent.
+    """Append the Tara Pacific block or, if the CSV already has one, replace it in place.
 
-    Every line that is not a Tara Pacific row is passed through byte-for-byte, so the
-    frozen header + 1485 rows and the 229 frepj rows are untouched — the append-only
-    invariant ``tests/test_frepj_taxonomy_coverage.py::test_existing_rows_byte_frozen``
-    pins.
+    DO NOT CALL THIS ON THE COMMITTED CSV. Since the team's manual curation of 2026-12-12
+    (KI-33) the committed block is hand-curated, and this function drops every existing Tara
+    Pacific line before it writes ``rows``: the 478 curated rows would be replaced by
+    whatever was built. It is kept as the record of how the block was appended.
+
+    Every line that is not a Tara Pacific row is passed through byte-for-byte, so a call
+    leaves the rows of the other sources as they are. When the block was appended that was
+    the table's append-only invariant: the header and the first 1485 rows were frozen, pinned
+    byte for byte by ``tests/test_frepj_taxonomy_coverage.py``. The curation rewrote 1,249 of
+    those rows as well, deliberately. The table is no longer append-only, and that test now
+    pins the curated bytes.
 
     Returns:
         The number of rows written.
@@ -841,6 +950,14 @@ def append_to_master(rows, path=None) -> int:
 # comma was dropped — the shape CodeQL flags as `py/implicit-string-concatenation-in-list`.
 # Hoisting them removes the ambiguity for a reader and for the linter alike, and puts the
 # report's wording somewhere it can be edited without picking through list construction.
+#
+# Status 2026-12-12: this is the wording of the report as it was generated for the draft, and
+# it is left as written. Since the team's manual curation of 2026-12-12 (KI-33) three of the
+# paragraphs no longer describe the committed block: `_ECOTAXA_ID_NOTE` (the reviewed rows
+# now carry modern ids, KI-35), and `_B3_INTRO` and `_B4_INTRO` (the team revised rows they
+# speak of, and the tests they mention were retired). The committed report says so in a
+# status note under its title, which is written by hand and which `write_reconciliation`
+# does not emit.
 _ECOTAXA_ID_NOTE = (
     "`ecotaxa_ID` is never written here, only inherited with the rest of a donor row's IDs: that "
     "column holds a legacy crosswalk in a DIFFERENT id space from today's EcoTaxa taxon ids, so a row "
@@ -984,7 +1101,12 @@ def write_reconciliation(decisions, path=DEFAULT_RECONCILIATION_MD) -> Path:
 
 
 def main(argv=None) -> int:
-    """CLI: rebuild the Tara Pacific taxonomy block and its reconciliation report."""
+    """CLI: rebuild the Tara Pacific taxonomy block and its reconciliation report.
+
+    Kept as a record since the team's manual curation of 2026-12-12 (KI-33). Without
+    ``--dry-run`` it overwrites the hand-curated block and the report: see STATUS in the
+    module docstring before running it at all.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--classes-tsv", default=DEFAULT_CLASSES_TSV, type=Path)
     parser.add_argument("--taxa-tsv", default=DEFAULT_TAXA_TSV, type=Path)

@@ -123,7 +123,7 @@ planktonzilla/                          # repo root
 │   │   ├── templates/sankey_flow.html       # the page pz_sankey fills in
 │   │   ├── constants.py                     # shared constants
 │   │   ├── planktonzilla_taxonomy.csv       # taxonomy mapping table
-│   │   ╰── utils/                            # extract_cox.py, extract_taxon_ids.py, KNOWN_ISSUES.md, RESOLVED_ISSUES.md
+│   │   ╰── utils/                           # apply_taxonomy_curation.py, extract_*.py, KNOWN_ISSUES.md, RESOLVED_ISSUES.md
 │   ╰── utils/                           # hydra.py, resolvers.py, logger.py, rich_utils.py
 ├── scripts/                            # train.sh, train_clip.sh, push_dataset.sh (SLURM launchers)
 ├── notebooks/                          # exploratory analysis (metrics paper, sampling map)
@@ -178,7 +178,9 @@ the `.yaml`) as `dataset_import=`.
 
 `planktonzilla-17M` is assembled from the imported sources by mapping each source's own labels
 onto the shared taxonomy in `planktonzilla/planktonzilla_dataset/planktonzilla_taxonomy.csv`.
-One command creates or updates it (`configs/planktonzilla.yaml`):
+That table is curated by hand and, as of 2026-12-12, is ahead of the published dataset — see
+[Curating the taxonomy table](#curating-the-taxonomy-table). One command creates or updates the
+dataset (`configs/planktonzilla.yaml`):
 
 ```bash
 uv run pz_planktonzilla
@@ -316,7 +318,10 @@ Two guards worth knowing, both of which stop a run before it does any I/O:
   `concatenate_datasets` null-fills a missing column instead of raising.
 
 > The published dataset and the models trained on it are frozen artifacts. These commands are
-> reproduction tooling — changing what they emit means republishing, not patching.
+> reproduction tooling — changing what they emit means republishing, not patching. The taxonomy
+> table they read is not frozen: it is curated by hand, and since the team's manual curation of
+> 2026-12-12 (KI-33) a build or a re-sync emits taxonomy values that differ from the published
+> ones (see [Curating the taxonomy table](#curating-the-taxonomy-table)).
 
 ### Licensing and schema changes
 
@@ -372,6 +377,81 @@ whereas `pz_planktonzilla` saves to `<data_dir>/planktonzilla-17M` (where
 
 </details>
 
+### Curating the taxonomy table
+
+`planktonzilla_taxonomy.csv` is curated by hand: the project team corrects it in a spreadsheet,
+and a maintainer applies the returned sheet to the table with `pz_apply_curation`, which
+never adds, drops or reorders rows and refuses a sheet it would have to guess at. Its rules are
+stated in its
+[module docstring](planktonzilla/planktonzilla_dataset/utils/apply_taxonomy_curation.py). What
+the team's manual curation of 2026-12-12 changed is recorded as
+[KI-33](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md).
+
+```bash
+# Dry run (the default): report what the sheet would change, write nothing
+uv run pz_apply_curation ../sheet.csv
+
+# Apply it: rewrite the table in place and keep a cell-level change log
+uv run pz_apply_curation ../sheet.csv --write --changes ../changes.tsv
+```
+
+`sheet.csv` is a UTF-8 CSV export of the sheet; the `.xlsx` workbook itself is read too (with
+`openpyxl`, which is in the `dev` dependency group and is not a runtime dependency), and
+`--worksheet` picks the sheet of a workbook that has several. Keep the sheet and the change log
+outside the checkout, as above: neither belongs in the repository, and a workbook's properties
+carry the name of whoever last saved it.
+
+Besides the cells it changes, the summary of a run names each label the sheet moved all of its
+own rows away from while rows outside the sheet still carry it, with the number of those rows.
+The tool leaves them as they are, because the sheet does not say where they belong; they go
+back to the team. Note them from that run: applied again to the written table, the same sheet
+no longer reports them.
+
+The table is pinned from several sides, so applying a sheet is only the first step. What
+follows, in order (the waiver files, `AUTHORITY_VERIFICATION.md`, `KNOWN_ISSUES.md` and
+`RESOLVED_ISSUES.md` sit next to the tool):
+
+1. Refresh the authority snapshot with `uv run pz_verify_taxonomy --refresh-snapshot` (network:
+   WoRMS, NCBI, Wikidata) and regenerate the findings with `uv run pz_verify_taxonomy --report`.
+   Adjudicate the new ERROR findings in `AUTHORITY_WAIVERS.json` and delete the waivers that no
+   longer match a finding; `AUTHORITY_VERIFICATION.md` describes the procedure and holds the
+   report. `--report` rewrites the findings file only: the per-dataset table, the figure, the
+   report itself, the pinned inventory test and the two dates of the waiver file are updated
+   by hand, as the section "Re-running" of `AUTHORITY_VERIFICATION.md` lists.
+2. Run `uv run pz_verify_labels --all` and adjudicate its findings the same way in
+   `LABEL_CONSISTENCY_WAIVERS.json`.
+3. Re-measure the numbers that the tests pin on the table, that `KNOWN_ISSUES.md` records and
+   that the Sankey section below quotes. Record the curation in `KNOWN_ISSUES.md`, as KI-33
+   records the one of 2026-12-12 and KI-34 the rows it left on labels its sheet abandoned, and
+   move the entries it resolves to `RESOLVED_ISSUES.md`. Then run the test suite.
+4. Separately, and only by a deliberate decision of the maintainers, re-sync the published
+   dataset: `uv run pz_planktonzilla base=hub sources=[]`, pushed to a new `push_revision` as
+   described under [Licensing and schema changes](#licensing-and-schema-changes). Then regenerate
+   the Sankey counts with
+   `uv run pz_sankey --dataset-repo project-oceania/planktonzilla-17M --save-samples samples.json`,
+   which scans the Hub repository's default branch and so returns curated labels only once that
+   branch serves the re-synced data.
+
+**The published dataset keeps the pre-curation taxonomy until a build that took its taxonomy
+from the curated table is pushed to the Hub.** For the curation of 2026-12-12, no such build has
+been pushed.
+
+Step 4 is not the only command that re-syncs. A `pz_planktonzilla` run with a `base` re-reads
+the taxonomy of every row it carries over, because `sync_taxonomy` defaults to `true`, and the
+rows it rebuilds always take the current table. A run that only lands a pending source
+(`base=hub sources=[...]`) therefore brings the curation to all fifteen published sources as
+well, and pushing it (`push_to_hub=true`; the default is `false`) publishes it. With
+`sync_taxonomy=false`, the same run mixes the two tables instead: the rebuilt source takes the
+curated values while the carried rows keep the published ones, so one `proposed_label` can end
+up under two class names. Nothing in the build records or checks which table it used
+([KI-33](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md)).
+
+The same holds for FREPJ-Z, published on its own as `project-oceania/planktonzilla-frepj` and
+built from the table before the curation, which changed 189 of its 229 rows. Checked against the
+curated table, that build fails the VAL-02 hard gate of `frepj_validate.py` (Overlap & Fidelity:
+58 of 229 classes consistent), while a build from the curated table passes it. FREPJ-Z has to be
+rebuilt from the curated table and validated again before it enters the composite with v1.2.
+
 ### Explore the label space (Sankey)
 
 `pz_sankey` writes one self-contained HTML file — no server, no CDN, no build step — that
@@ -384,7 +464,10 @@ Source dataset → root_class → Domain → Kingdom → Phylum → Class → Or
 
 Rows whose `root_class` is not `living` have no lineage, so their `proposed_label` sits at the
 **Domain** column and the ribbon ends there. Living ribbons also stop at the deepest rank the
-taxonomy actually fills, so nothing drains into a fictitious "blank" node.
+taxonomy actually fills, so nothing drains into a fictitious "blank" node. Where a row leaves a
+rank blank *above* a filled one — as of 2026-12-12 the taxonomy table has such rows, see
+[KI-36](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md) — the ribbon skips that column
+and continues at the next filled rank.
 
 ```bash
 # Defaults: bundled taxonomy CSV + ./samples.json if present
@@ -405,6 +488,21 @@ uv run pz_sankey --dataset-name org/plankton-9K --dataset-version v1.2
 # Fully offline: no font/logo fetch and no Hub lookup
 uv run pz_sankey --no-assets
 ```
+
+The `samples.json` committed at the repository root is a scan of the published dataset, so its
+counts are keyed by the labels that dataset carries: those of the taxonomy before the team's
+manual curation of 2026-12-12
+([KI-33](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md)). Run against the curated
+table, the default command therefore skips 76 of the file's 1,135 count entries (302,182 of
+17,404,047 images, 1.74%) with a warning, because no row has their `proposed_label` and
+`root_class` any more, and the images of a class the curation relabelled are not counted under
+its new label. Another 61 entries (272,638 images, 1.57%) are still drawn, but under their
+pre-curation label and with the lineage that label has in another dataset, because no row of
+their own dataset has that label and `root_class` any more. That lasts until the
+published dataset is re-synced (see
+[Curating the taxonomy table](#curating-the-taxonomy-table)) and the counts are regenerated from
+it with the rescan command above; in the meantime `--no-samples` draws the curated mapping on
+its own.
 
 The page names the dataset it describes, links it back to the Hub, and stamps its own
 provenance — dataset version, revision and the UTC build time — so a downloaded copy still says

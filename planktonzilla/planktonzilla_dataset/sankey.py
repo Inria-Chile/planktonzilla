@@ -112,7 +112,10 @@ DOMAIN_BY_KINGDOM: dict[str, str] = {
 DOMAIN_ALIASES = {"eukaryota": "Eukaryota", "bacteria": "Bacteria", "archaea": "Archaea"}
 UNCLASSIFIED = "(unclassified)"
 
-ABSENT = -1  # path slot for "this ribbon has no value at this column and ends before it"
+# Path slot for "this ribbon has no value at this column". Usually the ribbon ends before the column; since the
+# team's manual curation of 2026-12-12 some rows also leave a rank blank above a filled one (KI-36 in
+# utils/KNOWN_ISSUES.md), and their ribbons carry ABSENT in the middle. The page links a ribbon's filled slots only.
+ABSENT = -1
 
 
 def _disp(value: str) -> str:
@@ -186,8 +189,9 @@ def build_ribbons(rows: list[dict], counts: Counter) -> dict:
     Every ribbon is one path across the ten columns plus two weights — ``img`` (dataset
     images, from ``counts``) and ``map`` (how many raw source labels the taxonomy routes
     through that path). Both are carried so the page can re-size the diagram without a
-    rebuild. Paths are emitted as per-column vocabulary indices, with ``ABSENT`` marking the
-    point where a ribbon stops.
+    rebuild. Paths are emitted as per-column vocabulary indices, with ``ABSENT`` marking a
+    column where a ribbon has no value: the columns after the point where it stops, or a
+    rank its row leaves blank above a filled one (KI-36), which the page bridges with one link.
 
     ``counts`` is keyed ``(dataset, proposed_label_lower, root_class)`` — exactly what
     ``load_sample_counts`` and ``scan_dataset`` produce.

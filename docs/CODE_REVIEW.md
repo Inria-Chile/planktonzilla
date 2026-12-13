@@ -11,6 +11,16 @@ fixed on `claude/code-review-l4k0db`; findings whose status changed carry an inl
 for what that does and does not affect. Short version: it adds taxonomy verification tooling, changes no
 data, and closes none of the findings.
 
+> **Update 2026-12-12 — the taxonomy table has since been curated by hand.** The team's manual curation
+> of 2026-12-12 (KI-33 in `planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md`) rewrote 5,545 cells
+> on 1,953 of the table's 2,358 rows. Every sentence below that calls `planktonzilla_taxonomy.csv`
+> byte-identical, frozen or append-only describes the table before that date, and the figures quoted for
+> `e4ebdd4` (2,331 authority findings with 59 ERROR; 20 `Raw_Labels` disagreements) are those of that
+> commit: on the curated table they are 1,530 with 18 ERROR, and 7. The text is left as written. Findings
+> **1.1**, **1.6** and **1.7** carry a dated note saying what changed for them. The published dataset and
+> the released models were not touched: both keep the pre-curation taxonomy, the dataset until a
+> build that took its taxonomy from the curated table is pushed to the Hub (KI-33).
+
 132 raw findings → 123 after dedup → **49 refuted outright**, 51 confirmed unanimously, 28 contested.
 A completeness sweep added 10 new candidates, 5 of which survived. **79 findings reported below.**
 
@@ -62,6 +72,12 @@ So, of the ten Tier 1 findings: **4 closed** (1.4, 1.7, 1.8, 1.10), **1 re-diagn
 purpose** (1.5), **5 untouched** — plus contested #72 closed alongside them. The closed ones are those that made a
 *training run* measure something other than what it claimed; nothing here has yet been done about the CSV
 corruption, the data-directory deletion, or the published mislabels.
+
+> **Update 2026-12-12.** The team's manual curation of 2026-12-12 (KI-33) corrected both mislabels of 1.6
+> in the repository table, so that finding is now *corrected in the table, still published*: the dataset
+> on the Hub carries them until it is rebuilt or re-synced. 1.1 is unchanged in the code and costs more
+> than it did, because the rows it would destroy are now hand-curated. The tests behind the 1.7 row were
+> replaced, since the block they guarded is no longer the builder's output. Each finding has the details.
 
 These commits also fixed five defects this review **did not find** — see
 [What the review missed](#what-the-review-missed).
@@ -171,6 +187,22 @@ fix: compare all seven rank columns, not `Kingdom`.
 I reproduced each of these myself against the working tree. These are not model claims.
 
 ### 1.1 `build_frepj_taxonomy.write_csv` destroys 644 taxonomy rows on a no-op re-run
+
+> **STILL OPEN — and since 2026-12-12 it would destroy hand-curated rows.** The code is unchanged. What
+> changed is the table it runs on: the team's manual curation of 2026-12-12 (KI-33) revised 515 of the 644
+> rows that follow the frepj block (37 of the 44 `daplankton` rows, 478 of the 600 Tara Pacific rows) and
+> 189 of the 229 frepj rows themselves. A re-run would drop the first group and rebuild the second from
+> the builder's own rules, with the identifier cells blank (finding #22, below; 223 frepj rows carry an
+> identifier today). None of that can be regenerated from the repository: the team's sheet is not
+> committed, so the corrections exist there only in the committed table. The builder is kept as the record
+> of how the block was first drafted and must not be run against the committed CSV; `pz_apply_curation` is
+> the supported way to write to the table. Nothing in the code enforces that yet; only the docstrings say
+> so. Since 2026-12-12 a status note at the top of `build_frepj_taxonomy.py` and the docstring of
+> `write_csv` warn against a run on the committed CSV, and the "byte-identical" sentence quoted below is in
+> the past tense. That quotation, the lines of `build_frepj_taxonomy.py` cited below (`write_csv` now
+> starts at line 502, the ID cells of `as_csv_row` are at lines 399-402) and "documents as safe/idempotent"
+> in item 1 of [Suggested order of work](#suggested-order-of-work) describe the file as it was; a run still
+> logs "(idempotent, append-only)".
 
 `planktonzilla/planktonzilla_dataset/utils/build_frepj_taxonomy.py:434-454`
 
@@ -370,6 +402,16 @@ gave that interval as `[0.64, 1.0]`; that was wrong, and the same wrong figure r
 > `proposed_label`, so it cannot see this class of defect; grouping by `Raw_Labels` instead surfaces
 > **16 rank-inflation cases**, these two among them. See
 > [Changes on `main`](#changes-on-main-since-the-review).
+>
+> **Update 2026-12-12 — corrected in the repository table; still published.** The team's manual curation
+> of 2026-12-12 (KI-33) repaired both rows of the table below, in `zooscan` and in the Tara Pacific
+> blocks: all eight `Harpacticoida` rows now carry the order `harpacticoida` (aphia 1102) and all four
+> `Creseidae` rows the family `creseidae` (aphia 411905). Of the 20 `Raw_Labels` disagreements, 16 are
+> gone, among them all five that `pz_verify_labels` reports as `lineage_contradiction`; 7 stand, 3 of them
+> new (KI-31). The dataset on the Hub still carries both mislabels until it is rebuilt or re-synced from
+> the curated table. The engine behaviour described below is unchanged, but it no longer decides what is
+> committed: the Tara Pacific block is hand-curated, and the builder is kept as a record that must not be
+> re-run against the committed CSV (see the status note at the top of `build_tara_pacific_taxonomy.py`).
 
 `planktonzilla/planktonzilla_dataset/utils/build_tara_pacific_taxonomy.py:455`
 
@@ -414,8 +456,20 @@ dir's own EcoTaxa rank, and route ambiguous keys into the reconciliation report 
 > The gap is demonstrated, not argued: a one-letter typo in a donor row's `Genus` leaves the
 > `Kingdom`-only predicate reporting exactly `HOMONYM_NOTES` and passing, while the widened guard names
 > the row and the rank.
+>
+> **Update 2026-12-12.** The widened guard compared the rows the builder builds with EcoTaxa's lineage,
+> which described the committed block only while the block was the builder's output. Since the team's
+> manual curation of 2026-12-12 (KI-33) the block is hand-curated, so the three tests behind the guard
+> were retired. Their successor,
+> `test_the_curated_block_differs_from_the_ecotaxa_lineage_exactly_as_pinned` in
+> `tests/test_tara_pacific_taxonomy.py`, compares every rank cell of every committed row with EcoTaxa's
+> lineage and pins the result row by row: 33 of the 600 rows differ. It also pins which of the builder's
+> records still describe a committed row: 3 of the 7 `RANK_DEPARTURES` entries, and of the three
+> `HOMONYM_NOTES` class dirs only `Odontella sp.` still differs from EcoTaxa's lineage. The
+> "19 departures", the "3 rows" and the "16 rows" above count class-directory names (29, 4 and 25
+> rows of the draft), and the "seven `chaetocerotanae` rows" were eight rows under six names.
 
-`tests/test_tara_pacific_taxonomy.py:270`
+`tests/test_tara_pacific_taxonomy.py:270` (as reviewed; see the update above)
 
 `test_only_the_documented_row_departs_from_the_ecotaxa_lineage` predicates on `derived["Kingdom"] !=
 row["Kingdom"]` alone. A departure at Phylum, Class, Order, Family or Genus is invisible to it. Comparing
