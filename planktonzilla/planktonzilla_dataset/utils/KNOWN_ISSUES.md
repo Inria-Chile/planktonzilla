@@ -1574,8 +1574,11 @@ manual fallback, and the pre-flight reports the failure before a build starts.
   package, whose sha256 matched the API's, and built 20 classes / 22,753 images.*
 - *daplankton's authorization returned a link whose `HEAD` answers 200 for `…_vvb4w3j9.zip`.*
 
-*The project's own User-Agent was not tried from that client. A custom User-Agent of the same shape
-(a name, a version and a `+https://` contact URL) was served normally.*
+*The project's own User-Agent went out from that client only on three read-only GETs (app config,
+Metax session, and a package-status lookup for a test id), and Fairdata answered all three normally:
+200, 200, and a 404 for the unknown id, not the 403 of a refused client. Everything else above used a
+neutral User-Agent of the same shape (a name, a version and a `+https://` contact URL), which was
+served normally.*
 
 **Frozen-output risk: none.** The same packages, checked by sha256.
 
