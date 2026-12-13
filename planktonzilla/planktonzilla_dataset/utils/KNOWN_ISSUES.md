@@ -1537,8 +1537,17 @@ prefix: about 256 tries, a fraction of a second.
 
 The resolver now does all of this itself, so no manual download is needed. `solve_fairdata_challenge`
 is a port of the solver in Etsin's front-end bundle; the tests check it against reference solutions
-computed with Node's WebCrypto. Every request honours `Retry-After` as the page does, and each one
-carries the importer's `http_user_agent`, the probe's included.
+computed with Node's WebCrypto. It refuses a challenge so costly that one try could outrun its time
+limit, a ceiling the page does not have. The resolver's requests honour `Retry-After` as the page
+does: three attempts in all, each wait 1.5 times the last, and no wait over two minutes. A POST
+retried that way is a new attempt, with Etsin's token read again and a new challenge solved, because
+the one it carried may already be spent. Every request carries the importer's `http_user_agent`, the
+probe's included.
+
+The probe (`check_downloads`) runs the three GETs of the flow: app config, Metax session and package
+status. It honours `Retry-After` the same way. It never sends the POSTs, so it cannot show that a
+challenge will be solvable or an authorization granted. `_fetch_single_use` downloads the
+single-use link once and does not retry.
 
 **A second bug, found on the way.** `_find_ready_package` searched the response's `partial` list,
 which holds packages of *subsets* of a dataset, before the whole-dataset package. Since its

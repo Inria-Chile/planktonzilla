@@ -530,7 +530,11 @@ class _FakeFairdata:
 
     It refuses what the live service refused — an Etsin POST without both CSRF tokens or
     the Referer, a challenge that was not issued here or is used twice, a solution that
-    does not verify — so a passing resolver test is evidence the real flow would pass.
+    does not verify — so a passing resolver test is evidence the real flow would pass as
+    far as those checks go. It does NOT model cookies: being handed to the resolver as its
+    session, it stands for one session by construction, and
+    test_fairdata_runs_the_whole_flow_in_one_session_it_closes checks the resolver makes
+    exactly one of its own when given none.
 
     Args:
         statuses: Bodies for successive ``GET /requests`` (``{}`` once exhausted).
@@ -538,15 +542,23 @@ class _FakeFairdata:
         fail_post: Answer the Etsin POSTs with a 500 once they pass every check.
         flags: Etsin's FLAGS; challenges are required unless they say otherwise.
         too_new: How many challenge requests to refuse as Metax does a fresh session.
+        retry_after: The Retry-After those refusals name, in seconds.
+        busy: How many Etsin POSTs to refuse with a 429 and a Retry-After of 2 AFTER
+            spending their challenge — whether the service spends it before refusing is not
+            known, and this is the case in which a resent challenge cannot succeed.
         challenge: Make each issued challenge with this instead of ``_cheap_challenge``.
     """
 
-    def __init__(self, statuses, authorize=None, fail_post=False, flags=None, too_new=0, challenge=None):
+    def __init__(
+        self, statuses, authorize=None, fail_post=False, flags=None, too_new=0, retry_after="5", busy=0, challenge=None
+    ):
         self._statuses = list(statuses)
         self._authorize = authorize if authorize is not None else LIVE_AUTHORIZE_RESPONSE
         self._fail_post = fail_post
         self._flags = {"DOWNLOAD_CHALLENGES": True} if flags is None else flags
         self._too_new = too_new
+        self._retry_after = retry_after
+        self._busy = busy
         self._make_challenge = challenge or _cheap_challenge
         self.issued = []
         self.redeemed = []
@@ -583,7 +595,7 @@ class _FakeFairdata:
                     {"detail": "Session too new, try again later"},
                     ok=False,
                     status_code=403,
-                    headers={"Retry-After": "5"},
+                    headers={"Retry-After": self._retry_after},
                 )
             self.issued.append(self._make_challenge(len(self.issued)))
             return _FakeResponse(self.issued[-1])
@@ -596,6 +608,9 @@ class _FakeFairdata:
             refusal = self._redeem((json or {}).get("challenge"))
             if refusal:
                 return _FakeResponse({"error": refusal}, ok=False, status_code=400)
+        if self._busy > 0:
+            self._busy -= 1
+            return _FakeResponse({"error": "Too many requests"}, ok=False, status_code=429, headers={"Retry-After": "2"})
         if self._fail_post:
             return _FakeResponse({}, ok=False, status_code=500)
         if url == f"{_DEFAULT_BASE}/authorize":
@@ -750,8 +765,8 @@ def test_fairdata_stops_retrying_after_three_attempts():
     assert waits == [5.0, 7.5]
 
 
-def test_retry_after_is_read_as_seconds_or_a_date_and_capped():
-    """Both forms HTTP allows are honoured; nonsense is ignored; one wait is bounded."""
+def test_retry_after_is_read_as_seconds_or_a_date():
+    """Both forms HTTP allows are honoured; nonsense is ignored; nothing is negative."""
     from datetime import datetime, timedelta, timezone
     from email.utils import format_datetime
 
@@ -761,10 +776,105 @@ def test_retry_after_is_read_as_seconds_or_a_date_and_capped():
     assert wait("5") == 5.0
     in_a_minute = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
     assert 55 <= wait(in_a_minute) <= 60
+    an_hour_ago = format_datetime(datetime.now(timezone.utc) - timedelta(hours=1), usegmt=True)
+    assert wait(an_hour_ago) == 0.0
     assert wait("soon") is None
     assert wait("nan") is None, "a NaN would make time.sleep raise"
-    assert wait("86400") == di._FAIRDATA_MAX_RETRY_AFTER
     assert di._retry_after_seconds(_FakeResponse({}, ok=False, status_code=503)) is None
+
+
+def test_fairdata_caps_every_wait_not_only_the_one_it_was_asked_for():
+    """The cap applies to what is actually slept, AFTER the 1.5x: no wait exceeds it."""
+    api = _FakeFairdata(statuses=[LIVE_REQUESTS_RESPONSE], too_new=99, retry_after="100")
+    waits = []
+
+    with pytest.raises(di.FairdataResolutionError, match="Session too new"):
+        di.resolve_fairdata_download_url("pid-cap", session=api, sleep=waits.append)
+
+    assert waits == [100.0, di._FAIRDATA_MAX_RETRY_AFTER], "150 s capped to the ceiling"
+
+    absurd = _FakeFairdata(statuses=[LIVE_REQUESTS_RESPONSE], too_new=99, retry_after="86400")
+    waits.clear()
+    with pytest.raises(di.FairdataResolutionError):
+        di.resolve_fairdata_download_url("pid-cap", session=absurd, sleep=waits.append)
+    assert waits == [di._FAIRDATA_MAX_RETRY_AFTER] * 2
+
+
+def test_fairdata_retries_a_refused_post_with_a_fresh_challenge():
+    """An Etsin POST refused with a Retry-After is retried as a NEW attempt, not a resend.
+
+    A challenge is single-use, and whether the service spends it before refusing is not
+    known, so the retry re-reads Etsin's token and solves a new one. _FakeFairdata spends
+    it before refusing — the case in which a resend must fail, and resending is what the
+    resolver used to do.
+    """
+    api = _FakeFairdata(statuses=[LIVE_REQUESTS_RESPONSE], busy=1)
+    waits = []
+
+    url = di.resolve_fairdata_download_url("pid-busy", session=api, sleep=waits.append)
+
+    assert url == LIVE_AUTHORIZE_RESPONSE["url"]
+    assert waits == [2.0]
+    sent = [body["challenge"]["challenge"] for posted, body, _ in api.etsin_posts() if posted.endswith("/authorize")]
+    assert len(sent) == 2 and sent[0] != sent[1], "the retry carried a challenge of its own"
+    assert api.redeemed == api.issued, "each challenge was sent exactly once"
+    config_reads = [got for got, *_ in api.gets if got.endswith("/api/app_config")]
+    assert len(config_reads) == 3, "once at the start, then once per POST attempt"
+
+
+def test_fairdata_runs_the_whole_flow_in_one_session_it_closes(monkeypatch):
+    """Given no session, the resolver makes ONE, sends every request through it, closes it.
+
+    A challenge is bound to the cookie session it was issued to, so a flow split over two
+    sessions — or sent through bare ``requests.get``, which keeps no cookies — would have
+    its POSTs refused. ``requests.Session`` is replaced by a recording fake; cookies
+    themselves are requests' business, not modelled here. Any request that escapes the
+    fake fails the test at requests' transport layer instead of reaching the network.
+    """
+    import requests as _requests
+
+    def _escaped(*args, **kwargs):
+        raise AssertionError("a request escaped the session: it would have reached the network")
+
+    monkeypatch.setattr(_requests.adapters.HTTPAdapter, "send", _escaped)
+
+    script = {"statuses": [{}, LIVE_REQUESTS_RESPONSE]}
+    made = []
+
+    class _Session(_FakeFairdata):
+        def __init__(self):
+            super().__init__(**script)
+            self.closed = False
+            made.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(di.requests, "Session", _Session)
+
+    assert di.resolve_fairdata_download_url("pid-s", sleep=lambda s: None) == LIVE_AUTHORIZE_RESPONSE["url"]
+
+    (session,) = made
+    hosts = {got.split("/")[2] for got, *_ in session.gets + session.posts}
+    assert hosts == {"etsin.fairdata.fi", "metax.fairdata.fi"}, "both hosts, one session"
+    assert len(session.etsin_posts()) == 2 and session.closed
+
+    script["fail_post"] = True
+    with pytest.raises(di.FairdataResolutionError):
+        di.resolve_fairdata_download_url("pid-s", sleep=lambda s: None)
+    assert made[-1].closed, "closed on failure too"
+
+    script["fail_post"] = False
+    mine = _Session()
+    di.resolve_fairdata_download_url("pid-s", session=mine, sleep=lambda s: None)
+    assert len(made) == 3 and not mine.closed, "a session passed in is the caller's to close"
+
+
+def test_fairdata_package_without_a_status_is_not_ready():
+    """Silence is not success: authorizing a package still being built downloads a partial file."""
+    assert di._find_ready_package({"package": "x.zip"}) is None
+    assert di._find_ready_package({"packages": [{"package": "x.zip", "status": None}]}) is None
+    assert di._find_ready_package({"package": "x.zip", "status": "success"}) == "x.zip"
 
 
 def test_fairdata_skips_the_challenge_when_the_service_turns_it_off():
@@ -946,6 +1056,44 @@ def test_solve_fairdata_challenge_refuses_what_the_page_refuses(change, complain
 
     with pytest.raises(ValueError, match=complaint):
         di.solve_fairdata_challenge({"parameters": parameters})
+
+
+@pytest.mark.parametrize(
+    ("change", "complaint"),
+    [
+        ({"cost": 2**31}, "cost"),  # hashlib would raise OverflowError, escaping the resolver's error handling
+        ({"cost": di._FAIRDATA_MAX_ITERATIONS_PER_TRY + 1}, "a try"),
+        ({"cost": di._FAIRDATA_MAX_ITERATIONS_PER_TRY // 2 + 1, "keyLength": 64}, "a try"),  # 2 SHA-256 blocks
+        ({"keyLength": 2**31}, "keyLength"),
+        ({"keyLength": di._FAIRDATA_MAX_KEY_LENGTH + 1}, "keyLength"),
+    ],
+)
+def test_solve_fairdata_challenge_refuses_a_challenge_too_costly_to_time_out(change, complaint):
+    """The time limit is checked between tries, so one try must not be able to outrun it.
+
+    These ceilings are the port's own, not the page's: a ValueError up front, which the
+    resolver turns into the manual fallback, instead of a single PBKDF2 call that runs for
+    minutes or an OverflowError that nothing catches.
+    """
+    parameters = {**WEBCRYPTO_VECTORS[0][0], **change}
+
+    with pytest.raises(ValueError, match=complaint):
+        di.solve_fairdata_challenge({"parameters": parameters})
+
+
+def test_solve_fairdata_challenge_ceilings_are_inclusive(monkeypatch):
+    """The longest key and the costliest single try allowed are solved, not refused.
+
+    The iteration ceiling is lowered for the test: one try at the real one takes seconds.
+    """
+    monkeypatch.setattr(di, "_FAIRDATA_MAX_ITERATIONS_PER_TRY", 64)
+    parameters = {**WEBCRYPTO_VECTORS[0][0], "keyPrefix": "0"}
+
+    assert di.solve_fairdata_challenge({"parameters": {**parameters, "cost": 64}})["counter"] >= 0
+    with pytest.raises(ValueError, match="a try"):
+        di.solve_fairdata_challenge({"parameters": {**parameters, "cost": 65}})
+    longest = {**parameters, "cost": 1, "keyLength": di._FAIRDATA_MAX_KEY_LENGTH}  # 32 SHA-256 blocks a try
+    assert len(di.solve_fairdata_challenge({"parameters": longest})["derivedKey"]) == 2 * di._FAIRDATA_MAX_KEY_LENGTH
 
 
 def test_solve_fairdata_challenge_needs_its_parameters():
@@ -1250,6 +1398,44 @@ class _FakeHTTP:
         raise AssertionError("a pre-flight must never POST")
 
 
+# Etsin's app config as the probe tests serve it: the 2026-12-13 shape, Metax on a test host.
+_PROBE_APP_CONFIG = {
+    "ETSIN_CSRF_TOKEN": "etsin-token",
+    "FLAGS": {"DOWNLOAD_CHALLENGES": True},
+    "METAX_V3_DOMAIN_NAME": "metax.invalid",
+    "METAX_V3_PORT": 443,
+}
+
+
+class _FakeFairdataHTTP(_FakeHTTP):
+    """_FakeHTTP answering the Fairdata probe's three GETs by URL, as the service does.
+
+    The app config and the Metax session start answer as they did on 2026-12-13 unless
+    told otherwise; ``requests`` is the answer to ``GET {api_base}/requests``. An answer
+    given as a list is served in turn, its last one repeated. POST still raises.
+    """
+
+    def __init__(self, requests, app_config=None, auth_user=None):
+        super().__init__()
+        self._routes = {
+            "/api/app_config": app_config or _FakeHTTPResponse(payload=_PROBE_APP_CONFIG),
+            "/v3/auth/user": auth_user or _FakeHTTPResponse(payload={"metax_csrf_token": "metax-token"}),
+            "/requests": requests,
+        }
+
+    def get(self, url, headers=None, params=None, stream=None, allow_redirects=None, timeout=None):
+        self.gets.append((url, headers, params, allow_redirects))
+        for suffix, answer in self._routes.items():
+            if url.endswith(suffix):
+                if isinstance(answer, list):
+                    answer = answer.pop(0) if len(answer) > 1 else answer[0]
+                return self._answer(answer)
+        return _FakeHTTPResponse(status_code=404)
+
+    def urls(self):
+        return [url for url, *_ in self.gets]
+
+
 def test_download_targets_normalises_a_bare_string_and_a_list(tmp_path):
     """15 of the 17 sources declare download_uris as a string; whoi declares nine.
 
@@ -1476,21 +1662,27 @@ def test_probe_local_file_catches_a_truncated_archive(tmp_path):
 
 
 def test_probe_fairdata_reports_a_ready_package_without_asking_for_one(tmp_path):
-    """Only the read-only step of the resolver's flow runs: GET, never POST.
+    """Only the read-only half of the resolver's flow runs: its three GETs, never a POST.
 
-    The POST asks Fairdata to build a package — a side effect on someone else's
-    infrastructure that can occupy it for minutes. _FakeHTTP.post raises if reached.
+    The POSTs ask Fairdata to build a package or to issue single-use tokens — side effects
+    on someone else's infrastructure. _FakeHTTP.post raises if reached.
     """
-    session = _FakeHTTP(get=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE))
+    session = _FakeFairdataHTTP(requests=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE))
 
-    result = di.probe_fairdata_package("pid-1", api_base="https://api.invalid", session=session, user_agent="probe/1.0")
+    result = di.probe_fairdata_package(
+        "pid-1", api_base="https://api.invalid/api/v3/download", session=session, user_agent="probe/1.0"
+    )
 
     assert result.ok
     assert result.size == LIVE_REQUESTS_RESPONSE["size"]
     assert LIVE_REQUESTS_RESPONSE["package"] in result.detail, "the whole package, never the partial one"
-    assert session.gets[0][0] == "https://api.invalid/requests"
-    assert session.gets[0][1] == {"User-Agent": "probe/1.0"}
-    assert session.gets[0][2] == {"cr_id": "pid-1"}
+    assert session.urls() == [
+        "https://api.invalid/api/app_config",
+        "https://metax.invalid/v3/auth/user",
+        "https://api.invalid/api/v3/download/requests",
+    ], "the resolver's own GETs, in its order, the Metax host taken from the app config"
+    assert all(headers == {"User-Agent": "probe/1.0"} for _, headers, _, _ in session.gets)
+    assert session.gets[-1][2] == {"cr_id": "pid-1"}
 
 
 def test_probe_fairdata_identifies_itself_as_the_download_does(tmp_path):
@@ -1500,13 +1692,14 @@ def test_probe_fairdata_identifies_itself_as_the_download_does(tmp_path):
     2026-12-13 that is half of why both Fairdata sources failed the pre-flight.
     """
     importer = _importer("sykezooscan2024", tmp_path)
-    session = _FakeHTTP(get=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE))
+    session = _FakeFairdataHTTP(requests=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE))
 
     (result,) = importer.probe_downloads(session=session)
 
     assert result.ok
-    assert session.gets[0][0] == f"{_DEFAULT_BASE}/requests"
-    assert session.gets[0][1]["User-Agent"] == importer.http_user_agent
+    assert session.urls()[0] == f"{_ETSIN}/api/app_config"
+    assert session.urls()[-1] == f"{_DEFAULT_BASE}/requests"
+    assert {headers["User-Agent"] for _, headers, _, _ in session.gets} == {importer.http_user_agent}
 
 
 def test_probe_fairdata_reads_a_bare_403_as_a_refused_client(tmp_path):
@@ -1514,18 +1707,26 @@ def test_probe_fairdata_reads_a_bare_403_as_a_refused_client(tmp_path):
     result = di.probe_fairdata_package(
         "pid-8",
         api_base="https://api.invalid",
-        session=_FakeHTTP(get=_FakeHTTPResponse(status_code=403)),
+        session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(status_code=403)),
         user_agent="blocked/1.0",
     )
 
     assert not result.ok
     assert "'blocked/1.0'" in result.detail and "http_user_agent" in result.detail
 
+    # A 403 that gives its reason is not a blocked client, and the reason is quoted instead.
+    explained = di.probe_fairdata_package(
+        "pid-8",
+        api_base="https://api.invalid",
+        session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(status_code=403, payload={"detail": "Dataset is private"})),
+    )
+    assert not explained.ok and '("Dataset is private")' in explained.detail and "User-Agent" not in explained.detail
+
 
 def test_probe_fairdata_treats_a_200_without_a_package_as_reachable(tmp_path):
     """No package yet is the normal state, not a failure: a real run would request one."""
     result = di.probe_fairdata_package(
-        "pid-2", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(payload={}))
+        "pid-2", api_base="https://api.invalid", session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(payload={}))
     )
 
     assert result.ok
@@ -1541,7 +1742,7 @@ def test_probe_fairdata_does_not_excuse_a_404(tmp_path):
     404 page for every path, while the Etsin proxy returned the package JSON.
     """
     result = di.probe_fairdata_package(
-        "pid-9", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(status_code=404))
+        "pid-9", api_base="https://api.invalid", session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(status_code=404))
     )
 
     assert not result.ok
@@ -1551,16 +1752,62 @@ def test_probe_fairdata_does_not_excuse_a_404(tmp_path):
 def test_probe_fairdata_reports_a_sick_service(tmp_path):
     """A 503 or a non-JSON body is a blocking failure that names the endpoint."""
     down = di.probe_fairdata_package(
-        "pid-3", api_base="https://api.invalid", session=_FakeHTTP(get=_FakeHTTPResponse(status_code=503))
+        "pid-3", api_base="https://api.invalid", session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(status_code=503))
     )
     assert not down.ok and "503" in down.detail
 
     garbled = di.probe_fairdata_package(
         "pid-4",
         api_base="https://api.invalid",
-        session=_FakeHTTP(get=_FakeHTTPResponse(payload=ValueError("not json"))),
+        session=_FakeFairdataHTTP(requests=_FakeHTTPResponse(payload=ValueError("not json"))),
     )
     assert not garbled.ok and "non-JSON" in garbled.detail
+
+
+def test_probe_fairdata_checks_the_handshake_a_real_run_depends_on(tmp_path):
+    """The app config and the Metax session come first in a real run; if either is not
+    what the resolver expects, it stops there, so the probe must report it."""
+
+    def probe(**answers):
+        session = _FakeFairdataHTTP(requests=_FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE), **answers)
+        return di.probe_fairdata_package("pid-h", api_base="https://api.invalid/api/v3/download", session=session), session
+
+    no_token, session = probe(app_config=_FakeHTTPResponse(payload={"FLAGS": {}}))
+    assert not no_token.ok and "app_config" in no_token.detail and "changed" in no_token.detail
+    assert len(session.gets) == 1, "nothing after a config the resolver would refuse"
+
+    odd_host, _ = probe(app_config=_FakeHTTPResponse(payload={**_PROBE_APP_CONFIG, "METAX_V3_DOMAIN_NAME": "a/b"}))
+    assert not odd_host.ok and "Metax host" in odd_host.detail
+
+    import requests as _requests
+
+    metax_down, _ = probe(auth_user=_requests.ConnectionError("dns failure"))
+    assert not metax_down.ok and "https://metax.invalid/v3/auth/user unreachable" in metax_down.detail
+
+    no_metax_token, _ = probe(auth_user=_FakeHTTPResponse(payload={"is_authenticated": False}))
+    assert not no_metax_token.ok and "auth/user" in no_metax_token.detail and "changed" in no_metax_token.detail
+
+
+def test_probe_fairdata_waits_out_a_retry_after_as_the_resolver_does(tmp_path):
+    """A refusal naming a Retry-After is retried the resolver's way; one still refused after
+    every attempt is reported with what the service asked."""
+    busy = _FakeHTTPResponse(status_code=429, headers={"Retry-After": "3"})
+    waits = []
+
+    later = di.probe_fairdata_package(
+        "pid-r",
+        api_base="https://api.invalid",
+        session=_FakeFairdataHTTP(requests=[busy, _FakeHTTPResponse(payload=LIVE_REQUESTS_RESPONSE)]),
+        sleep=waits.append,
+    )
+    assert later.ok and waits == [3.0]
+
+    waits.clear()
+    never = di.probe_fairdata_package(
+        "pid-r", api_base="https://api.invalid", session=_FakeFairdataHTTP(requests=busy), sleep=waits.append
+    )
+    assert not never.ok and waits == [3.0, 4.5]
+    assert "HTTP 429" in never.detail and "Retry-After: 3" in never.detail and "3 attempts" in never.detail
 
 
 def test_the_probe_identifies_itself_exactly_as_the_download_does(tmp_path):

@@ -375,10 +375,20 @@ FAIRDATA_CHALLENGE_ALGORITHMS: Final = ("PBKDF2/SHA-256", "PBKDF2/SHA-384", "PBK
 _FAIRDATA_METAX_DOMAIN: Final = "metax.fairdata.fi"
 
 # Etsin's client retries a refused request that names a Retry-After: three attempts in all,
-# each wait 1.5x the last. Mirrored, plus a ceiling on one wait, so that a confused server
-# cannot park a build for hours on a single header.
+# each wait 1.5x the last. Mirrored, plus a ceiling on every single wait (applied after the
+# 1.5x, so no wait exceeds it), so that a confused server cannot park a build for hours on
+# one header: at most two waits of two minutes per request.
 _FAIRDATA_ATTEMPTS: Final = 3
 _FAIRDATA_MAX_RETRY_AFTER: Final = 120.0
+
+# Ceilings of this port's own, not the page's. One try at a challenge costs
+# cost x ceil(keyLength / digest size) PBKDF2 iterations, and the time limit is checked
+# between tries, so a challenge past these is refused up front rather than allowed to
+# outrun that limit in a single call — or to crash it: hashlib takes neither iterations
+# nor a key length past 2**31 - 1. Ten million iterations a try is 4,000 times what
+# Fairdata asked on 2026-12-13 (2,500 iterations, a 32-byte key).
+_FAIRDATA_MAX_ITERATIONS_PER_TRY: Final = 10_000_000
+_FAIRDATA_MAX_KEY_LENGTH: Final = 1024
 
 
 def _find_ready_package(payload) -> str | None:
@@ -400,9 +410,10 @@ def _find_ready_package(payload) -> str | None:
 
     The ``complete`` and ``packages`` forms are kept because the endpoint is undocumented
     and its shape is the part most likely to move. Tolerant about SHAPE, strict about
-    MEANING: only a package whose status says it is generated is accepted, and an
-    unrecognised shape returns None so the caller raises with the manual fallback rather
-    than guessing a package name.
+    MEANING: only a package whose status says it is generated is accepted — an entry that
+    states no status is not, since authorizing a package still being built would download
+    a partial archive — and an unrecognised shape returns None so the caller raises with
+    the manual fallback rather than guessing a package name.
     """
     if not isinstance(payload, dict):
         return None
@@ -426,7 +437,7 @@ def _find_ready_package(payload) -> str | None:
         name = entry.get("package") or entry.get("filename") or entry.get("name")
         if not name:
             continue
-        status = str(entry.get("status", "SUCCESS")).upper()
+        status = str(entry.get("status") or "").upper()
         if status in ("SUCCESS", "SUCCESSFUL", "COMPLETE", "COMPLETED", "READY", "GENERATED"):
             return name
 
@@ -452,10 +463,13 @@ def solve_fairdata_challenge(challenge, *, time_limit: float = 90.0, clock=time.
     against the start of the key's hex.
 
     A port of the solver in Etsin's front-end bundle (an ALTCHA-style PBKDF2 scheme), read
-    from https://etsin.fairdata.fi on 2026-12-13, validation and answer shape included, so
-    it accepts what that page accepts and no more: any other algorithm or a malformed hex
-    field is refused rather than guessed at. At the cost Fairdata asked that day — 2,500
-    iterations and a one-byte prefix, ~256 tries expected — it takes a fraction of a second.
+    from https://etsin.fairdata.fi on 2026-12-13, validation and answer shape included:
+    any other algorithm or a malformed field is refused rather than guessed at. It is
+    stricter than the page in one respect only: a challenge so costly that a single try
+    could outrun the time limit (``_FAIRDATA_MAX_ITERATIONS_PER_TRY``,
+    ``_FAIRDATA_MAX_KEY_LENGTH``) is refused up front. At the cost Fairdata asked that
+    day — 2,500 iterations and a one-byte prefix, ~256 tries expected — it takes a
+    fraction of a second.
 
     Args:
         challenge: The challenge object, exactly as Metax returned it.
@@ -484,6 +498,15 @@ def solve_fairdata_challenge(challenge, *, time_limit: float = 90.0, clock=time.
     for name, value in (("cost", cost), ("keyLength", key_length)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    digest = algorithm.split("/", 1)[1].replace("-", "").lower()  # "PBKDF2/SHA-256" -> "sha256"
+    if key_length > _FAIRDATA_MAX_KEY_LENGTH:
+        raise ValueError(f"keyLength {key_length:,} is past this solver's ceiling of {_FAIRDATA_MAX_KEY_LENGTH:,} bytes")
+    per_try = cost * -(-key_length // hashlib.new(digest).digest_size)
+    if per_try > _FAIRDATA_MAX_ITERATIONS_PER_TRY:
+        raise ValueError(
+            f"cost {cost:,} at keyLength {key_length} means {per_try:,} PBKDF2 iterations a try, past this "
+            f"solver's ceiling of {_FAIRDATA_MAX_ITERATIONS_PER_TRY:,}"
+        )
 
     prefix = parameters.get("keyPrefix")
     if not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-fA-F]+", prefix):
@@ -498,7 +521,6 @@ def solve_fairdata_challenge(challenge, *, time_limit: float = 90.0, clock=time.
         return bytes.fromhex(value)
 
     nonce, salt = _hex_bytes("nonce"), _hex_bytes("salt")
-    digest = algorithm.split("/", 1)[1].replace("-", "").lower()  # "PBKDF2/SHA-256" -> "sha256"
     prefix = prefix.lower()
     prefix_bytes = bytes.fromhex(prefix) if len(prefix) % 2 == 0 else None
 
@@ -520,10 +542,10 @@ def solve_fairdata_challenge(challenge, *, time_limit: float = 90.0, clock=time.
 
 
 def _retry_after_seconds(response) -> float | None:
-    """How long a refused response asks the client to wait, or None if it does not ask.
+    """How many seconds a refused response asks the client to wait, or None if it does not ask.
 
     ``Retry-After`` is either seconds or an HTTP date; both are honoured, as Etsin's client
-    honours them. The wait is capped at ``_FAIRDATA_MAX_RETRY_AFTER``.
+    honours them. Never negative; :func:`_fairdata_retrying` caps what it actually waits.
     """
     value = (getattr(response, "headers", None) or {}).get("Retry-After")
     if value is None:
@@ -537,7 +559,46 @@ def _retry_after_seconds(response) -> float | None:
             return None
     if math.isnan(seconds):
         return None
-    return min(max(seconds, 0.0), _FAIRDATA_MAX_RETRY_AFTER)
+    return max(seconds, 0.0)
+
+
+def _fairdata_retrying(attempt, sleep):
+    """Make a request, retrying it on a Retry-After the way Etsin's client does.
+
+    ``attempt`` makes ONE request and returns its response. A refused response that names
+    a Retry-After is retried after that wait times 1.5 per retry already made, three
+    attempts in all, each wait capped at ``_FAIRDATA_MAX_RETRY_AFTER``. Returns the last
+    response, refused or not: the caller decides what a refusal means.
+
+    Each retry calls ``attempt`` again rather than resending what the last one sent, so an
+    attempt that carries something single-use (a solved challenge) can build it afresh.
+    """
+    for retries_made in range(_FAIRDATA_ATTEMPTS):
+        response = attempt()
+        wait = None if response.ok else _retry_after_seconds(response)
+        if wait is None or retries_made == _FAIRDATA_ATTEMPTS - 1:
+            break
+        sleep(min(wait * 1.5**retries_made, _FAIRDATA_MAX_RETRY_AFTER))
+    return response
+
+
+def _fairdata_metax_origin(config) -> str | None:
+    """Where Metax lives, from Etsin's app config; None if that config is not the one expected.
+
+    Expected means: a dict carrying ``ETSIN_CSRF_TOKEN``, and a Metax host and port, if it
+    names them, that make a plain origin (``_FAIRDATA_METAX_DOMAIN`` when it names none).
+    """
+    if not isinstance(config, dict) or not config.get("ETSIN_CSRF_TOKEN"):
+        return None
+    domain = config.get("METAX_V3_DOMAIN_NAME") or _FAIRDATA_METAX_DOMAIN
+    port = config.get("METAX_V3_PORT")
+    if not isinstance(domain, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", domain):
+        return None
+    if port in (None, "", 443, "443"):
+        return f"https://{domain}"
+    if isinstance(port, bool) or not re.fullmatch(r"[0-9]{1,5}", str(port)):
+        return None
+    return f"https://{domain}:{port}"
 
 
 def _refusal_detail(response) -> str:
@@ -585,9 +646,10 @@ def resolve_fairdata_download_url(
       6. ``POST {api_base}/authorize``             — exchange it for a single-use URL
       7. return that URL
 
-    Each POST gets a challenge of its own (``POST {metax}/v3/download/challenges/create``,
+    Each POST attempt gets a challenge of its own (``POST {metax}/v3/download/challenges/create``,
     solved by :func:`solve_fairdata_challenge`) and an Etsin token re-read from (1), so a
-    long wait for a package cannot leave either stale.
+    long wait for a package cannot leave either stale — and a POST retried on a Retry-After
+    never resends a challenge it has already spent.
 
     What the service insists on, each learned from a refusal on 2026-12-13:
 
@@ -595,8 +657,8 @@ def resolve_fairdata_download_url(
         issued to.
       * a Metax session a few seconds old before it may have a challenge —
         ``403 "Session too new, try again later"`` with ``Retry-After: 5``. Every request
-        here honours Retry-After as Etsin's client does: wait, three attempts in all, each
-        wait 1.5x the last.
+        here honours Retry-After as Etsin's client does — three attempts in all, each wait
+        1.5x the last — with each wait capped at two minutes (:func:`_fairdata_retrying`).
       * on Etsin POSTs, ``X-CSRFToken`` (Etsin's token), ``X-Metax-CSRFToken`` (Metax's) and
         a ``Referer`` on the Etsin site — without it, ``400 "The referrer header is missing"``.
       * any User-Agent but requests' default, which the front end answers with 403.
@@ -610,6 +672,9 @@ def resolve_fairdata_download_url(
           -> {"package": "<pid>_nhungsie.zip", "status": "SUCCESS", "size": 79363785,
               "checksum": "sha256:…", "generated": "…", "initiated": "…",
               "dataset": "<pid>", "partial": [<subset packages; see _find_ready_package>]}
+        POST /requests {"cr_id": "<pid>", "challenge": {"challenge": …, "solution": …}}
+          -> the same fields, without "partial", plus "created": false when the package
+             already existed (and "status": "SUCCESS" with it)
         POST /authorize {"cr_id": "<pid>", "package": "<name>",
                          "challenge": {"challenge": <as issued>, "solution": <solved>}}
           -> {"url": "https://download.fairdata.fi:443/download?token=<jwt>"}
@@ -670,16 +735,13 @@ def resolve_fairdata_download_url(
         except ValueError as e:
             raise FairdataResolutionError(f"Fairdata {what} returned a non-JSON body for «{pid}». {manual_hint}") from e
 
+    def _send(method, url, headers=None, **kwargs):
+        """One request, once, as this run identifies itself."""
+        return getattr(client, method)(url, headers={"User-Agent": user_agent, **(headers or {})}, timeout=timeout, **kwargs)
+
     def _call(method, url, what, headers=None, **kwargs):
         """One request, as JSON, retried on a Retry-After the way Etsin's client retries it."""
-        headers = {"User-Agent": user_agent, **(headers or {})}
-        for attempt in range(1, _FAIRDATA_ATTEMPTS + 1):
-            response = getattr(client, method)(url, headers=headers, timeout=timeout, **kwargs)
-            wait = None if response.ok else _retry_after_seconds(response)
-            if wait is None or attempt == _FAIRDATA_ATTEMPTS:
-                break
-            sleep(wait * 1.5 ** (attempt - 1))
-        return _json(response, what)
+        return _json(_fairdata_retrying(lambda: _send(method, url, headers, **kwargs), sleep), what)
 
     def _changed(what):
         return FairdataResolutionError(
@@ -687,56 +749,64 @@ def resolve_fairdata_download_url(
         )
 
     def _etsin_config():
+        """Etsin's app config, and the Metax origin it names."""
         config = _call("get", f"{etsin}/api/app_config", "app config")
-        if not isinstance(config, dict) or not config.get("ETSIN_CSRF_TOKEN"):
+        metax = _fairdata_metax_origin(config)
+        if metax is None:
             raise _changed("app config")
-        return config
+        return config, metax
 
     try:
-        config = _etsin_config()
+        config, metax = _etsin_config()
         flags = config.get("FLAGS")
         # Obey the service's own switch, as its page does; when it states none, assume the
         # requirement that held on 2026-12-13.
         challenges = bool(flags.get("DOWNLOAD_CHALLENGES", True)) if isinstance(flags, dict) else True
-        metax_domain = config.get("METAX_V3_DOMAIN_NAME") or _FAIRDATA_METAX_DOMAIN
-        metax_port = config.get("METAX_V3_PORT")
-        if not isinstance(metax_domain, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", metax_domain):
-            raise _changed("app config")
-        metax = f"https://{metax_domain}" + (f":{metax_port}" if metax_port not in (None, "", 443, "443") else "")
 
         user = _call("get", f"{metax}/v3/auth/user", "session start")
         metax_token = user.get("metax_csrf_token") if isinstance(user, dict) else None
         if not metax_token:
             raise _changed("session start")
 
-        def _post(url, body, what):
-            """POST to Etsin with everything its page would send, a solved challenge included."""
-            etsin_token = _etsin_config()["ETSIN_CSRF_TOKEN"]
-            if challenges:
-                issued = _call(
-                    "post",
-                    f"{metax}/v3/download/challenges/create",
-                    "challenge",
-                    headers={"X-CSRFToken": metax_token},
-                )
-                try:
-                    solution = solve_fairdata_challenge(issued, time_limit=challenge_time_limit)
-                except (ValueError, TimeoutError) as e:
-                    raise FairdataResolutionError(
-                        f"Could not solve Fairdata's download challenge for «{pid}»: {e}. {manual_hint}"
-                    ) from e
-                body = {**body, "challenge": {"challenge": issued, "solution": solution}}
-            return _call(
+        def _solved_challenge():
+            """A fresh challenge from Metax, with its solution, as an Etsin POST carries them."""
+            issued = _call(
                 "post",
-                url,
-                what,
-                json=body,
-                headers={
-                    "X-CSRFToken": etsin_token,
-                    "X-Metax-CSRFToken": metax_token,
-                    "Referer": f"{etsin}/dataset/{pid}",
-                },
+                f"{metax}/v3/download/challenges/create",
+                "challenge",
+                headers={"X-CSRFToken": metax_token},
             )
+            try:
+                solution = solve_fairdata_challenge(issued, time_limit=challenge_time_limit)
+            except (ValueError, TimeoutError) as e:
+                raise FairdataResolutionError(
+                    f"Could not solve Fairdata's download challenge for «{pid}»: {e}. {manual_hint}"
+                ) from e
+            return {"challenge": issued, "solution": solution}
+
+        def _post(url, body, what):
+            """POST to Etsin with everything its page would send, a solved challenge included.
+
+            Each attempt starts afresh — Etsin's token re-read, a new challenge solved —
+            because a challenge is single-use and expires about five minutes after it is
+            issued: the one a refused attempt carried may already be spent.
+            """
+
+            def attempt():
+                etsin_token = _etsin_config()[0]["ETSIN_CSRF_TOKEN"]
+                payload = {**body, "challenge": _solved_challenge()} if challenges else body
+                return _send(
+                    "post",
+                    url,
+                    json=payload,
+                    headers={
+                        "X-CSRFToken": etsin_token,
+                        "X-Metax-CSRFToken": metax_token,
+                        "Referer": f"{etsin}/dataset/{pid}",
+                    },
+                )
+
+            return _json(_fairdata_retrying(attempt, sleep), what)
 
         status = _call("get", f"{api_base}/requests", "request status", params={"cr_id": pid})
         package = _find_ready_package(status)
@@ -1008,23 +1078,39 @@ def probe_local_file(path, *, kind: str = "file") -> ProbeResult:
 
 
 def probe_fairdata_package(
-    pid: str, *, api_base: str, timeout: int = 30, session=None, user_agent: Optional[str] = None
+    pid: str,
+    *,
+    api_base: str,
+    timeout: int = 30,
+    session=None,
+    user_agent: Optional[str] = None,
+    sleep=time.sleep,
 ) -> ProbeResult:
     """Check the Fairdata Download API can serve ``pid``, WITHOUT asking it to package.
 
-    Deliberately only the read-only ``GET /requests`` of
-    :func:`resolve_fairdata_download_url`'s flow, which answers without a session. The
-    POSTs — asking the service to build a package, asking Metax for a challenge — are side
-    effects on someone else's infrastructure (packaging can occupy it for minutes on a
-    dataset this size), so a pre-flight must not trigger them.
+    Runs the read-only half of :func:`resolve_fairdata_download_url`'s flow, the three
+    GETs that come before anything is asked of the service, and stops there:
+
+      1. ``GET {etsin}/api/app_config``           — Etsin's CSRF token, and where Metax lives
+      2. ``GET {metax}/v3/auth/user``             — Metax's CSRF token
+      3. ``GET {api_base}/requests?cr_id=<pid>``  — whether a package is ready
+
+    The POSTs are NOT exercised — a challenge from Metax, a package request, the
+    authorization. Each makes the service do something: asking for a package occupies
+    someone else's infrastructure (for minutes, on a dataset this size), and the other two
+    issue single-use tokens nobody would use. So a pass means the service is reachable,
+    answers in the shapes the resolver expects, and does not refuse this client; it does
+    not promise that a challenge will be solvable or an authorization granted.
 
     Sent AS the download identifies itself (``user_agent``; ``None`` means
-    :func:`default_user_agent`, as it does for the resolver). It used to send requests'
-    default, which the front end answers with a 403 for every path — the very 403 a
-    2026-12-13 pre-flight reported for both Fairdata sources, besides the API having moved.
+    :func:`default_user_agent`, as it does for the resolver), and a refusal that names a
+    Retry-After is waited out exactly as the resolver waits it out
+    (:func:`_fairdata_retrying`). It used to send requests' default, which the front end
+    answers with a 403 for every path — the very 403 a 2026-12-13 pre-flight reported for
+    both Fairdata sources, besides the API having moved.
 
-    The verdict mirrors the resolver's own contract exactly, which is what makes it
-    trustworthy: ``_json`` there raises for ANY non-OK response, so any non-OK response
+    For these three requests the verdict follows the resolver's own contract: ``_json``
+    there raises for ANY non-OK response left after its retries, so any such response
     here is a blocking failure — a real run would stop at the same request. Reporting a
     404 as "no package yet" instead looked reasonable and was wrong: probing the base URL
     this importer shipped with returned nginx's 404 page for every path, which that
@@ -1034,28 +1120,65 @@ def probe_fairdata_package(
     state for a dataset nobody has requested lately, and a real run would ask for one.
     """
     requester = session or requests
-    url = f"{api_base}/requests"
     user_agent = user_agent or default_user_agent()
+    etsin = "{0.scheme}://{0.netloc}".format(urlsplit(api_base))
 
-    try:
-        response = requester.get(url, params={"cr_id": pid}, headers={"User-Agent": user_agent}, timeout=timeout)
-    except requests.RequestException as e:
-        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=f"unreachable — {type(e).__name__}: {e}")
-
-    if not response.ok:
-        detail = f"{url} returned HTTP {response.status_code}, which is what a real run would get"
-        if response.status_code == 404:
-            detail += " — the dataset PID or fairdata_api_base is wrong, or the service moved"
-        elif response.status_code == 403:
-            detail += (
-                f" — the service may be refusing this User-Agent ({user_agent!r}; dataset_import.http_user_agent overrides it)"
-            )
+    def _failed(detail):
         return ProbeResult(kind="fairdata", location=pid, ok=False, detail=detail)
 
-    try:
-        payload = response.json()
-    except ValueError:
-        return ProbeResult(kind="fairdata", location=pid, ok=False, detail=f"{url} returned a non-JSON body")
+    def _get(url, **kwargs):
+        """The JSON ``url`` answers with, or the failed ProbeResult that reports why not."""
+        try:
+            response = _fairdata_retrying(
+                lambda: requester.get(url, headers={"User-Agent": user_agent}, timeout=timeout, **kwargs), sleep
+            )
+        except requests.RequestException as e:
+            return _failed(f"{url} unreachable — {type(e).__name__}: {e}")
+
+        if not response.ok:
+            reason = _refusal_detail(response)
+            retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+            detail = f"{url} returned HTTP {response.status_code}{reason}"
+            if retry_after is not None:
+                detail += f" (Retry-After: {retry_after}; still refused after {_FAIRDATA_ATTEMPTS} attempts)"
+            detail += ", which is what a real run would get"
+            if response.status_code == 404:
+                detail += " — the dataset PID or fairdata_api_base is wrong, or the service moved"
+            elif response.status_code == 403 and not reason:
+                detail += (
+                    f" — the service may be refusing this User-Agent ({user_agent!r}; "
+                    f"dataset_import.http_user_agent overrides it)"
+                )
+            return _failed(detail)
+
+        try:
+            return response.json()
+        except ValueError:
+            return _failed(f"{url} returned a non-JSON body")
+
+    config = _get(f"{etsin}/api/app_config")
+    if isinstance(config, ProbeResult):
+        return config
+    metax = _fairdata_metax_origin(config)
+    if metax is None:
+        return _failed(
+            f"{etsin}/api/app_config did not have the expected shape (a CSRF token, a plain Metax host): "
+            f"the service changed, and a real run would stop there"
+        )
+
+    user = _get(f"{metax}/v3/auth/user")
+    if isinstance(user, ProbeResult):
+        return user
+    if not isinstance(user, dict) or not user.get("metax_csrf_token"):
+        return _failed(
+            f"{metax}/v3/auth/user did not have the expected shape (a CSRF token): "
+            f"the service changed, and a real run would stop there"
+        )
+
+    url = f"{api_base}/requests"
+    payload = _get(url, params={"cr_id": pid})
+    if isinstance(payload, ProbeResult):
+        return payload
 
     package = _find_ready_package(payload)
     if package is None:
