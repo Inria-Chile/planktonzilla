@@ -25,11 +25,14 @@ description: |
     paper.
 # Published through Fairdata (Etsin), which serves no stable direct .zip URL: a dataset
 # is downloaded by asking the Download API to package it, waiting for that, then
-# authorizing a single-use download. Setting fairdata_pid runs that flow automatically.
+# authorizing a single-use download. Setting fairdata_pid runs that flow automatically,
+# the proof-of-work challenge Fairdata has asked for since late 2026 included (KI-38).
 #
 # Verified end to end against the live service on 2026-08-01: resolved and downloaded
 # the 79,363,785-byte package, whose 20 class folders (22,753 images) match the 20
-# sykezooscan2024 rows in planktonzilla_taxonomy.csv exactly.
+# sykezooscan2024 rows in planktonzilla_taxonomy.csv exactly. Verified again on
+# 2026-12-13 through the moved API (/api/v3/download, challenge solved): the same
+# package, its sha256 matching the API's, and the same 20 classes / 22,753 images.
 #
 # If the service is down or the contract moves, the resolver fails loudly with the
 # manual fallback rather than importing something wrong:
@@ -40,8 +43,10 @@ fairdata_pid: "6fa42787-9772-41a5-a6fc-0dde489ed908"
 download_uris: ""
 manual_download_url: "https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908"
 manual_download_notes: |
-  On the Etsin page choose "Download" > the whole dataset, which produces a .zip. The
-  package can take a few minutes to generate for a dataset this size.
+  On the Etsin page open the "Data" tab and choose "Download all", which produces a .zip
+  (if the package has to be generated first, that can take a few minutes). "Show download
+  options", next to it, gives the same file as a single-use wget/curl link, valid for 72
+  hours, for fetching it on a server.
 source_url: "https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908"
 paperswithcode_id: "sykezooscan2024"
 citation_apa: |

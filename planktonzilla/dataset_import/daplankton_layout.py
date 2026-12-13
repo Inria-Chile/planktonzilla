@@ -41,7 +41,8 @@ logger = get_pylogger(__name__)
 # "doi:10.23729/32583bd0-38cd-4532-a8d6-fc9dc5967dce", which is the CITATION identifier
 # and 404s against the download service. Measured 2026-08-27: the UUID against
 # etsin.fairdata.fi/api/download/requests?cr_id=... returns 200 with a ready package,
-# the DOI form does not.
+# the DOI form does not. Re-measured 2026-12-13 against the API's new home,
+# /api/v3/download/requests: the same — 200 for the UUID, 404 for the DOI form.
 FAIRDATA_PID = "a53a55a9-a591-404a-a372-d657d7efb89f"
 
 SOURCE_URL = f"https://etsin.fairdata.fi/dataset/{FAIRDATA_PID}"
