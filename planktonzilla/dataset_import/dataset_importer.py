@@ -677,8 +677,9 @@ def resolve_fairdata_download_url(
             response = getattr(client, method)(url, headers=headers, timeout=timeout, **kwargs)
             wait = None if response.ok else _retry_after_seconds(response)
             if wait is None or attempt == _FAIRDATA_ATTEMPTS:
-                return _json(response, what)
+                break
             sleep(wait * 1.5 ** (attempt - 1))
+        return _json(response, what)
 
     def _changed(what):
         return FairdataResolutionError(
