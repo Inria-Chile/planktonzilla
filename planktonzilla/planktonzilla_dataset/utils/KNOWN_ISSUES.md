@@ -93,6 +93,7 @@ otherwise.
 | KI-35 | open, for the taxonomists | data-side | `ecotaxa_ID` mixes two id spaces and is no longer one value per label |
 | KI-36 | open, for the taxonomists | data-side | 49 rows leave a rank blank above a populated one |
 | KI-37 | open, for the taxonomists | data-side | open questions in the reviewed rows: two-parent taxa, association labels, look-alikes, … |
+| KI-38 | decision log | none (same rows) | Fairdata moved its Download API and asks for a solved proof-of-work challenge; the resolver solves it, and no longer takes a partial package |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -1507,6 +1508,67 @@ the pin or waiver named with the item, and this entry, in one change.
 
 **Frozen-output risk: data-side.** An answer changes the published values of the rows it touches
 at the next re-sync (KI-33).
+
+---
+
+## KI-38 — Fairdata moved its Download API and asks for a solved challenge; the resolver follows
+
+**Where:** `resolve_fairdata_download_url`, `solve_fairdata_challenge`, `_find_ready_package` and
+`probe_fairdata_package` in `planktonzilla/dataset_import/dataset_importer.py`;
+`configs/dataset_import/sykezooscan2024.yaml` and `daplankton.yaml`. Output rows are **unchanged**:
+the same packages, checked by sha256.
+
+**Change (2026-12-13).** A pre-flight that day (`check_downloads=all`) stopped on both Fairdata
+sources with `https://etsin.fairdata.fi/api/download/requests returned HTTP 403`. Two things had
+changed upstream, and the 403 came from the second:
+
+- The Download API moved to `/api/v3/download`. The old routes answer 404 to every path.
+- Fairdata's front end answers requests' default User-Agent with 403, on the old routes and the
+  new. The probe sent that default, and so did the resolver. A custom User-Agent is served.
+
+The API also wants, on each request that changes something (asking for a package, authorizing its
+download), what Etsin's own page sends: one cookie session across `etsin.fairdata.fi` and
+`metax.fairdata.fi`, Etsin's and Metax's CSRF tokens, a `Referer` on the Etsin site, and a solved
+proof-of-work challenge (Etsin feature flag `DOWNLOAD_CHALLENGES`). Metax issues the challenge
+(`POST /v3/download/challenges/create`) and refuses a session younger than a few seconds with
+`403 "Session too new"` and a `Retry-After`. A challenge is single-use. Solving it means finding a
+counter for which PBKDF2 of nonce‖counter (SHA-256, 2,500 iterations that day) begins with a given
+prefix: about 256 tries, a fraction of a second.
+
+The resolver now does all of this itself, so no manual download is needed. `solve_fairdata_challenge`
+is a port of the solver in Etsin's front-end bundle; the tests check it against reference solutions
+computed with Node's WebCrypto. Every request honours `Retry-After` as the page does, and each one
+carries the importer's `http_user_agent`, the probe's included.
+
+**A second bug, found on the way.** `_find_ready_package` searched the response's `partial` list,
+which holds packages of *subsets* of a dataset, before the whole-dataset package. Since its
+generation on 2026-10-12, sykezooscan2024's response has listed a ready partial package holding one
+file of the deposit, so the resolver would have authorized that file instead of the whole package.
+The function now accepts only a package whose scope is the whole dataset. Here the subset happens to
+be the inner archive without the readme, so the images would probably have come out the same. For a
+deposit of several files the result would have been a silent subset.
+
+**Unchanged:** the parameter is still `cr_id`, `authorize` still returns a ready single-use URL, and
+`_fetch_single_use` still downloads it exactly once.
+
+**To watch:** Etsin has a newer download service behind a flag (`DOWNLOAD_SERVICE_V3`, off on
+2026-12-13). If it is switched on, expect the flow to move again. The resolver then stops with the
+manual fallback, and the pre-flight reports the failure before a build starts.
+
+*Verified 2026-12-13 against the live services, from a client sending a neutral User-Agent:*
+
+- *The probe reported both packages ready (79.4 MB and 2.7 GB).*
+- *The resolver, with its first package lookup forced to miss, ran app config, session, status, a
+  challenge (refused as too new, retried after the 4 s it asked), `POST /requests`, a second
+  challenge and `POST /authorize`, and returned a URL.*
+- *`pz_import_dataset action=import dataset_import=sykezooscan2024` downloaded the 79,363,785-byte
+  package, whose sha256 matched the API's, and built 20 classes / 22,753 images.*
+- *daplankton's authorization returned a link whose `HEAD` answers 200 for `…_vvb4w3j9.zip`.*
+
+*The project's own User-Agent was not tried from that client. A custom User-Agent of the same shape
+(a name, a version and a `+https://` contact URL) was served normally.*
+
+**Frozen-output risk: none.** The same packages, checked by sha256.
 
 ---
 

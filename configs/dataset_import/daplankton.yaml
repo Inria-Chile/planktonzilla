@@ -26,14 +26,17 @@ description: |
 # Published through Fairdata (Etsin), which serves no stable direct .zip URL: a dataset is
 # downloaded by asking the Download API to package it, waiting for that, then authorizing a
 # single-use download. Setting fairdata_pid runs that flow automatically — the same one
-# sykezooscan2024 uses, inherited from FairdataPackagedDatasetImporter.
+# sykezooscan2024 uses, inherited from FairdataPackagedDatasetImporter, the proof-of-work
+# challenge Fairdata has asked for since late 2026 included (KI-38).
 #
 # This is the Etsin dataset UUID, NOT the DOI. Measured against the live service on
 # 2026-08-27: the UUID returns a ready package (status SUCCESS), while the DOI form
 # ("doi:10.23729/32583bd0-...", the value Metax stores as persistent_identifier) 404s
 # against the download host. The whole flow was run end to end that day — /requests then
 # /authorize then the download — and the 2,739,982,748-byte package it returned matched the
-# sha256 the API declared.
+# sha256 the API declared. Re-checked on 2026-12-13 through the moved API (/api/v3/download,
+# challenge solved): the UUID still returns that package ready, the DOI form still 404s, and
+# authorization returns a link to the same .zip.
 #
 # If the service is down or the contract moves, the resolver fails loudly with the manual
 # fallback rather than importing something wrong:
@@ -44,10 +47,12 @@ fairdata_pid: "a53a55a9-a591-404a-a372-d657d7efb89f"
 download_uris: ""
 manual_download_url: "https://etsin.fairdata.fi/dataset/a53a55a9-a591-404a-a372-d657d7efb89f"
 manual_download_notes: |
-  On the Etsin page choose "Download" > the whole dataset, which produces a .zip of about
-  2.7 GB. Note that what you get wraps a SECOND zip (DAPlankton/DAPlankton.zip) — hand the
-  outer file over as-is, the importer unwraps both. Budget ~9 GB free under data_dir for a
-  from-scratch import (package + unwrapped archive + merged imagefolder).
+  On the Etsin page open the "Data" tab and choose "Download all", which produces a .zip of
+  about 2.7 GB; "Show download options", next to it, gives the same file as a single-use
+  wget/curl link, valid for 72 hours, for fetching it on a server. Note that what you get
+  wraps a SECOND zip (DAPlankton/DAPlankton.zip) — hand the outer file over as-is, the
+  importer unwraps both. Budget ~9 GB free under data_dir for a from-scratch import
+  (package + unwrapped archive + merged imagefolder).
 source_url: "https://etsin.fairdata.fi/dataset/a53a55a9-a591-404a-a372-d657d7efb89f"
 arxiv_id: "2402.05615"
 citation_apa: |
