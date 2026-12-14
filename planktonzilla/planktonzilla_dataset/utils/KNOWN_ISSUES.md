@@ -627,9 +627,10 @@ registry join (issue #10).*
 
 ## KI-30 — `planktonset1.0` is fetched from a mirror we keep, not from NCEI's on-demand generator
 
-**Where:** `configs/dataset_import/planktonset1.yaml`; `PlanktonSet1DatasetImporter` and
-`DatasetImporter._fetch_archive_verified` in `planktonzilla/dataset_import/dataset_importer.py`;
-`scripts/mirror_planktonset1.py`. Output rows are **unchanged** — same 60,736 images.
+**Where:** `configs/dataset_import/planktonset1.yaml` (`archive_mirrors`, `download_uris`);
+`PlanktonSet1DatasetImporter`, `DatasetImporter._fetch_archive_verified` and `_fetch_from_mirrors`
+in `planktonzilla/dataset_import/dataset_importer.py`; `scripts/mirror_planktonset1.py`. Output rows
+are **unchanged** — same 60,736 images.
 
 **Change (2026-08-28).** `download_uris` never named a stored file. It names NCEI's Archive
 Management System *download* endpoint, which tars accession 0127422 **on demand**. Measured against
@@ -668,6 +669,51 @@ imagefolder holds 121 classes / 60,736 images / 108,723,866 bytes whose names ma
 `planktonset1.0` rows of the taxonomy CSV exactly, in both directions. Unrelated to
 [KI-15](#ki-15--planktonset10-is-recorded-as-other-which-states-nothing), which concerns this same
 source's `license: other`.*
+
+**Update (2026-12-13) — the mirror is now the first automatic route, not a manual one.** The change
+above left the generator as `download_uris` and the mirrored archive as a file each machine had to
+build or carry by hand, so a fresh machine still depended on NCEI. On 2026-12-13 it did not answer:
+a pre-flight on a fresh machine hit a `ReadTimeout` on the generator, and NCEI's own landing page and
+ISO metadata returned `502 Proxy Error`. Three changes take NCEI off the critical path:
+
+- **A pinned copy on the Hugging Face Hub, tried first.** `archive_mirrors` (a new importer field)
+  lists copies we keep, each pinned by URL, sha256 and size. `PlanktonSet1DatasetImporter` downloads
+  the first one that serves exactly the pinned bytes, and only then falls back to the generator; a
+  hand-downloaded archive still shadows both. The URL names a commit, so it cannot move. The bytes
+  are checked on the way in and before a copy on disk is reused, and a mismatch is not retried: the
+  server answered in full with another file. The copy lands under `raw_dir/mirror/<sha256 prefix>/`,
+  because `datasets` keys its extraction cache on the archive's path alone and would otherwise
+  extract a new pin from the old archive's leftovers. The pre-flight judges the routes the same way:
+  NCEI's outage is a warning while the mirror serves the archive, and the source is blocked only
+  when every route is.
+- **The class tree is checked on every route, before anything is copied:** 121 classes, 60,736
+  files, 108,723,866 bytes, and the tree digest (`EXPECTED_TREE_SHA256`), the sha256 of the sorted
+  `"<sha256 of image>  <class>/<image>"` lines. The digest catches what the counts cannot, such as an
+  image moved to another class. The check runs before the copy because a copied imagefolder is
+  reused by later runs unchecked, so a short tree that reached it would stay short.
+- **`scripts/mirror_planktonset1.py` makes the copy** and no longer needs FTP to repackage a tree it
+  already has (`--package-only`). It packages deterministically (sorted entries, one mtime, no owner
+  names, no gzip timestamp), which also keeps the mirroring machine's user name and clock out of a
+  public file. It prints the size, sha256 and tree digest to pin. It also refuses listing names that
+  would write outside the destination (CODE_REVIEW.md #15).
+
+**Where the copy lives (also 2026-12-13): in the backup of every source.** The copy is not a repository
+of its own. `pz_backup_sources` (`configs/backup_sources.yaml`) copies the files of all 21 registry
+sources, unmodified, into one public dataset repo, `mofomo/raw-plankton-datasets`, one folder per
+source, with a card that states each source's provenance, license and citation. Pointed at the
+archive above (an `extra_overrides` entry for `planktonset1.0`, as for any hand-downloaded archive),
+it uploads it as `planktonset1.0/0127422.2.3.tar.gz` and prints the `archive_mirrors` entry to pin.
+The card's note for this source says what the table cannot: NCEI builds its archive on request, so
+this file is the FTP-built one, the same images in the same folders, not a byte-identical NCEI
+download.
+
+Hugging Face rather than Zenodo or a GitHub release: the project already publishes there, downloads
+need no account, and a commit-pinned URL cannot change what it serves. Unlike a Zenodo DOI it can
+disappear: squashing the repository's history or deleting it breaks the pin, and the import then
+falls back to NCEI. So leave that repository's history alone. The copy must be **public and
+ungated**, because the importer downloads it anonymously; `pz_backup_sources` creates the repo
+public and reports a private or gated one. The per-source datasets in `project-oceania` are gated,
+while `planktonzilla-17M`, which already carries these 60,736 images, is not.
 
 ---
 

@@ -65,6 +65,10 @@ pz_planktonzilla = 'planktonzilla.planktonzilla_dataset.make_planktonzilla:main'
 pz_generate_planktonzilla = 'planktonzilla.planktonzilla_dataset.generate_planktonzilla:main'
 pz_update_planktonzilla = 'planktonzilla.planktonzilla_dataset.update_planktonzilla:main'
 pz_sankey = 'planktonzilla.planktonzilla_dataset.sankey:main'
+# Copies every source of the `datasets` registry, unmodified, to one Hub dataset repo
+# (configs/backup_sources.yaml; mofomo/raw-plankton-datasets by default), with a card
+# giving each one's provenance, license and citation. `dry_run=true` downloads nothing.
+pz_backup_sources = 'planktonzilla.planktonzilla_dataset.backup_sources:main'
 # External-authority verification of planktonzilla_taxonomy.csv. --report is network-free and
 # is what CI runs (via tests/test_taxonomy_authority_crosschecks.py); --refresh-snapshot is the
 # occasional network stage that re-harvests WoRMS / NCBI / Wikidata.

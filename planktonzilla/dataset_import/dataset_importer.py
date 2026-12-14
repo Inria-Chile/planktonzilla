@@ -27,7 +27,7 @@ import shutil
 import stat
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -933,6 +933,125 @@ def _as_uri_list(value) -> list[str]:
     return [str(item) for item in value]
 
 
+@dataclass(frozen=True)
+class ArchiveMirror:
+    """A copy of a source's archive that we keep, pinned so its bytes cannot change unseen.
+
+    Attributes:
+        url: Where the copy is served. Pin it to an immutable revision (a Hugging Face
+            commit hash, a Zenodo record file): the checksum below catches a moved
+            target, but only an immutable URL keeps it from moving at all.
+        sha256: Hex digest of the archive's exact bytes. Verified on every download and
+            before every reuse of a copy already on disk.
+        size: Exact byte count. Checked against the server's ``Content-Length`` before
+            anything is downloaded, and by the pre-flight without downloading.
+    """
+
+    url: str
+    sha256: str
+    size: int
+
+    @property
+    def filename(self) -> str:
+        """The archive's file name, the last segment of the URL's path."""
+        return urlsplit(self.url).path.rsplit("/", 1)[-1]
+
+
+class ArchivePinMismatchError(RuntimeError):
+    """The server answered in full, with bytes other than the pinned archive.
+
+    Not retried: asking again returns the same bytes. A body merely SHORT of the pinned
+    size is a truncated transfer, a plain RuntimeError, and is retried as usual.
+    """
+
+
+def file_sha256(path: Path) -> str:
+    """Hex sha256 of a file's bytes, read in chunks."""
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _pin_mismatch(path: Path, *, sha256: Optional[str], size: Optional[int]) -> Optional[str]:
+    """Why the file at ``path`` is not the pinned archive, or None when it is (or nothing is pinned).
+
+    The size is compared first, so a wrong file usually costs a ``stat`` and not a hash.
+    """
+    if size and path.stat().st_size != size:
+        return f"it holds {path.stat().st_size} bytes, the pin says {size}"
+    if sha256 and file_sha256(path) != sha256:
+        return "its sha256 is not the pinned one"
+    return None
+
+
+def class_tree_files(root: Path) -> list[tuple[str, Path]]:
+    """``[(relative path, path)]`` of the files a class-folder copy carries, sorted by path.
+
+    The non-dot folders directly under ``root`` are the classes, and every file inside
+    them whose path has no dot-component counts. So macOS's ``._*`` and ``.DS_Store``
+    are left out, as :func:`copytree_filtered` leaves them out of the copy.
+    ``scripts/mirror_planktonset1.py`` packages exactly these files, by the same rule.
+    """
+    files = []
+    for klass in sorted(path for path in root.iterdir() if path.is_dir() and not path.name.startswith(".")):
+        for path in klass.rglob("*"):
+            relative = path.relative_to(root)
+            if path.is_file() and not any(part.startswith(".") for part in relative.parts):
+                files.append((relative.as_posix(), path))
+    return sorted(files)
+
+
+def class_tree_digest(files: list[tuple[str, Path]]) -> str:
+    """sha256 over ``"<sha256>  <relative path>\\n"`` for each of ``files``, in path order.
+
+    ``files`` is :func:`class_tree_files`' result. The digest changes when any image's
+    bytes, name or class does, and on nothing else: not on tar layout, compression, file
+    times or the folders around the classes. That is what lets a tree rebuilt from any
+    route be compared with the published one. ``scripts/mirror_planktonset1.py`` computes
+    the same value (``tree_digest``); a test pins the two equal.
+    """
+    digest = hashlib.sha256()
+    for relative, path in sorted(files):
+        digest.update(f"{file_sha256(path)}  {relative}\n".encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
+def parse_archive_mirrors(value) -> list[ArchiveMirror]:
+    """Validate an ``archive_mirrors`` config value into a list of :class:`ArchiveMirror`.
+
+    Every entry must carry a URL, a sha256 and a size. A mirror without a pin is refused
+    rather than tried: the point of a mirror we keep is that what it serves is checked
+    against what we uploaded, and an unpinned one would hand an import whatever the URL
+    happens to return. Checked when the importer is built, so a typo in the config
+    fails at once instead of after a download.
+
+    Raises:
+        ValueError: Naming the entry and what is wrong with it.
+    """
+    if not value:
+        return []
+
+    mirrors = []
+    for index, entry in enumerate(value):
+        where = f"archive_mirrors[{index}]"
+        try:
+            url, sha256, size = entry["url"], entry["sha256"], entry["size"]
+        except (KeyError, TypeError) as e:
+            raise ValueError(f"{where} must be a mapping with url, sha256 and size; got {entry!r}") from e
+
+        if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError(f"{where}.url must be an http(s) URL; got {url!r}")
+        if not urlsplit(url).path.endswith((".tar.gz", ".tgz")):
+            raise ValueError(f"{where}.url must name a .tar.gz archive; got {url!r}")
+        if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError(f"{where}.sha256 must be 64 lowercase hex digits; got {sha256!r}")
+        # bool is an int subclass, and `size: true` is a typo rather than a byte count.
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ValueError(f"{where}.size must be a positive byte count; got {size!r}")
+
+        mirrors.append(ArchiveMirror(url=url, sha256=sha256, size=size))
+    return mirrors
+
+
 def _content_type(response) -> str:
     """The bare media type of a response, without parameters (``; charset=utf-8``)."""
     return (response.headers.get("Content-Type", "").split(";")[0].strip() or "unknown").lower()
@@ -1075,6 +1194,38 @@ def probe_local_file(path, *, kind: str = "file") -> ProbeResult:
         )
 
     return ProbeResult(kind=kind, location=str(path), ok=True, detail=f"on disk, {naturalsize(size)}", size=size)
+
+
+def probe_archive_mirror(
+    mirror: ArchiveMirror, *, timeout: int = 30, session=None, user_agent: Optional[str] = None
+) -> ProbeResult:
+    """Check that ``mirror`` would download, and that it serves the size it is pinned to.
+
+    :func:`probe_url` decides reachability. On top of that, a size the server discloses
+    must equal the pinned one: a different size means the URL serves a different file,
+    which the real download would refuse after fetching it, so the pre-flight refuses it
+    first. A server that discloses no size is passed with a warning, as by
+    :func:`probe_url`; the real download still checks the checksum.
+    """
+    result = replace(probe_url(mirror.url, timeout=timeout, session=session, user_agent=user_agent), kind="mirror")
+
+    if not result.ok and result.detail.startswith(("HTTP 401", "HTTP 404")):
+        # Hugging Face answers 401 for a repository that is private, gated or missing,
+        # and 404 for a file the pinned revision does not hold. probe_url's hint about
+        # User-Agent filtering does not apply to either, so it is replaced, not extended.
+        status = result.detail.split(". ", 1)[0]
+        return replace(
+            result,
+            detail=f"{status} — the mirror must be public and ungated, and the pinned revision must hold this file",
+        )
+
+    if result.ok and result.size is not None and result.size != mirror.size:
+        return replace(
+            result,
+            ok=False,
+            detail=(f"{result.detail}, but the pin says {mirror.size} bytes — this URL no longer serves the pinned archive"),
+        )
+    return result
 
 
 def probe_fairdata_package(
@@ -1247,6 +1398,10 @@ class DatasetImporter:
     ``extracted_dirs``, ``download_manager``, and ``hf_dataset`` placeholders.
     """
 
+    # Whether this importer's _download_and_extract tries ``archive_mirrors``. A ClassVar,
+    # so not a dataclass field: it describes the code, not a config choice.
+    SUPPORTS_ARCHIVE_MIRRORS: ClassVar[bool] = False
+
     data_dir: Path
 
     human_readable_name: str = None
@@ -1288,6 +1443,16 @@ class DatasetImporter:
     # produces instructions instead of an error from inside extract().
     manual_download_url: str = None
     manual_download_notes: str = None
+
+    # Copies of the source's archive that we keep ourselves, tried IN ORDER before
+    # download_uris, each pinned by sha256 and size: [{url, sha256, size}, ...]. For a
+    # source whose own host cannot be relied on (planktonset1.0's NCEI generator, KI-30),
+    # this moves the upstream host off the critical path without giving up checks: a copy
+    # whose bytes do not match the pin is refused, and the next route is tried.
+    # download_uris stays the last resort. Parsed by parse_archive_mirrors() in
+    # __post_init__; honoured only where SUPPORTS_ARCHIVE_MIRRORS is True, and refused on
+    # any other importer rather than silently ignored.
+    archive_mirrors: list = None
 
     # Fairdata (Etsin) sources publish through a package API rather than a stable direct
     # URL. Set fairdata_pid to resolve the download automatically; leave it null to use
@@ -1369,6 +1534,12 @@ class DatasetImporter:
         self._validate()
         self.data_dir = Path(self.data_dir)
         self.http_user_agent = self.http_user_agent or default_user_agent()
+        self.archive_mirrors = parse_archive_mirrors(self.archive_mirrors)
+        if self.archive_mirrors and not self.SUPPORTS_ARCHIVE_MIRRORS:
+            # Refused, not ignored: the pre-flight would report a route this importer's
+            # download never takes, which is the disagreement download_targets() exists
+            # to prevent.
+            raise ValueError(f"{type(self).__name__} does not download from archive_mirrors; remove them from its config")
         # `is None`, not `or`: 0 and -1 are values a caller can mean (map_nested reads
         # -1), and `or` would silently turn both into cpu_count().
         if self.num_proc is None:
@@ -1506,10 +1677,18 @@ class DatasetImporter:
         build stops just as dead on that one. A source with inputs it needs on EVERY run,
         imagefolder reused or not, declares them in :meth:`sidecar_targets` instead; they
         are appended here, so a hand-downloaded archive shadows the URL but never them.
+
+        ``archive_mirrors`` come first, as ``("mirror", url)``, because the download tries
+        them first. They are ALTERNATIVES to ``download_uris``, not extra files, and
+        :meth:`probe_downloads` judges them that way.
         """
         if self.manual_download_local_file_names:
             return [("file", str(path)) for path in self.manual_download_paths()] + self.sidecar_targets()
-        return [("url", uri) for uri in _as_uri_list(self.download_uris)] + self.sidecar_targets()
+        return (
+            [("mirror", mirror.url) for mirror in self.archive_mirrors]
+            + [("url", uri) for uri in _as_uri_list(self.download_uris)]
+            + self.sidecar_targets()
+        )
 
     def probe_downloads(self, *, timeout: int = 30, session=None) -> list[ProbeResult]:
         """Check every :meth:`download_targets` entry without downloading anything.
@@ -1543,10 +1722,15 @@ class DatasetImporter:
                 )
             ]
 
+        mirrors = {mirror.url: mirror for mirror in self.archive_mirrors}
         results = []
         for kind, location in targets:
             if kind == "url":
                 results.append(probe_url(location, timeout=timeout, session=session, user_agent=self.http_user_agent))
+            elif kind == "mirror":
+                results.append(
+                    probe_archive_mirror(mirrors[location], timeout=timeout, session=session, user_agent=self.http_user_agent)
+                )
             elif kind == "fairdata":
                 results.append(
                     probe_fairdata_package(
@@ -1559,7 +1743,51 @@ class DatasetImporter:
                 )
             else:
                 results.append(probe_local_file(location, kind=kind))
-        return results
+        return self._settle_alternatives(results)
+
+    def _settle_alternatives(self, results: list[ProbeResult]) -> list[ProbeResult]:
+        """Judge ``archive_mirrors`` and ``download_uris`` as alternatives, as the download does.
+
+        The download takes the FIRST route that works: each mirror in order, then
+        ``download_uris`` (all of it). So a source is blocked only when every route is,
+        and the pre-flight must not report the upstream host's outage as a blocking
+        failure while a pinned mirror serves the archive, nor the reverse.
+
+        Routes before the one a run would take failed, and routes after it would not be
+        touched. Both are turned into warnings with no size, so they neither block nor
+        inflate the disk estimate; a route after the chosen one that is fine is not
+        mentioned at all. When no route works, every failure stays as it was.
+        """
+        if not any(result.kind == "mirror" for result in results):
+            return results
+
+        upstream = set(_as_uri_list(self.download_uris))
+        routes = [[index] for index, result in enumerate(results) if result.kind == "mirror"]
+        upstream_route = [index for index, result in enumerate(results) if result.kind == "url" and result.location in upstream]
+        if upstream_route:
+            routes.append(upstream_route)
+
+        chosen = next((route for route in routes if all(results[index].ok for index in route)), None)
+        if chosen is None:
+            return results
+
+        taken = results[chosen[0]].location if len(chosen) == 1 else "download_uris"
+        settled = list(results)
+        before = True
+        for route in routes:
+            if route is chosen:
+                before = False
+                continue
+            for index in route:
+                result = results[index]
+                if before:
+                    warning = f"failed — {result.detail}; a real run moves on to {taken}"
+                elif not result.ok:
+                    warning = f"unreachable — {result.detail}; only needed if {taken} fails"
+                else:
+                    warning = None
+                settled[index] = replace(result, ok=True, size=None, warning=warning)
+        return settled
 
     def storage_options(self) -> dict:
         """fsspec/aiohttp options shared by every download this importer makes.
@@ -1604,7 +1832,15 @@ class DatasetImporter:
             return self.download_uris
         return _as_uri_list(self.download_uris)
 
-    def _fetch_archive_verified(self, url: str, target: Path, *, attempts: int = 3) -> Path:
+    def _fetch_archive_verified(
+        self,
+        url: str,
+        target: Path,
+        *,
+        attempts: int = 3,
+        sha256: Optional[str] = None,
+        size: Optional[int] = None,
+    ) -> Path:
         """Download one archive to ``target`` ourselves, verifying it before accepting it.
 
         For hosts the ordinary ``DownloadManager`` path handles badly. It differs from
@@ -1629,32 +1865,48 @@ class DatasetImporter:
         Written to a ``.part`` and renamed only once verified, so ``target.exists()``
         always means a complete, well-framed archive that a later run may reuse.
 
+        With ``sha256`` and ``size`` (an :class:`ArchiveMirror`'s pins) the archive must
+        also be exactly the pinned bytes. A declared ``Content-Length`` other than
+        ``size`` is refused before the body is read, and a body that runs past ``size``
+        is cut off there. Neither is retried, and nor is a wrong checksum: the server
+        answered in full with a different file, and would again. A body SHORT of ``size``
+        is a truncated transfer and is retried as usual. An archive already at
+        ``target`` is reused only if it still matches both pins.
+
         Args:
             url: Archive to fetch.
             target: Final path; its parent is created.
             attempts: Total tries before giving up, with linear backoff between them.
+            sha256: Hex digest the archive must have, or None to skip the check.
+            size: Byte count the archive must have, or None to skip the check.
 
         Returns:
             ``target``.
 
         Raises:
-            RuntimeError: If every attempt failed, naming the last reason.
+            RuntimeError: If every attempt failed or the bytes are not the pinned ones,
+                naming the last reason.
         """
         target.parent.mkdir(parents=True, exist_ok=True)
 
         if target.exists() and not self.force_download:
-            logger.info(f"Reusing the archive already at {target} (force_download=True to re-fetch).")
-            return target
+            mismatch = _pin_mismatch(target, sha256=sha256, size=size)
+            if mismatch is None:
+                logger.info(f"Reusing the archive already at {target} (force_download=True to re-fetch).")
+                return target
+            logger.warning(f"Not reusing {target}: {mismatch}. Fetching it again.")
 
         partial = target.with_suffix(target.suffix + ".part")
         checks_gzip = "".join(target.suffixes[-2:]).endswith((".gz", ".tgz"))
-        last = None
+        last, made = None, 0
 
         for attempt in range(1, attempts + 1):
+            made = attempt
             partial.unlink(missing_ok=True)
             # NOT a resume: an endpoint that ignores Range restarts at byte 0 regardless,
             # so keeping the partial would only risk splicing two different bodies.
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if checks_gzip else None
+            hasher = hashlib.sha256() if sha256 else None
             written = 0
             try:
                 with requests.get(
@@ -1665,6 +1917,8 @@ class DatasetImporter:
                 ) as response:
                     response.raise_for_status()
                     declared = int(response.headers.get("Content-Length") or 0)
+                    if size and declared and declared != size:
+                        raise ArchivePinMismatchError(f"the server declares {declared} bytes, the pin says {size}")
                     with (
                         open(partial, "wb") as handle,
                         tqdm(
@@ -1680,12 +1934,18 @@ class DatasetImporter:
                             handle.write(chunk)
                             written += len(chunk)
                             progress.update(len(chunk))
+                            if size and written > size:
+                                raise ArchivePinMismatchError(f"the body runs past the pinned {size} bytes")
+                            if hasher is not None:
+                                hasher.update(chunk)
                             if decompressor is not None:
                                 decompressor.decompress(chunk, 1)
                                 decompressor.flush()
 
                 if declared and written != declared:
                     raise RuntimeError(f"stopped at {naturalsize(written)} of {naturalsize(declared)}")
+                if size and written != size:
+                    raise RuntimeError(f"stopped at {written} of the pinned {size} bytes")
                 if not written:
                     raise RuntimeError("the server sent an empty body")
                 if decompressor is not None and not decompressor.eof:
@@ -1695,11 +1955,19 @@ class DatasetImporter:
                     raise RuntimeError(
                         f"the gzip stream is unterminated after {naturalsize(written)} — the download was cut short"
                     )
+                if hasher is not None and hasher.hexdigest() != sha256:
+                    raise ArchivePinMismatchError(f"sha256 {hasher.hexdigest()} is not the pinned {sha256}")
 
                 partial.replace(target)
-                logger.info(f"Downloaded {target.name} ({naturalsize(written)}), archive framing verified.")
+                verified = "checksum and framing" if hasher is not None else "archive framing"
+                logger.info(f"Downloaded {target.name} ({naturalsize(written)}), {verified} verified.")
                 return target
 
+            except ArchivePinMismatchError as e:
+                last = f"{type(e).__name__}: {e} (not retried: the server would send the same bytes again)"
+                logger.warning(f"Attempt {attempt}/{attempts} for {url} failed — {last}")
+                partial.unlink(missing_ok=True)
+                break
             except (requests.RequestException, zlib.error, RuntimeError, OSError) as e:
                 last = f"{type(e).__name__}: {e}"
                 logger.warning(f"Attempt {attempt}/{attempts} for {url} failed — {last}")
@@ -1719,8 +1987,33 @@ class DatasetImporter:
 
         raise RuntimeError(
             f"Could not download «{self.human_readable_name or self.hf_dataset_name}» from {url} after "
-            f"{attempts} attempts. Last failure: {last}.{hint}"
+            f"{made} attempt{'s' if made != 1 else ''}. Last failure: {last}.{hint}"
         )
+
+    def _fetch_from_mirrors(self) -> tuple[Optional[Path], list[str]]:
+        """Fetch the archive from the first ``archive_mirrors`` entry that serves the pinned bytes.
+
+        Each copy lands at ``raw_dir/mirror/<sha256 prefix>/<file name>``. The checksum
+        is in the path because ``datasets`` keys its extraction cache on the archive's
+        path alone and reuses any non-empty extraction it finds there: a new pin at the
+        old path would be extracted from the OLD archive's leftovers.
+
+        Returns:
+            ``(path, failures)``: the verified archive, or None when every mirror failed
+            (or none is configured), and one line per mirror that failed, for the error
+            a caller raises if its last resort fails too.
+        """
+        failures = []
+        for mirror in self.archive_mirrors:
+            target = self.raw_dir / "mirror" / mirror.sha256[:16] / mirror.filename
+            try:
+                return self._fetch_archive_verified(mirror.url, target, sha256=mirror.sha256, size=mirror.size), failures
+            except RuntimeError as e:
+                # The first line only: the rest is the manual-download hint, which belongs
+                # to the final error, once, and not to every route on the way to it.
+                failures.append(str(e).splitlines()[0])
+                logger.warning(f"Mirror {mirror.url} failed, trying the next route: {failures[-1]}")
+        return None, failures
 
     def _download_and_extract(self):
         """Download ``download_uris`` (or use manual files) and extract them.
@@ -2533,12 +2826,35 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     attempt down to one, catches a cut-short stream through the gzip framing, and retries
     for real.
 
-    When the generator is down there is a static, resumable mirror of the same accession
-    that ``manual_download_url`` points a human at — see the config. It carries no
-    tarball, only the extracted tree, so it is a manual fallback rather than a second
-    automatic route: the 60,736 files fetch at ~1.25/s over one FTP connection, i.e.
-    ~13 h, which is worse than the archive whenever the archive is up.
+    **So the generator is the last resort, not the first.** The data has not changed
+    since 2015, so a copy of it is kept on the Hugging Face Hub and pinned in the config's
+    ``archive_mirrors`` (KI-30): a 91 MB archive of the labeled tree, at a commit-pinned
+    URL, checked against its sha256 and size. The import tries that first, and falls
+    back to the generator only when no mirror serves the pinned bytes.
+
+    When both fail there is NOAA's static FTP copy of the same accession, which
+    ``manual_download_url`` points a human at. It carries no tarball, only the extracted
+    tree, so ``scripts/mirror_planktonset1.py`` fetches it (~4.3 h at 4 workers) and
+    packages it, and the result goes in ``manual_download_local_file_names``.
+
+    Whatever the route, :meth:`_prepare_imagefolder` checks the class tree against the
+    accession's known shape (``EXPECTED_*``) before copying a file, so a short or
+    different archive stops the import instead of becoming a short dataset.
     """
+
+    SUPPORTS_ARCHIVE_MIRRORS: ClassVar[bool] = True
+
+    # The labeled tree of accession 0127422 v2.3, surveyed over FTP 2026-08-27 and matched
+    # by every import since: 121 class folders, 60,736 images, 108,723,866 bytes. Dot-files
+    # (macOS's ._* and .DS_Store) are not counted; they are not copied either.
+    # scripts/mirror_planktonset1.py refuses to package anything else, and
+    # tests/test_planktonset1_importer.py pins the two sets of numbers equal.
+    EXPECTED_CLASSES: ClassVar[int] = 121
+    EXPECTED_FILES: ClassVar[int] = 60_736
+    EXPECTED_BYTES: ClassVar[int] = 108_723_866
+    # class_tree_digest() of that tree: every image's bytes AND class, whatever the route.
+    # None skips the check; set from the copy pinned in archive_mirrors.
+    EXPECTED_TREE_SHA256: ClassVar[Optional[str]] = None
 
     # Matched as a PREFIX, and searched for rather than walked to. The path used to be
     # hard-coded as `0127422/2.3/data/0-data/FINAL_Plankton_Segments_12082014` — five
@@ -2549,16 +2865,36 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     SEGMENTS_DIR_PREFIX: ClassVar[str] = "FINAL_Plankton_Segments"
 
     def _download_and_extract(self):
-        """Fetch the on-demand tarball ourselves, then hand it to the ordinary path."""
-        if not self.manual_download_local_file_names and self.download_uris:
-            # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
-            # structure it is given, and _prepare_imagefolder does Path(self.extracted_dirs).
-            self.manual_download_local_file_names = str(
-                self._fetch_archive_verified(
-                    self._downloadable_uris() if isinstance(self.download_uris, str) else self.download_uris[0],
-                    self.raw_dir / "0127422.2.3.tar.gz",
+        """Obtain the archive — a pinned mirror first, the generator last — then extract it.
+
+        A hand-downloaded archive (``manual_download_local_file_names``) shadows both, as
+        everywhere else.
+        """
+        if not self.manual_download_local_file_names:
+            archive, mirror_failures = self._fetch_from_mirrors()
+
+            if archive is None and self.download_uris:
+                try:
+                    archive = self._fetch_archive_verified(
+                        self._downloadable_uris() if isinstance(self.download_uris, str) else self.download_uris[0],
+                        self.raw_dir / "0127422.2.3.tar.gz",
+                    )
+                except RuntimeError as e:
+                    if not mirror_failures:
+                        raise
+                    tried = "\n".join(f"  - {failure}" for failure in mirror_failures)
+                    raise RuntimeError(f"{e}\nThe pinned mirror(s) were tried first and failed too:\n{tried}") from e
+
+            if archive is None and mirror_failures:
+                raise RuntimeError(
+                    "Every pinned mirror failed and download_uris is empty:\n"
+                    + "\n".join(f"  - {failure}" for failure in mirror_failures)
                 )
-            )
+
+            if archive is not None:
+                # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
+                # structure it is given, and _prepare_imagefolder does Path(self.extracted_dirs).
+                self.manual_download_local_file_names = str(archive)
 
         return super()._download_and_extract()
 
@@ -2579,8 +2915,77 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
         )
         return find_class_root(root)
 
+    def _verify_class_tree(self, segments_root: Path) -> None:
+        """Refuse a class tree that is not the accession's, before anything is copied.
+
+        Counted the way :meth:`_prepare_imagefolder` copies (:func:`class_tree_files`): the
+        non-dot folders directly under ``segments_root``, and every non-dot file inside
+        them. Then, when ``EXPECTED_TREE_SHA256`` is set, the tree's digest, which also
+        catches an image changed in place or moved to another class. Before the copy and
+        not after it, because a copied imagefolder is REUSED by later runs without being
+        looked at again (``imagefolder_is_complete`` asks only whether it holds a file),
+        so a wrong tree that reached it would stay wrong.
+
+        On failure the extraction is removed as well (:meth:`_discard_extraction`).
+        ``datasets`` keys extractions on the archive's path and reuses any non-empty one,
+        so an extraction cut short by a killed run would otherwise fail this check on
+        every later run, however good the archive.
+
+        Raises:
+            RuntimeError: Naming what was found, what was expected, and the archive.
+        """
+        files = class_tree_files(segments_root)
+        classes = {relative.split("/", 1)[0] for relative, _ in files}
+        found = (len(classes), len(files), sum(path.stat().st_size for _, path in files))
+        expected = (self.EXPECTED_CLASSES, self.EXPECTED_FILES, self.EXPECTED_BYTES)
+
+        problem = None
+        if found != expected:
+            problem = (
+                f"holds {found[0]} classes / {found[1]} files / {found[2]} bytes, but accession 0127422 v2.3 has "
+                f"{expected[0]} / {expected[1]} / {expected[2]}"
+            )
+        elif self.EXPECTED_TREE_SHA256 and (digest := class_tree_digest(files)) != self.EXPECTED_TREE_SHA256:
+            problem = (
+                f"has the right counts but tree digest {digest}, not {self.EXPECTED_TREE_SHA256}: some image's "
+                f"bytes or class differ from the published tree"
+            )
+
+        if problem:
+            discarded = self._discard_extraction()
+            retry = (
+                f"The extraction at {discarded} was removed, so the next run extracts the archive again; if it "
+                f"fails the same way, the archive"
+                if discarded
+                else "The archive"
+            )
+            raise RuntimeError(
+                f"«{self.human_readable_name or self.hf_dataset_name}»: the class tree at {segments_root} {problem}. "
+                f"Nothing was copied. {retry} ({self.manual_download_local_file_names or self.extracted_dirs}) is "
+                f"incomplete or not the accession's: remove it (a downloaded copy is fetched again), or rebuild it "
+                f"with scripts/mirror_planktonset1.py."
+            )
+
+        verified = "counts and tree digest" if self.EXPECTED_TREE_SHA256 else "counts"
+        logger.info(f"Class tree verified ({verified}): {found[0]} classes, {found[1]} files, {found[2]} bytes.")
+
+    def _discard_extraction(self) -> Optional[Path]:
+        """Remove this run's extraction if it lives under ``raw_dir``; return what was removed.
+
+        Only an extraction ``datasets`` made inside this importer's own ``raw_dir`` is
+        touched, never a directory somewhere else that ``extracted_dirs`` was pointed at.
+        """
+        if not self.extracted_dirs:
+            return None
+        extracted = Path(self.extracted_dirs).resolve()
+        if extracted.is_dir() and extracted != self.raw_dir.resolve() and extracted.is_relative_to(self.raw_dir.resolve()):
+            rmtree(extracted, ignore_errors=True)
+            return extracted
+        return None
+
     def _prepare_imagefolder(self):
         segments_root = self._segments_root()
+        self._verify_class_tree(segments_root)
         logger.info(f"Copying PlanktonSet-1 class folders from {segments_root}.")
 
         for plankton_class_dir in tqdm(
