@@ -1,0 +1,373 @@
+{
+ "format": 1,
+ "repo_id": "mofomo/raw-plankton-datasets",
+ "revision": "a154434e4a73a1067957a07432d300cf07632f22",
+ "manifest_updated": "2026-12-17",
+ "manifest_sha256": "528b8a78c371592c3fd65e9ba140849492a7c7057181fb81b79f7e187bce54b6",
+ "sources": {
+  "isiisnet": [
+   {
+    "path": "isiisnet/113146.tar",
+    "size": 794981376,
+    "sha256": "5cd7c8769981d0bf9ee6e3ab7872c78d92dc0d591602ee5b2e9aab7afa845e3e",
+    "origin": "https://www.seanoe.org/data/00908/101950/data/113146.tar",
+    "route": "download"
+   }
+  ],
+  "whoi": [
+   {
+    "path": "whoi/index.php",
+    "size": 1158978503,
+    "sha256": "77729c935d7e149d425a1491a1c9ee5f41be8c307d9220a8ce2b698e79425379",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/5bf89ef0-0155-5ac2-923b-f2a8578c963a/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/47fd5f1d-index.php",
+    "size": 1582802029,
+    "sha256": "78e0ebfe947c3acb6ec844ed29a93cf39e763ab1094c82dda7a4207cf8b660c5",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/e1fd23e9-1b79-51a8-a165-1f9bb30177d8/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/c7f12e74-index.php",
+    "size": 1741094189,
+    "sha256": "b899b5ba1f63e689eb6035f64a6b8ad7528dc1d463ab2442812db8b0aed05c25",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/67fd1c6a-9268-58f6-808d-a757bf49a345/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/4ce61694-index.php",
+    "size": 2166125606,
+    "sha256": "f969f158d3a704168c1b4784cdff43f6a9c3cba2cba748941e60485de0c8cf36",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/c1b63530-b104-5a1f-a8b3-f55898f788e7/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/19bdf6c5-index.php",
+    "size": 1919169064,
+    "sha256": "7f29c0ac592d9acd722ecb53a7b98304e5249ca9c2ec12df187220035af2fad4",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/7d6bd792-3fad-59aa-8906-af1fb377115e/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/50ee345e-index.php",
+    "size": 3576053241,
+    "sha256": "e45966822fc75d390a356d338842ac679465944ec67f9a7f85db8b1b5cb63000",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/18b14b5a-2a68-5f85-845f-1c1591a8f1a6/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/9e0c60db-index.php",
+    "size": 2311576578,
+    "sha256": "37fa9a98c088b9fae1804cd53f33b3bd9e58b97ac62eeb0e4d551c021a413377",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/c9bf8e43-fa1c-5fd7-9328-04598db52c2e/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/88a3e89f-index.php",
+    "size": 1741523504,
+    "sha256": "d3006decbe59e5d946cbe940c5a04a1765a0a9c6af9973dbe22385ac0aa50c97",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/ff635112-6337-5b34-9354-4035847dae24/download",
+    "route": "download"
+   },
+   {
+    "path": "whoi/838b87c2-index.php",
+    "size": 734089834,
+    "sha256": "9fc1ece18258d327ae1c5a56109002125b78f03395015d8c6033bfbacc0a746f",
+    "origin": "https://darchive.mblwhoilibrary.org/bitstreams/6968c380-3713-57b1-bdca-5b21e514a996/download",
+    "route": "download"
+   }
+  ],
+  "flowcamnet": [
+   {
+    "path": "flowcamnet/113201.tar",
+    "size": 941868032,
+    "sha256": "bb725c518eb4e4a9ca11b4bc92a38ec3f161e58fc7fef75f825ce1b41eb426c3",
+    "origin": "https://www.seanoe.org/data/00908/101961/data/113201.tar",
+    "route": "download"
+   }
+  ],
+  "lensless": [
+   {
+    "path": "lensless/lensless_dataset.zip",
+    "size": 33604671,
+    "sha256": "88f03e0af61705c94dd3399f45bfa084e2d523a58bcb07bf3622bdcbb925f9c1",
+    "origin": "https://github.com/Inria-Chile/planktonzilla/blob/main/planktonzilla/dataset_import/public_data/lensless_dataset.zip",
+    "route": "bundled"
+   }
+  ],
+  "medplanktonset": [
+   {
+    "path": "medplanktonset/IFCB_images.zip",
+    "size": 1514146248,
+    "sha256": "7fafeb69b1c4f7379203112ba88fc22f9f5acf97fcccdb5363e1d8c5989302ab",
+    "origin": "https://zenodo.org/records/15471023/files/IFCB_images.zip?download=1",
+    "route": "download"
+   }
+  ],
+  "uvp6net": [
+   {
+    "path": "uvp6net/119452.tar",
+    "size": 585603182,
+    "sha256": "0d109d8590cd23263ae1b42abe668ab967c870be353709a31ead7d814990e935",
+    "origin": "https://www.seanoe.org/data/00908/101948/data/119452.tar",
+    "route": "download"
+   }
+  ],
+  "zoocamnet": [
+   {
+    "path": "zoocamnet/113094.tar",
+    "size": 4830119424,
+    "sha256": "bb8a5e1ea9501f41c55a7e687309438a54be3f130368a5031f5cb41ad04d846e",
+    "origin": "https://www.seanoe.org/data/00907/101928/data/113094.tar",
+    "route": "download"
+   }
+  ],
+  "zooscan": [
+   {
+    "path": "zooscan/113141.tar",
+    "size": 10640873984,
+    "sha256": "b7c3be66e410d6dbe11cc720a5d4a4abe1bb384bdd388aa28b2eeb43611c5810",
+    "origin": "https://www.seanoe.org/data/00446/55741/data/113141.tar",
+    "route": "download"
+   }
+  ],
+  "planktonset1.0": [
+   {
+    "path": "planktonset1.0/0127422.2.3.tar.gz",
+    "size": 536666648,
+    "sha256": "6070d9beecbf8071d3b50b32ebb35f8b24e842bb7a6f9bcba4feff37b44470ed",
+    "origin": "https://www.ncei.noaa.gov/archive/archive-management-system/OAS/bin/prd/jquery/download/127422.2.3.tar.gz",
+    "route": "download"
+   }
+  ],
+  "syke_ifcb_2022": [
+   {
+    "path": "syke_ifcb_2022/phytoplankton_labeled.zip",
+    "size": 508905214,
+    "sha256": "0c47acd8dfad46829fe42758a6c24adcdb5e6f2456be4ced975cbb9de9644704",
+    "origin": "https://b2share.eudat.eu/records/xvnrp-7ga56/files/phytoplankton_labeled.zip?download=1",
+    "route": "download"
+   }
+  ],
+  "planktoscope": [
+   {
+    "path": "planktoscope/124113.tar",
+    "size": 1795033007,
+    "sha256": "f5e317eee7c8bc60b23ab9654356094bde6120901c5de4f34b80bbe4b0a47a22",
+    "origin": "https://www.seanoe.org/data/00989/110078/data/124113.tar",
+    "route": "download"
+   }
+  ],
+  "global_uvp5": [
+   {
+    "path": "global_uvp5/121258.zip",
+    "size": 35820758330,
+    "sha256": "1beac2e9554a246d31da8bd8e910f85f9c2fe147ddee1ca163d59b1c9c00f4bf",
+    "origin": "https://www.seanoe.org/data/00964/107583/data/121258.zip",
+    "route": "download"
+   },
+   {
+    "path": "global_uvp5/120871.zip",
+    "size": 1969092428,
+    "sha256": "7a513b3c0c5ae9193e12c1c05d6959fb1db2d7bb222cf49a1039888b17e59092",
+    "origin": "https://www.seanoe.org/data/00964/107583/data/120871.zip",
+    "route": "download"
+   }
+  ],
+  "zoolake": [
+   {
+    "path": "zoolake/data.zip",
+    "size": 492466237,
+    "sha256": "ce038e19af73dd5aff0beb9ed0dc012bb0314efeb341337667b62d1e1c383d4f",
+    "origin": "https://opendata.eawag.ch/dataset/52b6ba86-5ecb-448c-8c01-eec7cb209dc7/resource/1cc785fa-36c2-447d-bb11-92ce1d1f3f2d/download/data.zip",
+    "route": "download"
+   }
+  ],
+  "jedioceans": [
+   {
+    "path": "jedioceans/CPICS_Validated.zip",
+    "size": 22978660413,
+    "sha256": "7107d1cc946275df51c2304f4473e9ad038eef2ed81cb289412d19a08f847931",
+    "origin": "https://dbarchive.biosciencedbc.jp/data/jedisystem-oceansdb/LATEST/CPICS_Validated.zip",
+    "route": "download"
+   }
+  ],
+  "sykezooscan2024": [
+   {
+    "path": "sykezooscan2024/6fa42787-9772-41a5-a6fc-0dde489ed908.zip",
+    "size": 79363785,
+    "sha256": "0a309fa8774b467de491115d40ab0cc95c7be75d0b7925ce4ddf8d513418710c",
+    "origin": "https://etsin.fairdata.fi/dataset/6fa42787-9772-41a5-a6fc-0dde489ed908",
+    "route": "fairdata"
+   }
+  ],
+  "frepj": [
+   {
+    "path": "frepj/Zooplankton_images.zip",
+    "size": 963090073,
+    "sha256": "c9dd4b937864521472fcefb3374c2e6ed77a7825b5a9df513034a73c6077481e",
+    "origin": "https://ndownloader.figshare.com/files/48928918",
+    "route": "download"
+   },
+   {
+    "path": "frepj/Table_S1.csv",
+    "size": 14088,
+    "sha256": "34fbbf7c81c296080b3478bceeab2fa2dd6e5e84c83bf1c714efbf1ed7f44b70",
+    "origin": "https://ndownloader.figshare.com/files/49092727",
+    "route": "sidecar"
+   },
+   {
+    "path": "frepj/Table_S3.csv",
+    "size": 6064306,
+    "sha256": "fc9366f5ed8ef82d12af9c826d7f7b18072015c7b74149a6bc3b82d5bb8015e6",
+    "origin": "https://ndownloader.figshare.com/files/49092739",
+    "route": "sidecar"
+   },
+   {
+    "path": "frepj/Table_S4.csv",
+    "size": 2527004,
+    "sha256": "bef571e8f34a68500f83b45b90ba7379e44f4f2afbab27ed64fc6894db8b038d",
+    "origin": "https://ndownloader.figshare.com/files/49092742",
+    "route": "sidecar"
+   }
+  ],
+  "daplankton": [
+   {
+    "path": "daplankton/a53a55a9-a591-404a-a372-d657d7efb89f.zip",
+    "size": 2739982748,
+    "sha256": "a7174e3b60259a0cc537f7680792a19171a3ac3d9aeddddd9e2bf67127938a99",
+    "origin": "https://etsin.fairdata.fi/dataset/a53a55a9-a591-404a-a372-d657d7efb89f",
+    "route": "fairdata"
+   }
+  ],
+  "tara_pacific_bongo": [
+   {
+    "path": "tara_pacific_bongo/ecotaxa_project_11370.tsv",
+    "size": 19065523,
+    "sha256": "1197bf198dee1999bd83a84ea4b5ca1ed93bb049e4c931e25452ad5917dd21e7",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/11370/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_bongo/ecotaxa_project_11369.tsv",
+    "size": 30421183,
+    "sha256": "addc8524e0b426d632c9ece60040f10c57f1cc796361dd5f33af5e5c572c7215",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/11369/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_bongo/vignettes-00000-of-00002.tar",
+    "size": 1999994880,
+    "sha256": "490987c6bb6ae853c12c89aa47bcffdae0f07a68bbb1c18326cd4e3f29e61cbf",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_bongo/vignettes-00001-of-00002.tar",
+    "size": 44072960,
+    "sha256": "36abd8198dfcfb5c7a15d44024144fc8ff04bee2ac0259fe574705f12ea93988",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   }
+  ],
+  "tara_pacific_decknet": [
+   {
+    "path": "tara_pacific_decknet/ecotaxa_project_11353.tsv",
+    "size": 72811240,
+    "sha256": "e98b093d736f2aadb31aa270d8fda133e1cdb0e8e40a29f284ad9ed548f7e4eb",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/11353/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_decknet/ecotaxa_project_11341.tsv",
+    "size": 146332877,
+    "sha256": "8b86f2847e7c05f0f10e3353750ef7fa59df0ca046860aac2647e9729051faff",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/11341/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_decknet/vignettes-00000-of-00005.tar",
+    "size": 1999994880,
+    "sha256": "6fcc89a4560993e10ac92a8f67ad3f4b58e505e7d11fa4e0f4de7d41588918c7",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_decknet/vignettes-00001-of-00005.tar",
+    "size": 2000005120,
+    "sha256": "01cf197be8087e361b7a286af7466e08b72fa839b80b80b19f8a904c1cbd4cb2",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_decknet/vignettes-00002-of-00005.tar",
+    "size": 2000005120,
+    "sha256": "bdc075e6470d96588a9b8f0817b356d3dace5e03a4b9c2c4d63eb9e8e0886772",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_decknet/vignettes-00003-of-00005.tar",
+    "size": 2000005120,
+    "sha256": "7b6f3ff636ef744fd85a422447c874bdfa9c07e4c85d5c8bea8abb8ce8cf5f7f",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_decknet/vignettes-00004-of-00005.tar",
+    "size": 462612480,
+    "sha256": "0e3d16d8a982b2d68735c178cf50b4e2bff3b738f0b162adba1f6f1f8f41e409",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   }
+  ],
+  "tara_pacific_hsn": [
+   {
+    "path": "tara_pacific_hsn/ecotaxa_project_11292.tsv",
+    "size": 38831156,
+    "sha256": "35712cf40840334a6aa2b7efae51ab2235925b194dbacaa6c493c71625e65d1c",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/11292/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_hsn/vignettes-00000-of-00002.tar",
+    "size": 1999994880,
+    "sha256": "8a758aa681eb6c8b40cd75fd440da0a49d66e39350347276c4b3a35c0457a5cb",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   },
+   {
+    "path": "tara_pacific_hsn/vignettes-00001-of-00002.tar",
+    "size": 126699520,
+    "sha256": "d686f07269e17cdc09a6af071c9c2f72194d4aaff52e365ccacd54593531ccf0",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   }
+  ],
+  "tara_pacific_manta": [
+   {
+    "path": "tara_pacific_manta/ecotaxa_project_1344.tsv",
+    "size": 18015119,
+    "sha256": "ba09daaac17edac050cc62e786236c5847c5da02be38cbf97ae0d148968d544e",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/1344/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_manta/ecotaxa_project_1345.tsv",
+    "size": 4020448,
+    "sha256": "1a2bc2401cd3cd1ffa2a3b59ca05f83b9cdfc19248bb2043d97e52556fb46971",
+    "origin": "https://ecotaxa.obs-vlfr.fr/api/object_set/1345/query",
+    "route": "ecotaxa-manifest"
+   },
+   {
+    "path": "tara_pacific_manta/vignettes-00000-of-00001.tar",
+    "size": 1583513600,
+    "sha256": "719746d726ef6fde6a62526f49832c3cfaf7ec7520f8ef62093e0dcef16d848a",
+    "origin": "https://ecotaxa.obs-vlfr.fr/vault",
+    "route": "ecotaxa-vault"
+   }
+  ]
+ }
+}

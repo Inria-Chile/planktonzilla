@@ -2,8 +2,13 @@
 (c) Inria
 """
 
+import itertools
+
 import pytest
+from huggingface_hub import constants as hub_constants
 from hydra.core.global_hydra import GlobalHydra
+
+from planktonzilla.dataset_import import source_backup
 
 
 @pytest.fixture(autouse=True)
@@ -26,3 +31,129 @@ def _reset_global_hydra():
 @pytest.fixture()
 def hydra_conf_path():
     return "./../configs"
+
+
+@pytest.fixture(autouse=True)
+def real_hub_guard(request, monkeypatch):
+    """Fail any test that reaches the real Hugging Face Hub through ``source_backup``.
+
+    Every import takes its raw files from the Hub backup unless told otherwise, the repo
+    behind it is gated, and a developer's container has ``HF_TOKEN`` set. A test that
+    builds a real source and forgets to choose its route would download tens of
+    gigabytes on that machine and get a 401 on the next one. So the two functions through
+    which ``source_backup`` talks to the Hub are a refusal in every test:
+
+      * a test OF the backup route puts ``tests.backup_doubles.FakeHub`` over the refusal
+        (``FakeHub(...).install(monkeypatch)``), or replaces
+        ``source_backup.fetch_backup_file`` / ``probe_backup_file``;
+      * a test of the publisher route says so (``raw_files_from="origin"``).
+
+    The refusal is ``pytest.fail``, whose exception is not an ``Exception``: the code
+    around these two calls catches ``Exception`` to turn a failing Hub into a fallback to
+    the publisher, and would file an ordinary error as one more reason to fall back. A
+    refusal that was swallowed all the same (``except BaseException``, a bare thread)
+    fails the test when it ends.
+
+    Yields the list of refusals so far, for the tests of the guard itself: one that
+    trips it on purpose empties the list.
+    """
+    refused = []
+
+    def refusing(function):
+        def refuse(*args, **kwargs):
+            # The file's coordinates only, never the arguments as they came: one of them is the token.
+            if function == "hf_hub_download":
+                repo_id = kwargs.get("repo_id", args[0] if args else "?")
+                filename = kwargs.get("filename", args[1] if len(args) > 1 else "?")
+                asked = f"«{filename}» of {repo_id}"
+            else:
+                asked = str(kwargs.get("url", args[0] if args else "?")).split("?", 1)[0]
+            message = (
+                f"This test reached the real Hugging Face Hub: source_backup.{function} was called for {asked}. "
+                "No test may use the network. To test the backup route, install tests.backup_doubles.FakeHub "
+                "(FakeHub(...).install(monkeypatch)) or replace source_backup.fetch_backup_file / probe_backup_file; "
+                'to test the publisher route, build the importer with raw_files_from="origin".'
+            )
+            refused.append(message)
+            pytest.fail(message)
+
+        return refuse
+
+    for function in ("hf_hub_download", "get_hf_file_metadata"):
+        monkeypatch.setattr(source_backup, function, refusing(function))
+    failed_before = request.session.testsfailed
+    yield refused
+    # A test already reported as failed is not failed a second time here.
+    if refused and request.session.testsfailed == failed_before:
+        pytest.fail(f"{refused[0]} (The failure raised at that moment was swallowed by the code under test.)")
+
+
+@pytest.fixture(autouse=True)
+def no_remembered_outage():
+    """Start every test with nothing remembered about the backup.
+
+    ``source_backup`` remembers, for the whole process, that the backup repo refused a
+    request or could not be reached, and answers the next request from that memory
+    without asking. The memory is keyed by the repo, and every test that uses
+    ``tests.backup_doubles`` asks the same synthetic one: left alone, the refusal one test
+    scripts would be the answer the next test gets, whatever it scripted, and which test
+    fails would depend on the order they ran in.
+
+    A test OF the memory needs no opt-out: it starts empty, like every other, and puts a
+    clock of its own in place of the module's (``tests.backup_doubles.FakeClock``).
+    """
+    source_backup.forget_outages()
+    yield
+    source_backup.forget_outages()
+
+
+@pytest.fixture(autouse=True)
+def backup_waits(monkeypatch):
+    """Let no test wait while ``source_backup`` waits: its pauses are written down instead of slept.
+
+    Before it asks the Hub again, ``fetch_backup_file`` waits several seconds and
+    ``probe_backup_file`` two, through a ``sleep`` argument that an importer has no
+    reason to pass. Its default is bound when the function is defined, so replacing
+    ``time.sleep`` in a test changes nothing, and every test of a failure that is worth
+    another attempt would really wait. Here the DEFAULT of both functions is a list's
+    ``append`` for the length of the test; a caller that passes its own ``sleep`` is
+    served as usual.
+
+    Yields that list: the seconds each pause would have lasted, in order.
+    """
+    waited = []
+    for function in (source_backup.fetch_backup_file, source_backup.probe_backup_file):
+        monkeypatch.setitem(function.__kwdefaults__, "sleep", waited.append)
+    yield waited
+
+
+_LOGIN_HOMES = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def no_saved_hub_login(monkeypatch, tmp_path_factory):
+    """Keep every test away from the Hub login saved on this machine.
+
+    Asked for a token and given none, ``huggingface_hub`` falls back to the login that
+    ``hf auth login`` saved, and that is more than a read: a login made in a browser is
+    REFRESHED over the network when it is close to expiry, and written back. A test that
+    leaves the token to the client (the importers do, whenever ``HF_TOKEN`` is unset)
+    would therefore pass or fail by who runs it, send a developer's credentials to
+    whatever stands in for the Hub, and could rewrite their login. So the two files the
+    client keeps a login in are, for every test, files of a directory of its own that do
+    not exist. ``HF_OIDC_RESOURCE`` goes for the same reason: where it is set (a CI job
+    with a trusted publisher) the client exchanges a token over the network before it
+    looks anywhere else.
+
+    The environment's ``HF_TOKEN`` is left as it is: the importer configs read it, and the
+    doubles record it as a placeholder.
+
+    Yields the path of the absent token file, for a test that wants a saved login to be
+    found: it makes the file's directory and writes a token of its own there.
+    """
+    home = tmp_path_factory.getbasetemp() / "hub-logins" / str(next(_LOGIN_HOMES))
+    monkeypatch.setattr(hub_constants, "HF_TOKEN_PATH", str(home / "token"))
+    # ``raising=False``: a client from before logins could be refreshed has no such file to keep away from.
+    monkeypatch.setattr(hub_constants, "HF_STORED_TOKENS_PATH", str(home / "stored_tokens"), raising=False)
+    monkeypatch.delenv("HF_OIDC_RESOURCE", raising=False)
+    yield home / "token"
