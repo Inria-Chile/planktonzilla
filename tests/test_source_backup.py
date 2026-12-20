@@ -77,6 +77,7 @@ from tqdm import tqdm
 
 from planktonzilla.dataset_import import source_backup as sb
 
+from . import conftest
 from .backup_doubles import (
     ALLOWANCE_USED_UP,
     AMBIENT_TOKEN,
@@ -418,6 +419,10 @@ def test_a_file_must_be_a_mapping(entry):
         "alpha//a.zip",
         "alpha/",
         "alpha\\a.zip",
+        # A backslash INSIDE the source's own folder: where it is a separator, the path names another place
+        # than the one that was checked.
+        "alpha/a\\b.zip",
+        "alpha/..\\b.zip",
         "alpha/a\x00.zip",
         "a.zip",
         "alpha",
@@ -429,6 +434,40 @@ def test_a_path_must_be_plain_relative_and_inside_its_own_source_folder(path):
     # A path that leaves its source's folder would let one source's pins name another's file.
     message = _refusal(_file("path", path))
     assert "«alpha» file 0" in message and "path" in message
+
+
+# Segments that Windows reads as naming a drive. The client reads every segment of a file's name that way, on
+# every system, so that a file fetched on one cannot leave its directory on another.
+DRIVE_LIKE_PATHS = ["alpha/c:archive.zip", "alpha/tables/C:notes.tsv", "alpha/c:", "alpha/1:a.zip", "alpha/é:a.zip"]
+
+
+@pytest.mark.parametrize("path", DRIVE_LIKE_PATHS)
+def test_a_path_the_hub_client_would_refuse_to_download_is_refused_with_the_pins(path):
+    # The client checks the name before it sends anything and raises a plain ValueError. Left to the first
+    # download, that would read as a transfer that failed: retried with its waits, then held against the
+    # whole repo, in every build, although the Hub was asked nothing. Found here, it names the pins file.
+    message = _refusal(_file("path", path))
+    assert "«alpha» file 0" in message and repr(path) in message and "not a plain relative path" in message
+
+
+def test_no_path_the_pins_accept_is_one_the_installed_client_refuses_to_download():
+    refuse = getattr(importlib.import_module("huggingface_hub._local_folder"), "_validate_relative_filename", None)
+    if refuse is None:
+        pytest.skip("this client checks no file name before it downloads")
+    with pytest.raises(ValueError, match="Invalid filename"):
+        refuse("alpha/c:archive.zip")
+    accepted = []
+    spellings = ["ab:c.zip", ":a.zip", "a.zip:", "a:b:c", "..a/b...zip", "~/a.zip", "$HOME/a.zip", "con", "a b.zip", "é/ü.zip"]
+    for path in [A_ZIP, *DRIVE_LIKE_PATHS, *(f"alpha/{spelling}" for spelling in spellings)]:
+        try:
+            sb.validate_backup_pins(_file("path", path))
+        except ValueError:
+            continue
+        refuse(path)
+        accepted.append(path)
+    # A colon anywhere else in a name is no drive: the rule refuses what the client refuses, and no more than that.
+    assert {A_ZIP, "alpha/ab:c.zip", "alpha/:a.zip", "alpha/a.zip:", "alpha/con"} <= set(accepted)
+    assert not set(accepted) & set(DRIVE_LIKE_PATHS)
 
 
 def test_a_path_may_be_listed_only_once():
@@ -918,12 +957,20 @@ def test_a_relative_directory_gives_the_same_absolute_path_fetched_or_reused(hub
 
 
 @pytest.mark.parametrize("damaged", [bytes(len(ARCHIVE)), ARCHIVE[:-1], b""], ids=["other-bytes", "truncated", "empty"])
-def test_a_copy_that_is_not_the_pinned_file_is_discarded_and_fetched_again(hub, tmp_path, damaged):
+def test_a_copy_that_is_not_the_pinned_file_is_discarded_and_fetched_again(hub, tmp_path, caplog, damaged):
     target = _fetch(hub, tmp_path)
     _rot(target, damaged)
+    caplog.set_level(logging.WARNING, logger=sb.logger.name)
+    caplog.clear()
 
     assert _fetch(hub, tmp_path) == target
     assert target.read_bytes() == ARCHIVE
+    # Said, with what is wrong with it: a copy that keeps rotting is a disk to look at.
+    [said] = [record.getMessage() for record in caplog.records]
+    assert said.startswith(
+        f"The copy of «{A_ZIP}» of the backup {REPO_ID}@{REVISION[:12]} at {target} is not the pinned file ("
+    )
+    assert said.endswith("); fetching it again.") and sb.pin_problem(target, hub.entry(A_ZIP)) is None
     _first, second = hub.calls
     # Really transferred: the client, asked with the bad copy still in place, would have handed it back.
     assert second.outcome == "written"
@@ -986,6 +1033,63 @@ def test_the_token_is_passed_on_and_an_empty_one_is_no_token(hub, tmp_path, give
     _fetch(hub, tmp_path, token=given)
     sb.probe_backup_file(hub.backup("alpha"), hub.entry(A_ZIP), token=given)
     assert [call.token for call in hub.calls] == [passed, passed]
+
+
+# One token as a variable may hold it: read from a file that ends in a newline, from an env file with CRLF
+# line ends, pasted with a blank, or wrapped by whatever printed it.
+DIRTY_SPELLINGS = [
+    TOKEN + "\n",
+    TOKEN + "\r\n",
+    TOKEN + "\r",
+    TOKEN + " ",
+    "\t" + TOKEN,
+    "test-\r\ntoken",
+    " \n" + TOKEN + " \r\n",
+]
+BLANK_TOKENS = ["\n", "\r\n", " ", " \t\r\n "]
+
+
+@pytest.mark.parametrize("spelled", DIRTY_SPELLINGS, ids=repr)
+def test_a_token_reaches_the_client_without_the_line_ends_and_blanks_it_came_with(hub, tmp_path, spelled):
+    # The client cleans a token it finds by itself and sends one it is HANDED as it came. A line end in the
+    # ``Authorization`` header is refused by the HTTP layer, in an error that quotes the header in full.
+    _fetch(hub, tmp_path, token=spelled)
+    _probe(hub, token=spelled)
+    assert [call.token for call in hub.calls] == [TOKEN, TOKEN]
+
+
+@pytest.mark.parametrize("blank", BLANK_TOKENS, ids=repr)
+def test_a_token_that_is_nothing_but_blanks_is_no_token(hub, tmp_path, blank):
+    _fetch(hub, tmp_path, token=blank)
+    _probe(hub, token=blank)
+    assert [call.token for call in hub.calls] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("given", "cleaned"),
+    [
+        (None, None),
+        ("", None),
+        (TOKEN, TOKEN),
+        *[(spelled, TOKEN) for spelled in DIRTY_SPELLINGS],
+        *[(blank, None) for blank in BLANK_TOKENS],
+        # Only CR and LF go from the middle: a blank there is part of what was given, and not this code's to judge.
+        ("test token", "test token"),
+        ("test\ttoken\n", "test\ttoken"),
+    ],
+    ids=repr,
+)
+def test_a_cleaned_token_has_no_line_end_anywhere_and_no_blank_around_it(given, cleaned):
+    assert sb.clean_token(given) == cleaned
+
+
+def test_a_token_is_cleaned_exactly_as_the_installed_client_cleans_the_ones_it_finds_by_itself():
+    # ``HF_TOKEN=<token>\n`` works when the client reads the variable. It must work the same handed over.
+    theirs = getattr(importlib.import_module("huggingface_hub.utils._auth"), "_clean_token", None)
+    if theirs is None:
+        pytest.skip("this client has no ``_clean_token`` to hold ours against")
+    for spelled in [TOKEN, "", "test token", "\x0b" + TOKEN + "\x0c", "te\nst\r-to\r\nken", *DIRTY_SPELLINGS, *BLANK_TOKENS]:
+        assert sb.clean_token(spelled) == theirs(spelled), repr(spelled)
 
 
 def test_the_progress_bar_is_the_client_s_own_unless_silenced(hub, tmp_path):
@@ -1095,19 +1199,105 @@ def test_a_failed_transfer_leaves_nothing_for_the_next_attempt_to_build_on(hub, 
     assert backup_waits == [5]
 
 
-def test_a_download_directory_that_is_a_symlink_is_emptied_and_stays(hub, tmp_path):
-    # A file's directory moved to another disk and linked back: its content goes, the link does not.
+def _somebody_s_work(directory: Path) -> Path:
+    """A directory that is nobody's to empty, with a file and a folder in it."""
+    (directory / "thesis").mkdir(parents=True)
+    (directory / "thesis" / "chapter-1.tex").write_bytes(b"not this code's to remove")
+    (directory / "notes.txt").write_bytes(b"nor this")
+    return directory
+
+
+def test_a_download_directory_that_is_a_symlink_is_not_followed_and_what_it_leads_to_is_not_touched(hub, tmp_path, caplog):
+    # Emptying a directory goes through whatever stands in its place. Whoever can write where the copies are
+    # kept could put a link there, and the next fetch would delete what the link leads to. So the link goes,
+    # as the link it is, the file lands in a directory of its own, and the run says what it found.
+    entry = hub.entry(A_ZIP)
+    behind = _somebody_s_work(tmp_path / "somebody-s-work")
+    local_dir = tmp_path / "copies" / entry.sha256[:16]
+    local_dir.parent.mkdir()
+    _symlink(local_dir, behind)
+    caplog.set_level(logging.WARNING, logger=sb.logger.name)
+
+    fetched = _fetch(hub, tmp_path / "copies")
+
+    assert fetched == _where(tmp_path / "copies", entry) and fetched.read_bytes() == ARCHIVE
+    assert local_dir.is_dir() and not local_dir.is_symlink()
+    assert _left_in(behind) == ["notes.txt", "thesis/chapter-1.tex"]
+    assert (behind / "thesis" / "chapter-1.tex").read_bytes() == b"not this code's to remove"
+    assert [record.getMessage() for record in caplog.records] == [
+        f"The download directory of «{A_ZIP}» of the backup {REPO_ID}@{REVISION[:12]}, {local_dir}, was a symbolic link to "
+        f"{behind}: the link is removed, nothing behind it was touched, and the file is fetched into a directory of its "
+        "own. To keep the backup copies on another disk, link their parent directory instead."
+    ]
+    assert [call.outcome for call in hub.calls] == ["written"]
+    # Said once: the next run finds a directory like any other, and the copy in it.
+    caplog.clear()
+    assert _fetch(hub, tmp_path / "copies") == fetched
+    assert caplog.records == [] and len(hub.calls) == 1
+
+
+@pytest.mark.parametrize("leads_to", ["a copy that is not the pinned file", "a file", "nothing"])
+def test_a_link_in_the_place_of_a_download_directory_goes_whatever_it_leads_to(hub, tmp_path, caplog, leads_to):
+    entry = hub.entry(A_ZIP)
+    elsewhere = tmp_path / "elsewhere"
+    local_dir = tmp_path / "copies" / entry.sha256[:16]
+    local_dir.parent.mkdir()
+    if leads_to == "a copy that is not the pinned file":
+        # The one case in which the directory behind the link looks like this code's own.
+        (elsewhere / "alpha").mkdir(parents=True)
+        (elsewhere / "alpha" / "a.zip").write_bytes(b"what an earlier pin named")
+    elif leads_to == "a file":
+        elsewhere.write_bytes(b"a file, where a directory was expected")
+    _symlink(local_dir, elsewhere)
+    before = {path: path.read_bytes() for path in elsewhere.rglob("*") if path.is_file()} if elsewhere.is_dir() else {}
+    caplog.set_level(logging.WARNING, logger=sb.logger.name)
+
+    fetched = _fetch(hub, tmp_path / "copies")
+
+    assert fetched.read_bytes() == ARCHIVE and not local_dir.is_symlink()
+    assert {path: path.read_bytes() for path in before} == before
+    if leads_to == "a file":
+        assert elsewhere.read_bytes() == b"a file, where a directory was expected"
+    assert len([record for record in caplog.records if "was a symbolic link to" in record.getMessage()]) == 1
+
+
+def test_a_verified_copy_reached_through_a_linked_download_directory_is_reused_and_nothing_is_removed(hub, tmp_path, caplog):
+    # Nothing is emptied for a copy that is the pinned file, so there is nothing to protect: the bytes were
+    # hashed, wherever they are kept. The link is replaced only by a fetch.
+    entry = hub.entry(A_ZIP)
+    behind = _somebody_s_work(tmp_path / "another-disk")
+    (behind / "alpha").mkdir()
+    (behind / "alpha" / "a.zip").write_bytes(ARCHIVE)
+    local_dir = tmp_path / "copies" / entry.sha256[:16]
+    local_dir.parent.mkdir()
+    _symlink(local_dir, behind)
+    caplog.set_level(logging.WARNING, logger=sb.logger.name)
+
+    assert _fetch(hub, tmp_path / "copies") == _where(tmp_path / "copies", entry)
+
+    assert local_dir.is_symlink() and hub.calls == [] and caplog.records == []
+    assert _left_in(behind) == ["alpha/a.zip", "notes.txt", "thesis/chapter-1.tex"]
+    # A forced fetch has to empty the directory, and does not empty this one.
+    fetched = _fetch(hub, tmp_path / "copies", force=True)
+    assert fetched.read_bytes() == ARCHIVE and not local_dir.is_symlink()
+    assert _left_in(behind) == ["alpha/a.zip", "notes.txt", "thesis/chapter-1.tex"]
+
+
+def test_the_copies_are_kept_on_another_disk_by_linking_their_parent_directory(hub, tmp_path, caplog):
+    # Only a file's own directory is looked at: the directory the copies are kept in may be a link, as may
+    # any directory above it, and a copy that is not the pinned file is replaced there, on the other disk.
     entry = hub.entry(A_ZIP)
     (tmp_path / "other-disk").mkdir()
-    (tmp_path / "copies").mkdir()
-    _symlink(tmp_path / "copies" / entry.sha256[:16], tmp_path / "other-disk")
+    _symlink(tmp_path / "copies", tmp_path / "other-disk")
+    caplog.set_level(logging.WARNING, logger=sb.logger.name)
     target = _fetch(hub, tmp_path / "copies")
     _rot(target, bytes(len(ARCHIVE)))
 
-    assert _fetch(hub, tmp_path / "copies") == target
+    assert _fetch(hub, tmp_path / "copies") == target == _where(tmp_path / "copies", entry)
 
-    assert (tmp_path / "copies" / entry.sha256[:16]).is_symlink()
-    assert (tmp_path / "other-disk" / "alpha" / "a.zip").read_bytes() == ARCHIVE
+    assert (tmp_path / "copies").is_symlink()
+    assert (tmp_path / "other-disk" / entry.sha256[:16] / "alpha" / "a.zip").read_bytes() == ARCHIVE
+    assert not [record for record in caplog.records if "symbolic link" in record.getMessage()]
     assert [call.outcome for call in hub.calls] == ["written", "written"]
 
 
@@ -1119,13 +1309,23 @@ def test_a_directory_that_cannot_be_emptied_is_this_machine_s_fault_and_stops_th
     target = _fetch(hub, tmp_path)
     _rot(target, bytes(len(ARCHIVE)))
     refusal = PermissionError(errno.EACCES, "Permission denied")
+    stray, unlink = tmp_path / entry.sha256[:16] / "stray.bin", os.unlink
 
     def refuse(*args, **kwargs):
         raise refusal
 
-    monkeypatch.setattr(sb.os, "unlink", refuse) if stuck == "a file" else monkeypatch.setattr(sb.shutil, "rmtree", refuse)
+    def refuse_the_stray(path, *args, **kwargs):
+        # ``sb.os`` is THE os module: refused for every path, the removal of the client's bookkeeping in the
+        # subdirectories would fail first, and the stray's own removal would not be what is tested.
+        if os.fspath(path) == str(stray):
+            raise refusal
+        return unlink(path, *args, **kwargs)
+
     if stuck == "a file":
-        (tmp_path / entry.sha256[:16] / "stray.bin").write_bytes(b"")
+        stray.write_bytes(b"")
+        monkeypatch.setattr(sb.os, "unlink", refuse_the_stray)
+    else:
+        monkeypatch.setattr(sb.shutil, "rmtree", refuse)
     hub.max_calls = 5
 
     with pytest.raises(PermissionError) as raised:
@@ -1137,6 +1337,25 @@ def test_a_directory_that_cannot_be_emptied_is_this_machine_s_fault_and_stops_th
     # The Hub was not asked a second time, and nothing was recorded against it.
     assert [call.outcome for call in hub.calls] == ["written"]
     assert sb.remembered_outage(hub.backup("alpha")) is None
+
+
+def test_a_stray_file_and_links_directly_in_a_download_directory_go_and_what_the_links_lead_to_stays(hub, tmp_path):
+    # The pinned file itself sits a folder down (its path is <source>/<name>), so what lies directly in the
+    # directory was put there by somebody else: it goes like the rest, a link as the link it is.
+    entry = hub.entry(A_ZIP)
+    target = _fetch(hub, tmp_path / "copies")
+    directory = tmp_path / "copies" / entry.sha256[:16]
+    elsewhere = _somebody_s_work(tmp_path / "elsewhere")
+    (directory / "stray.bin").write_bytes(b"left by something else")
+    _symlink(directory / "a-link-to-a-directory", elsewhere)
+    (directory / "a-link-to-a-file").symlink_to(elsewhere / "notes.txt")
+    _rot(target, bytes(len(ARCHIVE)))
+
+    assert _fetch(hub, tmp_path / "copies") == target and target.read_bytes() == ARCHIVE
+
+    assert sorted(child.name for child in directory.iterdir()) == [".cache", "alpha"]
+    assert _left_in(elsewhere) == ["notes.txt", "thesis/chapter-1.tex"]
+    assert (elsewhere / "notes.txt").read_bytes() == b"nor this"
 
 
 REPO_URL = f"https://huggingface.co/datasets/{REPO_ID}"
@@ -1188,6 +1407,27 @@ def test_an_answer_that_a_retry_cannot_change_is_final(hub, tmp_path, failure, r
     # What is not about this file is remembered, in the words just used; what is about it says nothing of the rest.
     expected = None if cause == sb.FILE else (cause, error.reason)
     assert sb.remembered_outage(hub.backup("alpha")) == expected
+
+
+def test_offline_mode_is_told_apart_where_the_client_left_it_as_the_context_only(hub, tmp_path):
+    # Raised while the first one was being handled, without ``from``: Python keeps that one as the context
+    # alone. The client chains with ``from`` today, and what it is told apart by must not hang on that.
+    try:
+        raise hub_errors.OfflineModeIsEnabled("Cannot reach the Hub: offline mode is enabled.")
+    except hub_errors.OfflineModeIsEnabled:
+        try:
+            raise hub_errors.LocalEntryNotFoundError("An error happened while trying to locate the file on the Hub.")
+        except hub_errors.LocalEntryNotFoundError as error:
+            unlocated = error
+    assert unlocated.__cause__ is None and isinstance(unlocated.__context__, hub_errors.OfflineModeIsEnabled)
+    hub.fail(unlocated)
+
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, attempts=5)
+
+    assert (failed.value.cause, failed.value.lasting) == (sb.UNREACHABLE, True)
+    assert "offline mode" in failed.value.reason and "unset HF_HUB_OFFLINE" in failed.value.reason
+    assert len(hub.calls) == 1
 
 
 def test_a_missing_file_does_not_condemn_the_rest_of_the_backup(hub, tmp_path):
@@ -1455,8 +1695,36 @@ def _refused_at_a_signed_address(request):
     return http.ConnectError(f"All connection attempts failed for {SIGNED_URL}", request=request)
 
 
+def _cut_short() -> TransportError:
+    """A failure whose own words give nothing away."""
+    return TransportError("the transfer was cut short")
+
+
+def _with_the_address_in_its_context() -> TransportError:
+    # Raised while the error that quotes the address was being handled, without ``from``: Python keeps that one
+    # as the context, and a traceback prints it («During handling of the above exception, ...»).
+    error = _cut_short()
+    error.__context__ = signed_url_error()
+    return error
+
+
+def _with_the_address_in_a_note() -> TransportError:
+    error = _cut_short()
+    error.add_note(f"while downloading {SIGNED_URL}")
+    return error
+
+
+def _with_the_address_in_a_group() -> ExceptionGroup:
+    return ExceptionGroup("the parts of the transfer failed", [_cut_short(), signed_url_error()])
+
+
+def _header_refused() -> Exception:
+    """What the HTTP layer says of an ``Authorization`` header it refuses to send: all of it, as ``h11`` words it."""
+    return http.LocalProtocolError(f"Illegal header value {('Bearer ' + TOKEN).encode() + bytes(1)!r}")
+
+
 # Whether the error the client raised can be kept as the cause of the module's: only one that quotes no
-# signed address, itself or through what it was raised from.
+# signed address and no credential, itself or through what it was raised from.
 LEAKY = [
     pytest.param(lambda hub: hub.fail(signed_url_error), False, id="a-transport-error-quoting-the-address"),
     pytest.param(lambda hub: hub.corrupt(A_ZIP, times=None, data=ARCHIVE[:100]), False, id="the-client-s-own-size-check"),
@@ -1466,8 +1734,28 @@ LEAKY = [
         False,
         id="an-unreachable-hub-quoting-it",
     ),
+    # A traceback prints more of an error than what it was raised FROM: each of these is looked into as well.
+    pytest.param(lambda hub: hub.fail(_with_the_address_in_its_context), False, id="the-address-in-the-context-only"),
+    pytest.param(lambda hub: hub.fail(_with_the_address_in_a_note), False, id="the-address-in-a-note-only"),
+    pytest.param(lambda hub: hub.fail(_with_the_address_in_a_group), False, id="the-address-in-a-member-of-a-group-only"),
+    # The token, which only an error about the header it travels in has a reason to quote.
+    pytest.param(lambda hub: hub.fail(_header_refused), False, id="a-header-the-http-layer-refused"),
+    pytest.param(
+        lambda hub: hub.fail(lambda: _not_located(_header_refused())), False, id="a-file-not-located-for-such-a-header"
+    ),
+    pytest.param(
+        lambda hub: hub.fail(TransportError(f"the proxy would not pass on «Authorization: Bearer {TOKEN}»")),
+        False,
+        id="a-transport-error-quoting-the-header",
+    ),
+    pytest.param(
+        lambda hub: hub.fail(TransportError(f"the credentials {TOKEN} were not accepted")),
+        False,
+        id="a-transport-error-quoting-the-token-in-use",
+    ),
     pytest.param(lambda hub: hub.fail(GATED), True, id="a-gated-repo"),
     pytest.param(lambda hub: hub.fail(CUT), True, id="a-cut-transfer"),
+    pytest.param(lambda hub: hub.fail(_cut_short), True, id="an-error-that-quotes-nothing"),
 ]
 
 
@@ -1510,6 +1798,136 @@ def test_the_traceback_of_a_failed_fetch_prints_no_signed_address_either(hub, tm
     assert (failed.value.__cause__ is not None) is chained
     if not chained:
         assert failed.value.__context__ is None
+
+
+HEADER_REMEDY = "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters"
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [_header_refused, lambda: _not_located(_header_refused())],
+    ids=["as-it-is", "as-the-cause-of-a-file-not-located"],
+)
+def test_a_header_the_http_layer_refuses_is_the_credential_s_fault_and_no_outage_of_the_hub(hub, tmp_path, caplog, refused):
+    # Nothing was sent, so nothing can be said of the Hub, and asking again would build the same header. The
+    # reason is written here and quotes nobody: the client's words are the header, token and all.
+    hub.fail(refused)
+    caplog.set_level(logging.DEBUG)
+
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, token=TOKEN, attempts=5)
+    error, backup = failed.value, hub.backup("alpha")
+    assert sb.remembered_outage(backup, TOKEN) == (sb.ACCESS, HEADER_REMEDY)
+    sb.forget_outages()
+    probe = _probe(hub, token=TOKEN, attempts=2)
+
+    assert (error.cause, error.reason, error.remembered, error.lasting) == (sb.ACCESS, HEADER_REMEDY, False, False)
+    assert str(error) == f"Could not fetch «{A_ZIP}» of the backup {REPO_ID}@{REVISION[:12]}: {HEADER_REMEDY}."
+    assert (probe.ok, probe.cause, probe.detail, probe.remembered) == (False, sb.ACCESS, HEADER_REMEDY, False)
+    assert sb.remembered_outage(backup, TOKEN) == (sb.ACCESS, HEADER_REMEDY)
+    # Each asked once, and nothing slept through (``_no_sleep``).
+    assert [call.function for call in hub.calls] == [DOWNLOAD, METADATA]
+    assert error.__cause__ is None and error.__context__ is None
+    printed = "".join(traceback.format_exception(error))
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert logged, "nothing was logged: this check has lost half of its subject"
+    for text in (printed, logged):
+        assert TOKEN not in text and "Bearer" not in text and "Illegal header" not in text, text
+
+
+def test_another_error_of_the_protocol_is_a_failure_on_the_wire_like_any_other(hub, tmp_path):
+    # Only the refused header is told apart, by the words «Illegal header»: the class alone says too little.
+    hub.fail(lambda: http.LocalProtocolError("Too little data for declared Content-Length"), times=1)
+    sleeps = []
+    assert _fetch(hub, tmp_path, token=TOKEN, attempts=2, sleep=sleeps.append).read_bytes() == ARCHIVE
+    assert sleeps == [5]
+    assert sb.remembered_outage(hub.backup("alpha"), TOKEN) is None
+
+
+def test_the_http_layer_refuses_a_header_in_the_words_and_under_the_name_the_module_tells_it_by():
+    # The module imports no HTTP library: it goes by the NAME of the class, which is the same at every layer
+    # (h11, httpcore, httpx), and by these words of h11, which the layers above pass on. A token cannot bring a
+    # line end this far (it is cleaned first), but a NUL or a form feed in it is refused in the same way.
+    h11 = pytest.importorskip("h11")
+    for value in ("Bearer made-up\n", "Bearer made\x00up", "Bearer made\x0cup"):
+        with pytest.raises(h11.LocalProtocolError, match="Illegal header value") as refused:
+            h11.Request(method="HEAD", target="/", headers=[("Host", "hub.example"), ("Authorization", value)])
+        assert type(refused.value).__name__ == type(_header_refused()).__name__ == "LocalProtocolError"
+        assert repr(value.encode()) in str(refused.value)
+
+
+# A made-up token in the shape of the Hub's own, which is NOT the one in use: only its shape can give it away.
+HUB_SHAPED_TOKEN = "hf_" + "MadeUpForThisTestOnly" * 2
+CREDENTIALS_QUOTED = [
+    pytest.param(
+        "the proxy would not pass on Authorization: Bearer {secret} to the Hub", "made-up/credential+of=a.proxy", id="a-header"
+    ),
+    pytest.param(
+        "headers={{'authorization': 'bearer {secret}'}} were refused",
+        "made-up/credential+of=a.proxy",
+        id="a-header-in-lower-case",
+    ),
+    pytest.param(
+        "Illegal header value b'Bearer {secret}\\r\\n' at the proxy", "made-up/credential+of=a.proxy", id="a-header-as-bytes"
+    ),
+    pytest.param("the saved login {secret} is not valid for this endpoint", HUB_SHAPED_TOKEN, id="a-token-by-its-shape"),
+    pytest.param("no such token:{secret}.", HUB_SHAPED_TOKEN, id="a-token-by-its-shape-between-other-signs"),
+]
+
+
+@pytest.mark.parametrize(("words", "secret"), CREDENTIALS_QUOTED)
+def test_a_credential_quoted_by_somebody_else_s_error_is_not_relayed(hub, tmp_path, caplog, words, secret):
+    # Defence in depth: whatever follows «Bearer», and whatever looks like a Hub token, goes from a relayed
+    # text whoever's credential it is; and an error that quotes one is not kept as the cause.
+    hub.fail(TransportError(words.format(secret=secret)))
+    caplog.set_level(logging.DEBUG, logger=sb.logger.name)
+
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, attempts=2, sleep=lambda seconds: None)
+    sb.forget_outages()
+    probe = _probe(hub, attempts=1)
+
+    # Everything else the error said is still there.
+    shown = f"TransportError: {words.format(secret='…')}"
+    assert failed.value.reason == f"the transfer failed ({shown})"
+    assert probe.detail == f"the Hub could not be reached ({shown})"
+    said = "\n".join([_said(failed.value, caplog), "".join(traceback.format_exception(failed.value))])
+    assert secret not in said and secret[:12] not in said, said
+    assert failed.value.__cause__ is None and failed.value.__context__ is None
+
+
+def test_a_name_that_only_begins_like_a_hub_token_is_left_alone(hub, tmp_path):
+    # Letters and digits only after the prefix: the names of the client's own functions are full of underscores.
+    words = "hf_hub_download gave up in _hf_hub_download_to_local_dir; see hf_xet_high_performance_transfers"
+    named = TransportError(words)
+    hub.fail(named)
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, attempts=1)
+    assert failed.value.reason == f"the transfer failed (TransportError: {words})"
+    assert failed.value.__cause__ is named
+
+
+@pytest.mark.parametrize(("token", "kept"), [("1234567", True), ("12345678", False)])
+def test_the_token_in_use_is_removed_from_the_client_s_words_unless_it_is_too_short_to_tell(hub, tmp_path, token, kept):
+    # Whatever it looks like. But a few characters turn up in any message by chance, and are no secret then.
+    received = TransportError(f"received {token} of 99999999 bytes")
+    hub.fail(received)
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, token=token, attempts=1)
+    shown = token if kept else "…"
+    assert failed.value.reason == f"the transfer failed (TransportError: received {shown} of 99999999 bytes)"
+    assert (failed.value.__cause__ is received) is kept
+
+
+def test_the_token_as_it_was_given_is_removed_like_the_one_that_was_sent(hub, tmp_path):
+    # The line end it came with is folded out of a reason, and with it the means to recognise the token later.
+    given = "test-\r\ntoken"
+    hub.fail(TransportError(f"could not send '{given}' (nor '{TOKEN}')"))
+    with pytest.raises(sb.BackupUnavailableError) as failed:
+        _fetch(hub, tmp_path, token=given, attempts=1)
+    assert failed.value.reason == "the transfer failed (TransportError: could not send '…' (nor '…'))"
+    assert failed.value.__cause__ is None
+    assert [call.token for call in hub.calls] == [TOKEN]
 
 
 def test_an_address_keeps_everything_but_its_query_string(hub, tmp_path):
@@ -1596,6 +2014,8 @@ def test_a_backup_error_carries_its_reason_its_cause_and_whether_the_hub_was_ask
     assert isinstance(error, RuntimeError) and str(error) == "Could not fetch it: no reason."
     assert (error.reason, error.cause, error.remembered, error.whole_backup) == ("no reason", sb.FILE, False, False)
     assert sb.BackupUnavailableError("m", reason="r", cause=sb.ACCESS, remembered=True).remembered is True
+    assert error.lasting is False
+    assert sb.BackupUnavailableError("m", reason="r", cause=sb.UNREACHABLE, lasting=True).lasting is True
     assert issubclass(sb.BackupPinMismatchError, sb.BackupUnavailableError)
     mismatch = sb.BackupPinMismatchError("m", reason="r")
     assert (mismatch.cause, mismatch.whole_backup) == (sb.FILE, False)
@@ -1672,6 +2092,42 @@ def test_a_fetch_and_a_probe_share_one_memory(hub, tmp_path, clock, caplog, fail
         record.getMessage() for record in caplog.records if record.name == sb.logger.name and NOTES in record.getMessage()
     ]
     assert len(logged) == 1 and "The Hub was not asked again" in logged[0] and asked.detail in logged[0]
+
+
+@pytest.mark.parametrize(
+    ("failure", "lasting"),
+    [(OFFLINE, True), (UNREACHABLE, False), (TIMED_OUT, False), (SERVER_ERROR, False), (CUT, False), (GATED, False)],
+    ids=str,
+)
+def test_only_offline_mode_is_an_outage_that_no_wait_in_this_process_can_end(hub, tmp_path, clock, failure, lasting):
+    # The client reads HF_HUB_OFFLINE once, when it is imported. A caller that waits for an unreachable Hub (an
+    # importer does, for a file whose fallback is ruinous) has to be told that this is not one that passes,
+    # also when the answer comes from the memory.
+    hub.fail(failure)
+
+    first = _fail_a_fetch(hub, tmp_path, attempts=1)
+    again = _fail_a_fetch(hub, tmp_path, NOTES)
+
+    assert (first.remembered, again.remembered) == (False, True)
+    assert (first.lasting, again.lasting) == (lasting, lasting)
+    assert len(hub.calls) == 1
+
+
+def test_offline_mode_met_by_a_probe_is_as_lasting_for_the_fetch_that_follows(hub, tmp_path, clock):
+    # The pre-flight asked, the run fetches: the run must not wait for what the pre-flight was told.
+    hub.fail(OFFLINE)
+
+    assert _probe(hub).cause == sb.UNREACHABLE
+    error = _fail_a_fetch(hub, tmp_path)
+
+    assert (error.cause, error.remembered, error.lasting) == (sb.UNREACHABLE, True, True)
+    assert [call.function for call in hub.calls] == [METADATA]
+    # And once the record has expired, the next outage is judged on its own.
+    clock.advance(sb.UNREACHABLE_COOL_DOWN)
+    hub.recover()
+    hub.fail(UNREACHABLE)
+    assert _fail_a_fetch(hub, tmp_path).lasting is False
+    assert _fail_a_fetch(hub, tmp_path, NOTES).lasting is False
 
 
 def test_an_outage_met_by_a_fetch_answers_the_next_probe(hub, tmp_path, clock):
@@ -1809,16 +2265,31 @@ def test_an_outage_is_remembered_for_the_account_that_met_it(hub, tmp_path, cloc
     assert [call.token for call in hub.calls] == [TOKEN, OTHER_TOKEN, None]
 
 
-@pytest.mark.parametrize("no_token", [None, ""])
+@pytest.mark.parametrize("no_token", [None, "", *BLANK_TOKENS], ids=repr)
 def test_no_token_and_an_empty_one_are_one_account(hub, tmp_path, clock, no_token):
-    # Both leave the client to find a token by itself, so both meet the same answer.
+    # All leave the client to find a token by itself, so all meet the same answer.
     hub.fail(GATED)
     _fail_a_fetch(hub, tmp_path, token=no_token)
     backup = hub.backup("alpha")
     remembered = sb.remembered_outage(backup, None)
     assert remembered is not None and sb.remembered_outage(backup, "") == remembered
+    assert all(sb.remembered_outage(backup, blank) == remembered for blank in BLANK_TOKENS)
     assert sb.remembered_outage(backup, TOKEN) is None
     assert _fail_a_fetch(hub, tmp_path, token=None).remembered and _fail_a_fetch(hub, tmp_path, token="").remembered
+
+
+@pytest.mark.parametrize("spelled", DIRTY_SPELLINGS, ids=repr)
+def test_a_token_and_the_same_one_with_a_line_end_or_a_blank_are_one_account(hub, tmp_path, clock, spelled):
+    # They are sent as the same header, so the Hub gives both the same answer: what one met, the other need
+    # not ask for, and whoever asks the memory may spell the token either way.
+    backup = hub.backup("alpha")
+    hub.fail(GATED)
+    refused = _fail_a_fetch(hub, tmp_path, token=spelled)
+
+    assert sb.remembered_outage(backup, TOKEN) == (sb.ACCESS, refused.reason) == sb.remembered_outage(backup, spelled)
+    assert sb.remembered_outage(backup, OTHER_TOKEN) is None and sb.remembered_outage(backup) is None
+    assert _fail_a_fetch(hub, tmp_path, NOTES, token=TOKEN).remembered and _probe(hub, token=spelled).remembered
+    assert [call.token for call in hub.calls] == [TOKEN]
 
 
 def test_an_outage_is_remembered_for_the_repo_that_met_it(tmp_path, monkeypatch, clock):
@@ -2494,17 +2965,38 @@ def test_finds_no_saved_login_and_exchanges_no_token():
     assert huggingface_hub.get_token() is None
 """
 
+# A file named as one of the two that read the real Hub, with the credentials of whoever runs them.
+REAL_HUB_PROBE = """
+import os
+
+import huggingface_hub
+from huggingface_hub import constants
+
+
+def test_finds_the_login_saved_on_this_machine(monkeypatch):
+    assert constants.HF_TOKEN_PATH == os.path.join(os.environ["HF_HOME"], "token")
+    assert os.environ["HF_OIDC_RESOURCE"], "and the environment as it is"
+    # The exchange it asks for would go to the network: out of the way, for this one look at the login.
+    monkeypatch.delenv("HF_OIDC_RESOURCE")
+    assert huggingface_hub.get_token() == "a-login-saved-on-this-machine"
+"""
+
 
 def test_the_fixtures_of_conftest_hold_for_a_test_that_knows_nothing_of_them(tmp_path):
     # They are fixtures, so what they do to a test that never asks for them only shows in a run of its own:
     # here, of a file outside this repository's tests, with a saved login to find and a token to exchange.
+    # Offline, so that nothing the client is left to do by itself can reach the Hub.
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "test_fixtures_probe.py").write_text(FIXTURES_PROBE, encoding="utf-8")
+    (tmp_path / "test_train.py").write_text(REAL_HUB_PROBE, encoding="utf-8")
     (tmp_path / "home").mkdir()
     (tmp_path / "home" / "token").write_text("a-login-saved-on-this-machine\n", encoding="utf-8")
     environment = {key: value for key, value in os.environ.items() if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
     environment.update(
-        PYTHONIOENCODING="utf-8", HF_HOME=str(tmp_path / "home"), HF_OIDC_RESOURCE="repo:plankton-tests/raw-backup"
+        PYTHONIOENCODING="utf-8",
+        HF_HOME=str(tmp_path / "home"),
+        HF_OIDC_RESOURCE="repo:plankton-tests/raw-backup",
+        HF_HUB_OFFLINE="1",
     )
     environment.pop("HF_TOKEN_PATH", None)
 
@@ -2524,9 +3016,10 @@ def test_the_fixtures_of_conftest_hold_for_a_test_that_knows_nothing_of_them(tmp
         if line.startswith(("FAILED ", "ERROR ")) and "::" in line
     }
     # The test that reaches the Hub fails where it does so; the one that swallows the refusal fails as it ends;
-    # the others are left alone, and find neither an outage, nor a login, nor anything to wait for.
+    # the others are left alone, and find neither an outage, nor a login, nor anything to wait for. But for the
+    # one in a file that reads the real Hub: it finds the login where the client keeps it.
     assert verdicts == {("FAILED", "test_reaches_the_hub"), ("ERROR", "test_reaches_the_hub_and_swallows_the_refusal")}, report
-    assert "1 failed, 5 passed, 1 error" in report, report
+    assert "1 failed, 6 passed, 1 error" in report, report
     assert "source_backup.hf_hub_download was called for «alpha/a.zip» of plankton-tests/raw-backup" in report, report
     assert "a-login-saved-on-this-machine" not in report
     assert (tmp_path / "home" / "token").read_text(encoding="utf-8") == "a-login-saved-on-this-machine\n"
@@ -2545,6 +3038,129 @@ def test_no_test_finds_the_login_saved_on_this_machine(no_saved_hub_login, monke
     no_saved_hub_login.parent.mkdir(parents=True)
     no_saved_hub_login.write_text(TOKEN, encoding="utf-8")
     assert huggingface_hub.get_token() == TOKEN
+
+
+# The tests that read the gated dataset of the real Hub with whatever credentials the client finds, by the module
+# they are in: anonymous, ten of them fail (one parametrisation in the first, nine in the second).
+READING_THE_REAL_HUB = {
+    "test_datasets.py": ["test_dataset_prepare_datasets"],
+    "test_train.py": ["test_training", "test_training_custom_losses", "test_the_test_split_is_only_read_when_asked_for"],
+}
+
+
+def test_the_tests_that_read_the_real_hub_keep_the_credentials_of_this_machine_by_their_module(request):
+    # They are not run here: they need the network. The rule of both fixtures goes by the module, so the module is
+    # what is held against it, and the tests are held to being where the rule looks for them.
+    tests = Path(__file__).parent
+    for module, names in READING_THE_REAL_HUB.items():
+        text = (tests / module).read_text(encoding="utf-8")
+        assert all(f"\ndef {name}(" in text for name in names), module
+        assert conftest.reads_the_real_hub(types.SimpleNamespace(path=tests / module)), module
+    assert set(conftest.REAL_HUB_MODULES) == set(READING_THE_REAL_HUB)
+    assert not conftest.reads_the_real_hub(request.node)
+    assert hub_constants.HF_TOKEN_PATH != os.path.join(hub_constants.HF_HOME, "token"), "and this test is not one of them"
+
+
+# A token as a developer's shell holds one, and another under the variable's older name: nobody's, and
+# recognisable wherever they turn up.
+EXPORTED_TOKEN = "a-token-a-developer-exported"
+OLDER_EXPORTED_TOKEN = "another-under-the-older-name"
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        {},
+        {"HF_TOKEN": ""},
+        {"HF_TOKEN": EXPORTED_TOKEN},
+        {"HUGGING_FACE_HUB_TOKEN": OLDER_EXPORTED_TOKEN},
+        {"HF_TOKEN": EXPORTED_TOKEN, "HUGGING_FACE_HUB_TOKEN": OLDER_EXPORTED_TOKEN},
+    ],
+    ids=["no-token", "an-empty-one", "HF_TOKEN", "the-older-name", "both"],
+)
+def test_a_token_of_the_environment_is_a_placeholder_for_the_length_of_a_test_and_only_where_one_is_set(monkeypatch, held):
+    # What ``conftest.no_ambient_hub_token`` does for every test, done here by hand to an environment of this
+    # test's making. A variable that is not set stays unset: the suite has to pass with a token and without.
+    for name in conftest.TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in held.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.MonkeyPatch.context() as for_one_test:
+        hidden = conftest.hide_ambient_token(for_one_test)
+        during = {name: os.environ.get(name) for name in conftest.TOKEN_VARIABLES}
+        found = huggingface_hub.get_token()
+    after = {name: os.environ.get(name) for name in conftest.TOKEN_VARIABLES}
+
+    assert hidden == [name for name in conftest.TOKEN_VARIABLES if held.get(name)]
+    assert during == {
+        name: conftest.PLACEHOLDER_TOKEN if held.get(name) else held.get(name) for name in conftest.TOKEN_VARIABLES
+    }
+    assert found == (conftest.PLACEHOLDER_TOKEN if hidden else None)
+    assert after == {name: held.get(name) for name in conftest.TOKEN_VARIABLES}, "and the environment is back afterwards"
+    assert conftest.PLACEHOLDER_TOKEN not in (EXPORTED_TOKEN, OLDER_EXPORTED_TOKEN) and conftest.PLACEHOLDER_TOKEN
+
+
+def test_this_very_test_finds_no_token_of_the_environment():
+    # Names only, should it fail: the value is the one thing this test must not print.
+    assert not [name for name in conftest.TOKEN_VARIABLES if os.environ.get(name) not in (None, "", conftest.PLACEHOLDER_TOKEN)]
+
+
+TOKEN_PROBE = """
+import os
+
+from planktonzilla.dataset_import import source_backup as sb
+from tests.conftest import PLACEHOLDER_TOKEN
+
+ENTRY = sb.BackupEntry("alpha/a.zip", 1, "a" * 64, "https://publisher.example/a.zip", "download")
+BACKUP = sb.SourceBackup("plankton-tests/raw-backup", "0" * 40, "alpha", (ENTRY,))
+
+
+def test_hands_the_token_of_the_environment_to_the_hub(tmp_path):
+    sb.fetch_backup_file(BACKUP, ENTRY, tmp_path, token=os.environ["HF_TOKEN"])
+
+
+def test_finds_a_placeholder_in_each_variable():
+    assert os.environ["HF_TOKEN"] == os.environ["HUGGING_FACE_HUB_TOKEN"] == PLACEHOLDER_TOKEN
+"""
+
+KEPT_TOKEN_PROBE = """
+import os
+
+
+def test_finds_the_environment_as_it_is():
+    assert os.environ["HF_TOKEN"].startswith("a-token-") and os.environ["HUGGING_FACE_HUB_TOKEN"].startswith("another-")
+"""
+
+
+def test_a_failing_test_prints_no_token_of_the_environment(tmp_path):
+    # An importer hands the Hub the token its config read from HF_TOKEN, and pytest prints the arguments of
+    # the frames of a test that fails: here of the guard's refusal, which is called with the token. The
+    # client's own pytest plugin would redact it, where the client is recent enough to have one and nobody
+    # switched it off: it is switched off here, so that what is shown is that the token never entered the test.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_token_probe.py").write_text(TOKEN_PROBE, encoding="utf-8")
+    # One of the two files that are run by hand with the token of whoever runs them, by its name.
+    (tmp_path / "test_datasets.py").write_text(KEPT_TOKEN_PROBE, encoding="utf-8")
+    environment = {**os.environ, "PYTHONIOENCODING": "utf-8", "HF_HOME": str(tmp_path / "home")}
+    environment.update(HF_TOKEN=EXPORTED_TOKEN, HUGGING_FACE_HUB_TOKEN=OLDER_EXPORTED_TOKEN)
+
+    plugins = ["-p", "tests.conftest", "-p", "no:huggingface_hub", "-p", "no:cacheprovider"]
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", *plugins, "-q", "-rfE", "--tb=long", "--showlocals", str(tmp_path)],
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+
+    report = run.stdout + run.stderr
+    assert "1 failed, 2 passed" in report, report
+    assert "FAILED" in report and "test_hands_the_token_of_the_environment_to_the_hub" in report, report
+    assert EXPORTED_TOKEN not in report and OLDER_EXPORTED_TOKEN not in report
+    # The arguments WERE printed, with what stood in the variable's place: this check has not lost its subject.
+    assert f"'token': '{conftest.PLACEHOLDER_TOKEN}'" in report, report
 
 
 def test_the_pauses_of_the_module_are_written_down_instead_of_slept(hub, tmp_path, monkeypatch, backup_waits):
@@ -2708,6 +3324,8 @@ class _Wire:
         self.downloads = []
         # Called when the request for a file's bytes arrives, which is while the client's transfer is under way.
         self.on_transfer = None
+        # False: the answer about a small file names no ETag, which nothing obliges a server to send.
+        self.etag_named = True
         self._transferring = None
 
     def __call__(self, request):
@@ -2742,7 +3360,8 @@ class _Wire:
             headers[hub_constants.HUGGINGFACE_HEADER_X_LINKED_ETAG] = f'"{etag}"'
             headers[hub_constants.HUGGINGFACE_HEADER_X_LINKED_SIZE] = size
             return http.Response(302, headers={**headers, "Location": SIGNED_URL}, request=request)
-        return http.Response(200, headers={**headers, "ETag": f'"{etag}"', "Content-Length": size}, request=request)
+        named = {"ETag": f'"{etag}"'} if self.etag_named else {}
+        return http.Response(200, headers={**headers, **named, "Content-Length": size}, request=request)
 
 
 def _no_socket(*args, **kwargs):
@@ -3270,6 +3889,19 @@ def test_through_the_real_client_a_probe_asks_once_and_downloads_nothing(backup_
     assert [request.method for request in wire.requests] == ["HEAD", "HEAD"]
     assert wire.requests[0].headers["authorization"] == f"Bearer {TOKEN}"
     assert wire.requests[0].headers["user-agent"].split(";")[0] == _user_agent()
+
+
+def test_through_the_real_client_a_probe_of_a_file_named_without_an_etag_confirms_its_size(backup_on_the_wire):
+    # The client then reports no ETag at all (None, not an empty one): the size is all the Hub confirmed, and
+    # the verdict says so rather than stop the pre-flight.
+    wire = backup_on_the_wire
+    wire.etag_named = False
+
+    probe = sb.probe_backup_file(wire.hub.backup("alpha"), wire.hub.entry(NOTES), token=TOKEN)
+
+    assert probe.ok and probe.cause is None and probe.detail.endswith(", size confirmed by the Hub"), probe.detail
+    [asked] = wire.requests
+    assert asked.method == "HEAD"
 
 
 @pytest.mark.parametrize(

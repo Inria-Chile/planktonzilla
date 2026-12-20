@@ -3,6 +3,8 @@
 """
 
 import itertools
+import os
+from pathlib import Path
 
 import pytest
 from huggingface_hub import constants as hub_constants
@@ -127,12 +129,63 @@ def backup_waits(monkeypatch):
     yield waited
 
 
+# What a test finds where the environment holds a Hub token: in the shape of one, and nobody's.
+PLACEHOLDER_TOKEN = "hf_" + "x" * 34
+TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+# The two files that are run by hand, against the real Hub and with the credentials of whoever runs them: a
+# token in the environment, or the login ``hf auth login`` saved. Neither is in the selection CI runs.
+REAL_HUB_MODULES = ("test_datasets.py", "test_train.py")
+
+
+def reads_the_real_hub(node) -> bool:
+    """True for a test of :data:`REAL_HUB_MODULES`, which the two fixtures below leave the credentials of this machine.
+
+    One rule for both, so that a module cannot be given its token and denied its login,
+    or the other way round: the gated dataset those tests read refuses an anonymous
+    client, and a placeholder token too.
+    """
+    return node.path.name in REAL_HUB_MODULES
+
+
+def hide_ambient_token(monkeypatch) -> list:
+    """Put :data:`PLACEHOLDER_TOKEN` in the place of every token variable that is set, until the test ends.
+
+    A variable that is not set stays unset, so that a test sees the same state of the
+    environment it would have seen (a token, or none) and the suite passes or fails alike
+    with and without one. Returns the names of the variables replaced.
+    """
+    hidden = [name for name in TOKEN_VARIABLES if os.environ.get(name)]
+    for name in hidden:
+        monkeypatch.setenv(name, PLACEHOLDER_TOKEN)
+    return hidden
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_hub_token(request, monkeypatch):
+    """Keep the Hub token of this environment out of every test, and so out of what pytest prints of one.
+
+    The importer configs read ``HF_TOKEN``, so a test that composes one hands the token
+    to whatever it calls, and a test that FAILS has the arguments of every frame of its
+    traceback printed: the token among them, on the developer's terminal or in a CI log.
+    The messages of the guard above and of the doubles are written not to hold it; the
+    arguments pytest prints are nobody's to write. ``huggingface_hub`` ships a pytest
+    plugin that redacts tokens from reports, but only recent releases do, and it can be
+    switched off: a token that never enters the test needs no redaction.
+
+    No test of the selection CI runs has a use for the real token: none may reach the
+    network. The files that read the real Hub (:func:`reads_the_real_hub`) are left the
+    environment as it is.
+    """
+    if not reads_the_real_hub(request.node):
+        hide_ambient_token(monkeypatch)
+
+
 _LOGIN_HOMES = itertools.count()
 
 
 @pytest.fixture(autouse=True)
-def no_saved_hub_login(monkeypatch, tmp_path_factory):
-    """Keep every test away from the Hub login saved on this machine.
+def no_saved_hub_login(request, monkeypatch, tmp_path_factory):
+    """Keep every test away from the Hub login saved on this machine, but those that read the real Hub.
 
     Asked for a token and given none, ``huggingface_hub`` falls back to the login that
     ``hf auth login`` saved, and that is more than a read: a login made in a browser is
@@ -145,12 +198,21 @@ def no_saved_hub_login(monkeypatch, tmp_path_factory):
     with a trusted publisher) the client exchanges a token over the network before it
     looks anywhere else.
 
-    The environment's ``HF_TOKEN`` is left as it is: the importer configs read it, and the
-    doubles record it as a placeholder.
+    The environment's ``HF_TOKEN`` is the business of :func:`no_ambient_hub_token`: where
+    it is set it stays set, to a placeholder, since the importer configs read it, and the
+    doubles record it under a name of their own.
+
+    The files that read the real Hub (:func:`reads_the_real_hub`) are left all of it: they
+    read a gated dataset with whatever credentials the client finds, which for many a
+    developer is the saved login alone.
 
     Yields the path of the absent token file, for a test that wants a saved login to be
-    found: it makes the file's directory and writes a token of its own there.
+    found: it makes the file's directory and writes a token of its own there. In a file
+    that reads the real Hub, the path of the login file in use, untouched.
     """
+    if reads_the_real_hub(request.node):
+        yield Path(hub_constants.HF_TOKEN_PATH)
+        return
     home = tmp_path_factory.getbasetemp() / "hub-logins" / str(next(_LOGIN_HOMES))
     monkeypatch.setattr(hub_constants, "HF_TOKEN_PATH", str(home / "token"))
     # ``raising=False``: a client from before logins could be refreshed has no such file to keep away from.

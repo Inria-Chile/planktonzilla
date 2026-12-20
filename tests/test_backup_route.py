@@ -29,6 +29,7 @@ import errno
 import hashlib
 import logging
 import os
+import traceback
 from pathlib import Path
 
 import pytest
@@ -39,8 +40,18 @@ from planktonzilla.dataset_import.frepj_importer import FREPJDatasetImporter
 from planktonzilla.dataset_import.tara_pacific_importer import TaraPacificDatasetImporter
 from planktonzilla.planktonzilla_dataset import backup_sources
 
-from .backup_doubles import GATED, METADATA, MISSING, UNREACHABLE, FakeClock, FakeHub, local_fault
-from .backup_route_helpers import FAKE_TOKEN, Probes, Publisher, compose_importer, pin_urls, registry, tree, zip_bytes
+from .backup_doubles import GATED, METADATA, MISSING, OFFLINE, UNREACHABLE, FakeClock, FakeHub, http, local_fault
+from .backup_route_helpers import (
+    FAKE_TOKEN,
+    Probes,
+    Publisher,
+    compose_importer,
+    linked_directory,
+    pin_urls,
+    registry,
+    tree,
+    zip_bytes,
+)
 
 REGISTRY = registry()
 
@@ -189,6 +200,53 @@ def test_the_importers_token_is_the_one_the_hub_is_asked_with(tmp_path, hub, mon
     without._download_and_extract()
     without.probe_downloads()
     assert [call.token for call in hub.calls] == [None, None], "'' is no token: the client is left to find one"
+
+
+# The importer's token as a secret mounted from a file hands it over: with the newline the file ends in.
+DIRTY_TOKEN = FAKE_TOKEN + "\n"
+
+
+def test_a_token_that_came_with_a_line_end_is_asked_with_as_the_same_token_without_it(tmp_path, hub, monkeypatch):
+    """The client cleans the ``HF_TOKEN`` it reads by itself, and sends the one it is handed as it came."""
+    entry = hub.add("tiny/a.zip", ARCHIVE)
+    Publisher().install(monkeypatch, extract=False)
+    Probes().install(monkeypatch)
+    importer = _importer(tmp_path, hub, entry.origin)
+    # Set as the build sets it: on the importer it has composed, where nothing of the importer's looks at it.
+    importer.hf_token = DIRTY_TOKEN
+
+    importer._download_and_extract()
+    importer.probe_downloads()
+
+    assert [call.token for call in hub.calls] == [FAKE_TOKEN, FAKE_TOKEN]
+
+
+@pytest.mark.parametrize("mode", ["backup", "backup_only"])
+def test_a_token_the_http_layer_refuses_to_send_is_printed_nowhere(tmp_path, hub, monkeypatch, caplog, mode):
+    """Its error quotes the whole ``Authorization`` header. No log line, probe result or traceback may."""
+    entry = hub.add("tiny/archive.zip", ARCHIVE)
+    hub.fail(lambda: http.LocalProtocolError(f"Illegal header value {('Bearer ' + DIRTY_TOKEN).encode()!r}"))
+    publisher = Publisher({entry.origin: ARCHIVE}).install(monkeypatch, extract=False)
+    Probes().install(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    importer = _importer(tmp_path, hub, entry.origin, raw_files_from=mode, hf_token=DIRTY_TOKEN)
+
+    results = importer.probe_downloads()
+    source_backup.forget_outages()
+    if mode == "backup_only":
+        with pytest.raises(RuntimeError) as failed:
+            importer._download_and_extract()
+        printed = "".join(traceback.format_exception(failed.value))
+    else:
+        importer._download_and_extract()
+        printed = "\n".join(_said(caplog, logging.WARNING))
+        assert publisher.download_calls == [entry.origin]
+
+    remedy = "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters"
+    assert remedy in printed and remedy in repr(results)
+    said = "\n".join([printed, repr(results), *(record.getMessage() for record in caplog.records)])
+    assert FAKE_TOKEN not in said and "Bearer" not in said and "Illegal header" not in said, said
+    assert len(hub.calls) == 2, "the pre-flight and the run asked once each: asking again builds the same header"
 
 
 def test_cached_blobs_moved_next_to_the_importer_and_kept_its_old_name():
@@ -763,6 +821,30 @@ def test_a_publisher_blob_adopted_under_a_relative_data_dir_extracts_where_its_d
     assert adopting.extracted_dirs == from_publisher.extracted_dirs
 
 
+def test_a_publisher_blob_adopted_through_a_linked_data_dir_is_spelled_as_its_download_was(tmp_path, hub, monkeypatch):
+    """Through the link, not where it leads: the other spelling is another key, and a second extraction beside the first."""
+    entry = hub.add("tiny/archive.zip", ARCHIVE)
+    hub.fail(GATED)
+    publisher = Publisher({entry.origin: ARCHIVE}).install(monkeypatch)
+    data_dir = linked_directory(tmp_path / "data", tmp_path / "scratch-disk") / "x"
+
+    from_publisher = _importer(tmp_path, hub, entry.origin, data_dir=data_dir)
+    from_publisher._download_and_extract()
+    hub.recover()
+    source_backup.forget_outages()
+    adopting = _importer(tmp_path, hub, entry.origin, data_dir=data_dir)
+    adopting._download_and_extract()
+
+    blob = str(publisher.blob(data_dir / "plainimporter_raw_download", entry.origin))
+    assert publisher.extract_calls == [blob, blob] and blob.startswith(str(tmp_path / "data"))
+    assert len(publisher.download_calls) == 1 and len(hub.calls) == 1, "adopted: neither the publisher nor the Hub asked"
+    assert adopting.extracted_dirs == from_publisher.extracted_dirs
+    assert [path.name for path in Path(adopting.extracted_dirs).parent.iterdir() if path.is_dir()] == [
+        Path(adopting.extracted_dirs).name
+    ], "extracted once"
+    assert tree(adopting.extracted_dirs) == {"copepod/0.jpg": b"a copepod", "diatom/0.jpg": b"a diatom"}
+
+
 # --- fetch_from_backup, for a subclass's own files ---------------------------------------
 
 
@@ -799,6 +881,8 @@ def test_a_patient_fetch_waits_out_an_unreachable_hub_and_then_gives_up(tmp_path
     assert len(hub.downloads) == 3, "each wait outlasts the record of the outage, so each try reaches the Hub"
     waiting = _said(log, logging.WARNING, "before asking again")
     assert len(waiting) == 2 and "(attempt 2 of 3)" in waiting[0] and "(attempt 3 of 3)" in waiting[1]
+    # Whoever would rather not wait is told the way out, in the line that announces the wait.
+    assert all(line.endswith("Set raw_files_from=origin to skip the backup instead of waiting.") for line in waiting)
     assert len(_said(log, logging.WARNING, "Taking it from its publisher instead.")) == 1
     assert backup_waits == [], "the importer's wait is its own; nothing else slept"
 
@@ -817,9 +901,15 @@ def test_a_patient_fetch_gets_the_file_once_the_hub_is_back(tmp_path, hub, monke
     assert waited == [source_backup.UNREACHABLE_COOL_DOWN]
 
 
-@pytest.mark.parametrize(("failure", "patient"), [(GATED, True), (MISSING, True), (UNREACHABLE, False)], ids=str)
+@pytest.mark.parametrize(
+    ("failure", "patient"), [(GATED, True), (MISSING, True), (OFFLINE, True), (UNREACHABLE, False)], ids=str
+)
 def test_nothing_is_waited_for_after_a_refusal_or_without_patience(tmp_path, hub, monkeypatch, failure, patient):
-    """A refusal and a missing file are answers; and an archive's fallback is one download, not worth minutes."""
+    """A refusal and a missing file are answers; and an archive's fallback is one download, not worth minutes.
+
+    Offline mode is no answer of the Hub, which was asked nothing, but a setting of this
+    very process: the client read it when it was imported, and no wait here can end it.
+    """
     entry = hub.add("tiny/shard.tar", b"a shard", route="ecotaxa-vault", origin="EcoTaxa vault")
     hub.fail(failure)
     FakeClock().install(monkeypatch)
@@ -827,6 +917,40 @@ def test_nothing_is_waited_for_after_a_refusal_or_without_patience(tmp_path, hub
     importer.backup_wait = lambda seconds: pytest.fail("waited")
 
     assert importer.fetch_from_backup(entry, patient=patient) is None
+    assert len(hub.downloads) == 1
+
+
+def test_offline_mode_is_not_waited_for_when_the_answer_comes_from_memory_either(tmp_path, hub, monkeypatch, log):
+    """The file before met it (or the pre-flight did): five shards must not cost twenty waits for a setting."""
+    first = hub.add("tiny/shard-1.tar", b"a shard", route="ecotaxa-vault", origin="EcoTaxa vault")
+    second = hub.add("tiny/shard-2.tar", b"another shard", route="ecotaxa-vault", origin="EcoTaxa vault")
+    hub.fail(OFFLINE)
+    FakeClock().install(monkeypatch)
+    importer = _importer(tmp_path, hub, None, max_download_retries=3)
+    importer.backup_wait = lambda seconds: pytest.fail("waited")
+
+    assert importer.fetch_from_backup(first, patient=True) is None
+    assert importer.fetch_from_backup(second, patient=True) is None
+
+    assert len(hub.calls) == 1, "the second shard was answered from the memory of the first"
+    [warning] = _said(log, logging.WARNING)
+    assert "offline mode" in warning and "unset HF_HUB_OFFLINE" in warning and "before asking again" not in warning
+    [remembered] = _said(log, logging.INFO, "Taking it from its publisher instead.")
+    assert "«tiny/shard-2.tar»" in remembered and "The Hub was not asked again" in remembered
+
+
+def test_a_patient_fetch_under_backup_only_fails_at_once_in_offline_mode(tmp_path, hub, monkeypatch):
+    entry = hub.add("tiny/shard.tar", b"a shard", route="ecotaxa-vault", origin="EcoTaxa vault")
+    hub.fail(OFFLINE)
+    FakeClock().install(monkeypatch)
+    importer = _importer(tmp_path, hub, None, max_download_retries=3, raw_files_from="backup_only")
+    importer.backup_wait = lambda seconds: pytest.fail("waited")
+
+    with pytest.raises(RuntimeError, match="unset HF_HUB_OFFLINE") as failed:
+        importer.fetch_from_backup(entry, patient=True)
+
+    assert "raw_files_from=backup_only forbids" in str(failed.value)
+    assert failed.value.__cause__.lasting is True
     assert len(hub.downloads) == 1
 
 

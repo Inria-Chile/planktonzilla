@@ -71,6 +71,21 @@ def tree(root) -> dict:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
 
 
+def linked_directory(link: Path, target: Path) -> Path:
+    """``link``, made a symbolic link to the directory ``target`` (made too): a ``data_dir`` on another disk.
+
+    ``datasets`` keys an extraction on ``os.path.abspath`` of the archive, which leaves a
+    link as it is spelled: a path handed to ``extract`` in its resolved spelling would be
+    extracted a second time. Skips the test where the platform makes no link.
+    """
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform does not let the test make a symlink")
+    return link
+
+
 # --- The registry and its configs --------------------------------------------------------
 
 

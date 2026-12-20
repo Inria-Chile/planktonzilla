@@ -31,7 +31,16 @@ import planktonzilla.dataset_import.dataset_importer as di
 from planktonzilla.dataset_import import source_backup
 
 from .backup_doubles import GATED, UNREACHABLE, FakeHub
-from .backup_route_helpers import Probes, Publisher, Web, compose_importer, targz_bytes, tree, zip_bytes
+from .backup_route_helpers import (
+    Probes,
+    Publisher,
+    Web,
+    compose_importer,
+    linked_directory,
+    targz_bytes,
+    tree,
+    zip_bytes,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -425,6 +434,28 @@ def test_the_mirror_and_ncei_archives_reach_extract_as_absolute_paths_under_a_re
     assert _imagefolder(importer) == {"amphipods/0.jpg": b"a", "copepods/0.jpg": b"c"}
 
 
+@pytest.mark.parametrize("mode", ["origin", "backup"])
+@pytest.mark.parametrize("route", ["mirror", "ncei"])
+def test_the_mirror_and_ncei_archives_reach_extract_spelled_through_a_linked_data_dir(
+    tmp_path, hub, monkeypatch, accession_shape, mode, route
+):
+    """``os.path.abspath``, never resolved: ``datasets`` keys the extraction on the spelling it is handed."""
+    data_dir = linked_directory(tmp_path / "data", tmp_path / "scratch-disk") / "x"
+    importer, _, ncei = _planktonset1(tmp_path, hub, MIRROR, data_dir=data_dir, raw_files_from=mode)
+    hub.fail(GATED)
+    Web({MIRROR_URL: MIRRORED if route == "mirror" else DOWN, ncei: ACCESSION}).install(monkeypatch)
+    publisher = Publisher().install(monkeypatch)
+
+    importer._download_and_extract()
+
+    raw_dir = data_dir / "planktonset1datasetimporter_raw_download"
+    expected = (
+        raw_dir / "mirror" / MIRROR_SHA256[:16] / "0127422.2.3.tar.gz" if route == "mirror" else raw_dir / "0127422.2.3.tar.gz"
+    )
+    assert publisher.extract_calls == [str(expected)] and expected.resolve() != expected
+    assert _imagefolder(importer) == {"amphipods/0.jpg": b"a", "copepods/0.jpg": b"c"}
+
+
 # === Fairdata: the package, then the Etsin flow ===========================================
 
 FAIRDATA = [("sykezooscan2024", "sykezooscan2024"), ("daplankton", "daplankton")]
@@ -540,6 +571,30 @@ def test_the_etsin_flow_is_the_fallback_and_hands_extract_an_absolute_path(tmp_p
     assert _said(log, logging.WARNING, "The publisher now serves") == [], (
         "Fairdata packages on request: other bytes are no news"
     )
+
+
+@pytest.mark.parametrize(("stem", "name"), FAIRDATA)
+def test_a_package_etsin_served_through_a_linked_data_dir_is_used_by_the_next_run_and_not_extracted_again(
+    tmp_path, hub, monkeypatch, stem, name
+):
+    """A run before the backup existed, then one with it: both hand ``extract`` the package as the link spells it."""
+    data_dir = linked_directory(tmp_path / "data", tmp_path / "scratch-disk") / "x"
+    from_fairdata, _ = _fairdata(tmp_path, hub, stem, name, data_dir=data_dir, raw_files_from="origin")
+    etsin = _Etsin(monkeypatch)
+    publisher = Publisher().install(monkeypatch)
+
+    from_fairdata._download_and_extract()
+    adopting, _ = _fairdata(tmp_path, hub, stem, name, data_dir=data_dir)
+    adopting._download_and_extract()
+
+    package = data_dir / f"{type(adopting).__name__.lower()}_raw_download" / f"{adopting.fairdata_pid}.zip"
+    assert publisher.extract_calls == [str(package), str(package)] and package.resolve() != package
+    assert etsin.resolved == [adopting.fairdata_pid] and hub.calls == [], "the second run asked nobody"
+    assert adopting.extracted_dirs == from_fairdata.extracted_dirs
+    assert [path.name for path in Path(adopting.extracted_dirs).parent.iterdir() if path.is_dir()] == [
+        Path(adopting.extracted_dirs).name
+    ], "extracted once"
+    assert tree(adopting.extracted_dirs) == {"dataset/readme.md": b"read me", "dataset/copepod/0.png": b"a copepod"}
 
 
 def test_under_backup_only_a_fairdata_source_never_reaches_etsin(tmp_path, hub, monkeypatch):

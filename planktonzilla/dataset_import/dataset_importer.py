@@ -1886,7 +1886,9 @@ class DatasetImporter:
                 return path, None
             except source_backup.BackupUnavailableError as e:
                 error = e
-            if error.cause != source_backup.UNREACHABLE or attempt == tries:
+            # ``lasting``: the Hub client is in offline mode, which it reads once, when it is
+            # imported. No wait inside this process ends that, so none is spent on it.
+            if error.cause != source_backup.UNREACHABLE or error.lasting or attempt == tries:
                 break
             # The Hub is asked again only once the outage is no longer remembered, and how
             # old the record is cannot be asked: the whole cool-down is the wait that is
@@ -1894,7 +1896,8 @@ class DatasetImporter:
             wait = source_backup.UNREACHABLE_COOL_DOWN
             logger.warning(
                 f"{error} Waiting {naturaldelta(wait)} before asking again (attempt {attempt + 1} of {tries}): what "
-                "this file costs to obtain any other way is far more than the wait."
+                "this file costs to obtain any other way is far more than the wait. Set raw_files_from=origin to "
+                "skip the backup instead of waiting."
             )
             self.backup_wait(wait)
 
@@ -1931,7 +1934,8 @@ class DatasetImporter:
                 300,000 vignettes, each one request to a vault). When the Hub could not
                 be REACHED, wait until it is asked again and try once more, up to
                 ``max_download_retries`` tries in all, before giving the file up. A
-                refusal and a missing file are answers: nothing is waited for.
+                refusal and a missing file are answers: nothing is waited for. Nor
+                for a Hub client in offline mode, which no wait in this process ends.
 
         Returns:
             The local path; or None under ``raw_files_from=backup`` when the backup could

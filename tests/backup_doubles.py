@@ -108,7 +108,8 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 # What a call record holds in place of a token found in the environment (``HF_TOKEN`` or
 # its older name): the importer configs read ``HF_TOKEN``, so a test that composes one
-# hands the developer's own token to the fake.
+# hands the token of the environment to the fake. (``conftest.py`` has put a placeholder
+# in the variable by then; a record must not depend on that, nor show what it is.)
 AMBIENT_TOKEN = "<the token of this environment>"
 
 # The address the Hub redirects a large file's transfer to: short-lived and SIGNED, so

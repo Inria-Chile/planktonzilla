@@ -53,7 +53,7 @@ import tarfile
 import threading
 import time
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import IO, Iterator, Optional
 
 from huggingface_hub import errors as hub_errors
@@ -99,7 +99,8 @@ SHARD_ROUTE = "ecotaxa-vault"
 #   ACCESS       the repo refuses this account (gated, not found, a 401 or 403, the
 #                account's download allowance used up), until someone acts.
 #   UNREACHABLE  no usable answer (no connection, offline mode, a 5xx, a 429, a transfer
-#                that kept failing): it passes by itself.
+#                that kept failing): it passes by itself. All but offline mode, which is a
+#                setting of this very process: that one failure is flagged ``lasting``.
 #   FILE         about this one file: absent at the pinned revision, or not the pinned bytes.
 ACCESS = "access"
 UNREACHABLE = "unreachable"
@@ -126,6 +127,14 @@ _URL_QUERY = re.compile(r"\?[^\s'\"<>]+")
 # ``huggingface_hub`` quotes a long address as «(…)» and its last 40 characters. For a signed address
 # those are the END of its query string: a piece of the signature, with no «?» left to tell it by.
 _URL_TAIL = re.compile(r"\(…\)[^\s'\"<>()]*")
+# A credential as an ``Authorization`` header carries it, quoted by whatever refused the header: the run
+# that follows «Bearer», up to the whitespace, the quote or the backslash (of an escaped character) that ends it.
+_BEARER = re.compile(r"(Bearer)\s+[^\s'\"\\]+", re.IGNORECASE)
+# And what looks like a Hub token wherever it stands. Letters and digits only after the prefix: with the
+# underscore among them, ``hf_hub_download`` and its like would be taken for one.
+_HUB_TOKEN = re.compile(r"hf_[A-Za-z0-9]{20,}")
+# A token shorter than this is not looked for in a text: a few characters turn up in any message by chance.
+_SHORTEST_TOKEN_SCRUBBED = 8
 
 CHUNK_BYTES = 1024 * 1024
 
@@ -208,13 +217,19 @@ class BackupUnavailableError(RuntimeError):
         remembered: True when the Hub was not asked: the answer is the one it gave a
             moment ago for this repo, kept by the outage memory. ``reason`` and ``cause``
             are then those of that answer, and the message says how long it is trusted.
+        lasting: True when waiting inside this process cannot change the answer (the Hub
+            client is in offline mode, which it reads once, when it is imported). A
+            caller that would wait for an :data:`UNREACHABLE` Hub must not wait for this
+            one. Kept by the outage memory with the answer, so it is also set on an
+            error that is ``remembered``.
     """
 
-    def __init__(self, message: str, *, reason: str, cause: str = FILE, remembered: bool = False):
+    def __init__(self, message: str, *, reason: str, cause: str = FILE, remembered: bool = False, lasting: bool = False):
         super().__init__(message)
         self.reason = reason
         self.cause = cause
         self.remembered = remembered
+        self.lasting = lasting
 
     @property
     def whole_backup(self) -> bool:
@@ -327,11 +342,22 @@ def validate_backup_pins(pins, *, where="pins") -> dict:
 
 
 def _plain_relative(path: str) -> bool:
-    """True for a POSIX path that names a file below the directory it is joined to."""
+    """True for a POSIX path that names a file below the directory it is joined to, on any system.
+
+    The last rule is the Hub client's own (``_validate_relative_filename`` of
+    ``huggingface_hub``): it reads every segment of a file's name as Windows would, and
+    refuses one that names a drive («c:archive.zip») before it asks the Hub anything,
+    with a plain ``ValueError``. A pin of such a path would validate here and then fail
+    every download, in the words of a transfer that failed. The second character is
+    looked at as well as ``PureWindowsPath``, which takes only a letter for a drive
+    before Python 3.12: pins must not validate on one interpreter and fail on another.
+    """
     if not path or path.startswith("/") or "\\" in path or "\x00" in path:
         return False
     parts = path.split("/")
-    return all(part not in ("", ".", "..") for part in parts)
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return not any(part[1:2] == ":" or PureWindowsPath(part).drive or PureWindowsPath(part).root for part in parts)
 
 
 def load_backup_pins(path=None) -> dict:
@@ -428,6 +454,27 @@ def pin_problem(path: Path, entry: BackupEntry) -> Optional[str]:
     return None
 
 
+# --- The token ------------------------------------------------------------------------------
+
+
+def clean_token(token: Optional[str]) -> Optional[str]:
+    """``token`` as the Hub client sends one it found by itself: no CR or LF anywhere, no whitespace around it.
+
+    ``huggingface_hub`` cleans the tokens it resolves (``HF_TOKEN``, the saved login) in
+    exactly this way, and sends one it is HANDED as it came. A variable that ends in a
+    newline (a secret mounted from a file, an env file with CRLF line ends, a pasted
+    value) is therefore a working token when the client reads it and, handed over, an
+    ``Authorization`` header the HTTP layer refuses to send, in an error that quotes the
+    header in full. :func:`fetch_backup_file` and :func:`probe_backup_file` are handed
+    their token, so they clean it first, and so does the memory of an outage: the two
+    spellings of one token are one account. Nothing left is no token, None, which leaves
+    the client to find one.
+    """
+    if isinstance(token, str):
+        token = token.replace("\r", "").replace("\n", "").strip()
+    return token or None
+
+
 # --- Outages, and the memory of them ------------------------------------------------------
 
 
@@ -436,6 +483,8 @@ class _Outage:
     cause: str
     reason: str
     since: float
+    # Whether waiting inside this process can change the answer (see ``_Failure.lasting``).
+    lasting: bool = False
 
 
 # The clock the memory goes by, looked up at every use so that a test can put its own in its place.
@@ -454,7 +503,9 @@ def _outage_key(repo_id: str, token) -> tuple[str, str]:
     Another token is another account, which the repo may well let in. Only a digest of
     the token is kept: the memory lives as long as the process, and nothing that prints
     it may print a credential. No token at all is whatever the client finds by itself.
+    The token is cleaned first (:func:`clean_token`), as it is before it is sent.
     """
+    token = clean_token(token)
     account = hashlib.sha256(token.encode("utf-8")).hexdigest() if isinstance(token, str) and token else ""
     return repo_id, account
 
@@ -476,7 +527,7 @@ def _live_outage(repo_id: str, token) -> Optional[_Outage]:
 
 def _remember(repo_id: str, token, failure: "_Failure") -> None:
     with _outages_lock:
-        _outages[_outage_key(repo_id, token)] = _Outage(failure.cause, failure.reason, _now())
+        _outages[_outage_key(repo_id, token)] = _Outage(failure.cause, failure.reason, _now(), failure.lasting)
 
 
 def _forget(repo_id: str, token) -> None:
@@ -539,34 +590,50 @@ class _NoProgress(tqdm):
         super().__init__(*args, **kwargs)
 
 
-def _scrubbed(text: str) -> str:
-    """``text`` without the query string of any URL in it.
+def _scrubbed(text: str, tokens: tuple = ()) -> str:
+    """``text`` without the query string of any URL in it, and without any credential.
 
     The Hub redirects a large file to a short-lived SIGNED address, and a transport error
     quotes the address it failed on. What the client leaves of an address it has
     shortened goes too (see ``_URL_TAIL``).
+
+    A credential is quoted more rarely, and in full: the HTTP layer that refuses a header
+    says which, value and all. So what follows «Bearer» goes, and whatever looks like a
+    Hub token (see ``_BEARER`` and ``_HUB_TOKEN``). ``tokens`` are the ones in use, for a
+    caller that knows them: each goes wherever it stands, whatever it looks like.
     """
-    return _URL_QUERY.sub("?…", _URL_TAIL.sub("(…)", text))
+    # The tokens in use first, while they are whole: no pattern below may take a piece of one and leave the rest.
+    for token in tokens:
+        if isinstance(token, str) and len(token) >= _SHORTEST_TOKEN_SCRUBBED:
+            text = text.replace(token, "…")
+    text = _URL_QUERY.sub("?…", _URL_TAIL.sub("(…)", text))
+    return _HUB_TOKEN.sub("…", _BEARER.sub(r"\1 …", text))
 
 
-def _plain(text, limit: int = 240) -> str:
+def _plain(text, limit: int = 240, tokens: tuple = ()) -> str:
     """``text`` (or an exception's) as one short line that is safe to print."""
-    text = _scrubbed(" ".join(str(text).split()))
+    # Scrubbed as it came, before its line ends are folded and before it is cut: a token that was given with a
+    # line end in it, or one cut in two, would no longer be recognised, and part of it printed.
+    text = " ".join(_scrubbed(str(text), tokens).split())
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _one_line(error: BaseException) -> str:
+def _one_line(error: BaseException, tokens: tuple = ()) -> str:
     """An exception as one short line that is safe to print: its class, and what it says."""
-    text = _plain(error)
+    text = _plain(error, tokens=tokens)
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
-def _quotes_a_signed_address(error: BaseException) -> bool:
+def _quotes_a_signed_address(error: BaseException, tokens: tuple = ()) -> bool:
     """True when ``error``, or anything it was raised from, says something that had to be scrubbed.
 
     A traceback prints the whole chain of an exception, each link in its own words: an
     error raised FROM such a one would carry the signed address into every log that
     prints the traceback, however carefully its own message was written.
+
+    The same holds for an error that quotes a credential, and nothing more is needed for
+    it: the question asked is whether scrubbing changes the text, and ``_scrubbed``
+    removes what follows «Bearer», what looks like a Hub token and the ``tokens`` in use.
     """
     seen, pending = set(), [error]
     while pending:
@@ -574,7 +641,7 @@ def _quotes_a_signed_address(error: BaseException) -> bool:
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        if any(_scrubbed(text) != text for text in (str(current), *getattr(current, "__notes__", ()))):
+        if any(_scrubbed(text, tokens) != text for text in (str(current), *getattr(current, "__notes__", ()))):
             return True
         pending += [current.__cause__, current.__context__, *getattr(current, "exceptions", ())]
     return False
@@ -620,14 +687,37 @@ def _is_local_fault(error: BaseException) -> bool:
 
 @dataclass(frozen=True)
 class _Failure:
-    """Why a Hub call failed: its cause, a reason fit to print, and whether asking again can help."""
+    """Why a Hub call failed: its cause, a reason fit to print, and whether asking again can help.
+
+    ``retry`` is about the next few seconds: another attempt of the same call may get
+    past it. ``lasting`` is about the whole process: no wait inside it, however long,
+    can change the answer, so a caller that is patient with an unreachable Hub must give
+    up at once.
+    """
 
     cause: str
     reason: str
     retry: bool = False
+    lasting: bool = False
 
 
-def _classify(error: BaseException, backup: SourceBackup, entry: BackupEntry, *, transfer: bool = False) -> _Failure:
+def _could_not_build_the_request(error: Optional[BaseException]) -> bool:
+    """True when the HTTP layer refused a header of the request before sending anything.
+
+    ``h11`` raises a ``LocalProtocolError`` that says «Illegal header value» and quotes
+    the value, and ``httpcore`` and ``httpx`` pass it on as their own class of the same
+    name. The one header whose value is not this code's or the client's is
+    ``Authorization``: the token, when it holds a character no header may (a NUL, a
+    form feed; CR, LF and the whitespace around a token are removed before it is sent,
+    see :func:`clean_token`). Told by the NAME of the class and by those words, so that
+    this module imports no HTTP library and every other protocol error stays what it is.
+    """
+    return error is not None and type(error).__name__ == "LocalProtocolError" and "Illegal header" in str(error)
+
+
+def _classify(
+    error: BaseException, backup: SourceBackup, entry: BackupEntry, *, transfer: bool = False, tokens: tuple = ()
+) -> _Failure:
     """Why a Hub call failed.
 
     The classes are the ones ``huggingface_hub`` 2.x raises, checked against the live
@@ -646,7 +736,9 @@ def _classify(error: BaseException, backup: SourceBackup, entry: BackupEntry, *,
     to go by where there is no such class.
 
     ``transfer`` says the error left a download as it is: then the question about the
-    file had been answered, and it is the transfer that failed.
+    file had been answered, and it is the transfer that failed. ``tokens`` are the ones
+    in use, as given and as sent: wherever the reason quotes the client, they are
+    scrubbed from its words like any other credential (see ``_scrubbed``).
     """
     repo_url = f"https://huggingface.co/datasets/{backup.repo_id}"
     status = _status_code(error) if isinstance(error, hub_errors.HfHubHTTPError) else None
@@ -667,20 +759,31 @@ def _classify(error: BaseException, backup: SourceBackup, entry: BackupEntry, *,
             "log in with `hf auth login` or set HF_TOKEN if it is private",
         )
     if (allowance is not None and isinstance(error, allowance)) or status == 402:
-        said = _plain(getattr(error, "server_message", None) or error, 300).rstrip(".")
+        said = _plain(getattr(error, "server_message", None) or error, 300, tokens).rstrip(".")
         return _Failure(
             ACCESS,
             "the download allowance of the Hugging Face account in use is used up, and the Hub serves it no file "
             f"until the allowance renews or is raised; the Hub says: {said}",
         )
     cause = error.__cause__ or error.__context__
+    if _could_not_build_the_request(error) or (
+        isinstance(error, hub_errors.LocalEntryNotFoundError) and _could_not_build_the_request(cause)
+    ):
+        # A fault of the credential, not of the Hub, which was asked nothing: asking again would build the
+        # same header. The client's words are not quoted here, since what they quote is the header.
+        return _Failure(
+            ACCESS,
+            "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters",
+        )
     if isinstance(error, hub_errors.OfflineModeIsEnabled) or (
         isinstance(error, hub_errors.LocalEntryNotFoundError) and isinstance(cause, hub_errors.OfflineModeIsEnabled)
     ):
+        # ``lasting``: the client reads the variable once, when it is imported. No wait in this process ends it.
         return _Failure(
             UNREACHABLE,
             "the Hub client is in offline mode and asked the Hub nothing: unset HF_HUB_OFFLINE (and "
             "TRANSFORMERS_OFFLINE) to use the backup",
+            lasting=True,
         )
     if isinstance(error, hub_errors.LocalEntryNotFoundError):
         # The download's first request, the one that asks about the file, did not get a usable answer, and
@@ -688,8 +791,8 @@ def _classify(error: BaseException, backup: SourceBackup, entry: BackupEntry, *,
         # with an HTTP error that is neither "gated" nor "not found", that answer is the cause: it is read
         # as the same answer to a probe would be, so that one condition has one name and one wording.
         if isinstance(cause, hub_errors.HfHubHTTPError) and _status_code(cause) is not None:
-            return replace(_classify(cause, backup, entry), retry=False)
-        detail = f" ({_one_line(cause)})" if cause is not None else ""
+            return replace(_classify(cause, backup, entry, tokens=tokens), retry=False)
+        detail = f" ({_one_line(cause, tokens)})" if cause is not None else ""
         return _Failure(UNREACHABLE, f"the Hub could not be reached{detail}")
     if isinstance(error, (hub_errors.EntryNotFoundError, hub_errors.RevisionNotFoundError)):
         return _Failure(FILE, f"{backup.description} holds no «{entry.path}» (or that revision is gone)")
@@ -702,7 +805,7 @@ def _classify(error: BaseException, backup: SourceBackup, entry: BackupEntry, *,
     # Anything else happened on the wire: a timeout, a reset connection, a proxy that refuses, a transfer
     # cut short (the client's "consistency check failed"). The kind of failure another attempt gets past.
     happened = "the transfer failed" if transfer else "the Hub could not be reached"
-    return _Failure(UNREACHABLE, f"{happened} ({_one_line(error)})", retry=True)
+    return _Failure(UNREACHABLE, f"{happened} ({_one_line(error, tokens)})", retry=True)
 
 
 def fetch_backup_file(
@@ -747,7 +850,8 @@ def fetch_backup_file(
         backup: The source's backup (repo and revision).
         entry: The file wanted.
         directory: Where the importer keeps its backup copies.
-        token: A Hub token; None lets ``huggingface_hub`` use ``HF_TOKEN`` or the saved login.
+        token: A Hub token, cleaned before use (:func:`clean_token`); None, or nothing
+            left of it, lets ``huggingface_hub`` use ``HF_TOKEN`` or the saved login.
         force: Fetch even when a matching copy is on disk.
         attempts: Tries for a failure that a retry can get past (a 5xx, a 429, a
             failure in mid-transfer); None or 0 is one try. A refusal, a missing file and
@@ -765,7 +869,8 @@ def fetch_backup_file(
             and ``cause`` what kind of failure it is. An :data:`ACCESS` or
             :data:`UNREACHABLE` one is remembered (see :func:`remembered_outage`), and
             for as long as it is, a call that would have to ask the Hub raises it again
-            at once, ``remembered``, without asking.
+            at once, ``remembered``, without asking. ``lasting`` says that no wait inside
+            this process can change the answer (offline mode).
         OSError: A full disk, a quota, a read-only or unwritable directory (errno
             ENOSPC, EDQUOT, EROFS, EACCES, EPERM), or anything that keeps the file's
             directory from being emptied. Raised as it is and at once, like a
@@ -777,6 +882,8 @@ def fetch_backup_file(
             ``RuntimeError`` that names the number in its message: that one is raised
             as it is too.
     """
+    # Before anything else: the token as it was given must reach neither a header nor the outage memory.
+    given, token = token, clean_token(token)
     local_dir = Path(os.path.abspath(Path(directory) / entry.sha256[:16]))
     target = local_dir / entry.path
     what = f"«{entry.path}» of the backup {backup.description}"
@@ -798,6 +905,7 @@ def fetch_backup_file(
             reason=outage.reason,
             cause=outage.cause,
             remembered=True,
+            lasting=outage.lasting,
         )
 
     if stale is not None:
@@ -820,7 +928,7 @@ def fetch_backup_file(
                 repo_type="dataset",
                 revision=backup.revision,
                 local_dir=local_dir,
-                token=token or None,
+                token=token,
                 library_name="planktonzilla",
                 library_version=_library_version(),
                 tqdm_class=None if show_progress else _NoProgress,
@@ -828,7 +936,7 @@ def fetch_backup_file(
         except Exception as e:
             if isinstance(e, _BUGS) or _is_local_fault(e):
                 raise
-            failure, original = _classify(e, backup, entry, transfer=True), e
+            failure, original = _classify(e, backup, entry, transfer=True, tokens=(token, given)), e
         if failure is None:
             break
         if failure.retry and attempt < attempts:
@@ -840,10 +948,11 @@ def fetch_backup_file(
         if failure.cause != FILE:
             _remember(backup.repo_id, token, failure)
         # Raised here, outside the handler, so that the error carries the original one only when it is
-        # told to: as its cause, unless that would put a signed address back into the traceback.
+        # told to: as its cause, unless that would put a signed address or a credential back into the
+        # traceback.
         message = f"Could not fetch {what}: {failure.reason}."
-        unavailable = BackupUnavailableError(message, reason=failure.reason, cause=failure.cause)
-        if _quotes_a_signed_address(original):
+        unavailable = BackupUnavailableError(message, reason=failure.reason, cause=failure.cause, lasting=failure.lasting)
+        if _quotes_a_signed_address(original, (token, given)):
             raise unavailable
         raise unavailable from original
 
@@ -863,13 +972,30 @@ def _empty(local_dir: Path, what: str) -> None:
 
     The directory is named after the file's own checksum (see :func:`fetch_backup_file`),
     so it holds that one file and nothing a caller could miss. Its content goes and the
-    directory stays, which also works where it is a mount point or a symlink to another
-    disk. What cannot be removed is an error, and the caller's to see: carrying on would
-    leave the client a file to hand back, and ask for the same one for ever.
+    directory stays, which also works where it is a mount point.
+
+    A directory that is itself a SYMLINK is not followed. Whoever can write where the
+    copies are kept could point such a link at anything, and emptying would then delete
+    what it leads to, which was never this directory's. The link is removed as the link
+    it is, with a warning, and the client makes a directory of its own in its place. To
+    keep the copies on another disk, link their PARENT directory (or one further up):
+    only the file's own directory is looked at.
+
+    What cannot be removed is an error, and the caller's to see: carrying on would leave
+    the client a file to hand back, and ask for the same one for ever.
     """
     if not os.path.lexists(local_dir):
         return
     try:
+        if os.path.islink(local_dir):
+            led_to = os.readlink(local_dir)
+            os.unlink(local_dir)
+            logger.warning(
+                f"The download directory of {what}, {local_dir}, was a symbolic link to {led_to}: the link is removed, "
+                "nothing behind it was touched, and the file is fetched into a directory of its own. To keep the backup "
+                "copies on another disk, link their parent directory instead."
+            )
+            return
         with os.scandir(local_dir) as found:
             children = list(found)
         for child in children:
@@ -947,12 +1073,14 @@ def probe_backup_file(
     Args:
         backup: The source's backup (repo and revision).
         entry: The file asked about.
-        token: A Hub token; None lets ``huggingface_hub`` use ``HF_TOKEN`` or the saved login.
+        token: A Hub token, cleaned before use (:func:`clean_token`); None, or nothing
+            left of it, lets ``huggingface_hub`` use ``HF_TOKEN`` or the saved login.
         timeout: Seconds the Hub is given to answer one request.
         attempts: Requests in all when the failures are of the kind asking again can
             get past; None or 0 is one.
         sleep: Injected so tests do not wait.
     """
+    given, token = token, clean_token(token)
     what = f"«{entry.path}» of the backup {backup.description}"
     outage = _live_outage(backup.repo_id, token)
     if outage is not None:
@@ -965,7 +1093,7 @@ def probe_backup_file(
         try:
             metadata = get_hf_file_metadata(
                 backup.url(entry),
-                token=token or None,
+                token=token,
                 timeout=timeout,
                 library_name="planktonzilla",
                 library_version=_library_version(),
@@ -975,7 +1103,7 @@ def probe_backup_file(
         except Exception as e:
             # No disk is written to here, so an ``OSError`` of any errno is the network's (a sandbox that
             # allows no socket says "permission denied"), and a verdict like every other failure.
-            failure = _classify(e, backup, entry)
+            failure = _classify(e, backup, entry, tokens=(token, given))
         if failure is None:
             break
         if failure.retry and attempt < attempts:
