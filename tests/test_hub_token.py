@@ -104,6 +104,16 @@ def _refusing_bare(*args, token=None, **kwargs):
 BARE_REFUSAL = "OSError: 401 Unauthorized: the token … is refused"
 
 
+def _failing_hub_call(error: BaseException) -> None:
+    """A Hub call that fails with ``error``.
+
+    A test calls it inside ``pytest.raises`` rather than write a ``raise`` there: a static
+    analysis that does not see ``pytest.raises`` catch the exception of its block takes
+    the checks after a ``raise`` for code that never runs.
+    """
+    raise error
+
+
 def _formatted(error: BaseException) -> str:
     """What a traceback of ``error`` prints, its whole chain included."""
     return "".join(traceback.format_exception(error))
@@ -350,14 +360,16 @@ def test_credentials_kept_out_lets_an_error_without_one_through_as_the_same_obje
     error = KeyError("no such file")
     with pytest.raises(KeyError) as raised:
         with source_backup.credentials_kept_out("Pushing to «a/b»", (MADE_UP,)):
-            raise error
+            _failing_hub_call(error)
     assert raised.value is error
 
 
 def test_credentials_kept_out_replaces_an_error_that_quotes_one_and_prints_nothing_of_it():
+    # Built before the block, so that no line a traceback may quote holds the words of the error.
+    quoting = OSError(f"Bearer {MADE_UP} refused\n(after 3 attempts)")
     with pytest.raises(RuntimeError) as raised:
         with source_backup.credentials_kept_out("Pushing to «a/b»", DIRTY):
-            raise OSError(f"Bearer {MADE_UP} refused\n(after 3 attempts)")
+            _failing_hub_call(quoting)
     error = raised.value
     assert str(error) == "Pushing to «a/b» failed: OSError: Bearer … refused (after 3 attempts)"
     assert error.__cause__ is None and error.__suppress_context__
