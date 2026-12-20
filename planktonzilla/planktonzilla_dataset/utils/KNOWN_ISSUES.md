@@ -1739,8 +1739,11 @@ Consequences, stated plainly:
   nothing: the run went on along the backup route for a user who believed only the publishers were
   read. Both build commands now refuse such a node before anything is built, naming its keys (not
   their values, one of which may be a token) and the two spellings a run reads: the bare
-  `raw_files_from=<route>`, and `dataset_import.<key>=<value>` inside `import_overrides` or inside
-  a registry entry's `extra_overrides`.
+  `raw_files_from=<route>`, and `dataset_import.<key>=<value>` inside `import_overrides` or inside a
+  registry entry's `extra_overrides`. `pz_backup_sources`, which builds its importers the same way,
+  refuses such a node too. Its route is always `origin`, so its message says there is no route to
+  choose, names those two places, and names the run's `hf_token` as the account it reads and writes
+  the Hub with.
 - **A fallback can build something else than the backup would.** What a publisher serves during a
   fallback is compared with the pin, and a difference is a warning, never a refusal: the publisher
   is entitled to a new version, and the user hears of it. NCEI's archive and Fairdata's packages are
@@ -1853,13 +1856,13 @@ Consequences, stated plainly:
   `WARNING`, source by source and file by file, with the sources this run backed up itself told
   from those whose record it took from the Hub.
 - **The backup tool stops before it uploads what it cannot vouch for.** A run merges its sources
-  into the `manifest.json` the Hub holds, read at the head commit, so one that is there and is not
-  a JSON object stops the run: read as an empty one, it would upload a manifest of this run's
-  sources alone. A source whose importer names no file to copy fails (`no file to back up`):
-  synced, the empty list would delete its folder on the Hub. A `pins_path` that is a directory is
-  refused before the run starts. And the refresh command the report prints names `repo_id=<repo>`
-  for a repo other than `mofomo/raw-plankton-datasets`, since pins refreshed against the default
-  repo would describe another backup.
+  into the `manifest.json` the Hub holds, read at the head commit, so one that is there and is not a
+  JSON object, or whose `sources` is not one, stops the run: read as an empty one, it would upload a
+  manifest of this run's sources alone. A source whose importer names no file to copy fails
+  (`no file to back up`): synced, the empty list would delete its folder on the Hub. A `pins_path`
+  that is a directory is refused before the run starts. And the refresh command the report prints
+  names `repo_id=<repo>` for a repo other than `mofomo/raw-plankton-datasets`, since pins refreshed
+  against the default repo would describe another backup.
 - **A copy supplied by hand is preserved, not served.** A source backed up while a hand-downloaded
   archive shadows its download is recorded with that archive, by the route `manual`. A build finds
   a file of the backup by the address its publisher serves it at, and such a copy has none: pins
@@ -1881,7 +1884,8 @@ when the backup cannot serve a package, and the rows a build emits.
 released models are not touched.
 
 *Verified 2026-12-20 against the real backup at the pinned commit, which was the head of the repo's
-`main` that day, with a granted account's token and `push_to_hub=false`:*
+`main` that day, with a granted account's token and `push_to_hub=false`. Each check ran on this
+change as it then stood, before its review fixes, unless it says it ran on the final code:*
 
 - *Every file the pins list outside the bundled `lensless` copy, 45 files / 118.7 GB, was fetched
   through its importer under `raw_files_from=backup_only` and matched its pinned size and sha256.*
@@ -1897,16 +1901,30 @@ released models are not touched.
 - *`whoi` was built for two of its nine years (470,173 images), identical to the earlier code's
   build over the same two archives. Its other seven years, `jedioceans` and `global_uvp5` were
   fetched and verified but not built: the verifying machine had no disk for them.*
-- *Two full `pz_planktonzilla` runs of `lensless` and `zoolake` (import, redefine, assemble, save),
-  one on the default route and one with the code before this change from the publishers, saved the
-  same 24,342 rows: one sha256 over every column and every image's bytes.*
-- *The pre-flight (`dry_run=true check_downloads=all`) sent 45 requests, all to the backup at the
-  pinned commit, and reported no blocking failure. With `raw_files_from=origin` its report was, line
-  for line, that of the code before this change, and nothing was asked of the Hub; that day it held
-  one blocking failure, a read timeout at NCEI.*
-- *Without a token, the default pre-flight warned once, was refused the 8 requests already in flight
-  and sent the Hub no other, then probed the publishers; `backup_only` reported 20 blocking
-  failures, each naming the gated repo.*
+- *Full `pz_planktonzilla` runs (import, redefine, assemble, save) saved the same rows on the
+  default route as the code before this change did from the publishers, by one sha256 over every
+  column and every image's bytes: 24,342 rows of `lensless` and `zoolake`, and 113,028 once `frepj`
+  was added (the default-route side of that one assembled the imagefolders of the run below). With
+  `tara_pacific_manta` as well, the default route saved 248,904 rows, took every raw file it
+  downloaded from the backup, and built four imagefolders identical to their references; on the
+  final code, after the review fixes, it saved the same rows again, to the same sha256.*
+- *On the final code, `pz_import_dataset` built `tara_pacific_manta` on an empty `data_dir`, its
+  manifests and its vignette shard taken from the backup (135,876 images, identical to the
+  reference), and built `zoolake` under `backup_only` with a trailing newline in `HF_TOKEN`. No log
+  and no saved config tree held the token; the tree shows `hf_token: <set, not shown>`. With
+  `HF_HUB_OFFLINE=1`, `backup_only` stopped after 10 s, without waiting, and said that the client
+  was in offline mode.*
+- *On the final code, the pre-flight (`dry_run=true check_downloads=all`) sent 45 requests, all to
+  the backup at the pinned commit, and reported no blocking failure, with or without a trailing
+  newline in `HF_TOKEN`. With `raw_files_from=origin` nothing was asked of the Hub, and its report
+  was, line for line, that of the code before this change, but for NCEI, which answered one run and
+  dropped the other: that changed NCEI's lines and the totals. Run twice more over `planktonset1.0`
+  alone, NCEI dropped the old code's probe once more, then answered both runs, and those two reports
+  were the same.*
+- *Without a token, the default pre-flight gave one `backup` warning, was refused the 8 requests
+  already in flight and sent the Hub no other, then probed the publishers; `backup_only` reported 20
+  blocking failures, each naming the gated repo. In an earlier `backup_only` run without a token,
+  the Hub answered one of the 8 requests with 429; it was asked once more, and answered 401.*
 
 ---
 

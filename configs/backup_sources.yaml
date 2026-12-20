@@ -19,6 +19,9 @@
 # raw_files_from=origin whatever this config or the command line says, and a run given
 # another value of `raw_files_from` (inherited, null) is refused: a build takes its files
 # from this very repo by default, and a backup copied from itself would prove nothing.
+# An importer setting typed as +dataset_import.<key>=<value> is refused too, since no
+# importer reads that node: give it as dataset_import.<key>=<value> inside
+# import_overrides=[...] or inside a registry entry's extra_overrides.
 #
 # Use the same data_dir as the build: files a build downloaded from their publisher
 # (raw_files_from=origin, or the files the backup could not serve) are then hard-linked

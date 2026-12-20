@@ -584,15 +584,20 @@ pz_backup_sources 'sources=[]' update_pins=true  # copy nothing: refresh the pin
 **It always copies from the publishers, never from the backup itself.** Its importers are built with
 `raw_files_from=origin` whatever the configuration says, and a run given another value
 (`raw_files_from=backup`, `raw_files_from=backup_only`) is refused before it starts. A backup copied
-from itself would only confirm what it already holds.
+from itself would only confirm what it already holds. A run whose command line sets an importer's
+setting as `+dataset_import.<key>=<value>` is refused before it starts too: no importer reads that
+node, and the error names its keys (the first three, and how many more). Such a setting goes,
+spelled `dataset_import.<key>=<value>`, inside `import_overrides=[...]` for every source, or inside
+a registry entry's `extra_overrides` for that source.
 
 The repo holds one folder per source, named after its registry `name`; a `README.md` card whose
 table gives every source's provenance, license and citation; and a `manifest.json` listing every
 file with its size, sha256 and origin. A run merges its sources into the `manifest.json` it finds on
 the Hub, so one that is there and is not a JSON object (not valid JSON, or a hand edit that left
-something else) stops the run before anything is uploaded. `mofomo/raw-plankton-datasets` is public
-and gated. A repo that this command creates is created public (`push_as_private=false`); gating is a
-setting made on the Hub, and the run reports it without changing it.
+something else), or whose `sources` is not one, stops the run before anything is uploaded.
+`mofomo/raw-plankton-datasets` is public and gated. A repo that this command creates is created
+public (`push_as_private=false`); gating is a setting made on the Hub, and the run reports it
+without changing it.
 
 - **Downloads** are kept byte for byte under the server's file name, resumed where the server
   allows it, and checked against the declared size. A file that a build downloaded *from its
@@ -1283,10 +1288,13 @@ uv run pytest tests/test_datasets.py
 ```
 
 The tests CI runs mock the network: none reaches NCBI, Wikidata, WHOI, EcoTaxa or the Hugging Face
-Hub, and each one sees a placeholder in place of `HF_TOKEN` (where it is set) and no saved Hub
-login. The two modules CI skips, `tests/test_train.py` and `tests/test_datasets.py`, read the gated
-`project-oceania/lensless` dataset from the real Hub, with your own credentials (`HF_TOKEN` or the
-login `hf auth login` saved).
+Hub. `tests/conftest.py` fails a test that asks the Hub through the backup reader (`source_backup`),
+and, outside `tests/test_train.py` and `tests/test_datasets.py`, one that sends a request through
+`requests` or builds `pz_backup_sources` a client of the real Hub. Each test CI runs sees a
+placeholder in place of `HF_TOKEN` (where it is set) and no saved Hub login. The two modules CI
+skips, `tests/test_train.py` and `tests/test_datasets.py`, read the gated `project-oceania/lensless`
+dataset from the real Hub, with your own credentials (`HF_TOKEN` or the login `hf auth login`
+saved).
 
 #### Code Quality
 
