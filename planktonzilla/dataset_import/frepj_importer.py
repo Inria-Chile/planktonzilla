@@ -26,7 +26,7 @@ download config, the project User-Agent and ``data_dir`` — fetches the tables 
 
 The tables are raw files of the source like its archive, and take the same route: with a
 backup in use (``raw_files_from``) a missing table comes from its pinned copy in the
-raw-source backup, and figshare serves only what the backup cannot. Whichever route
+Hub backup, and figshare serves only what the backup cannot. Whichever route
 supplied it, a table is accepted on one condition, its md5 in
 ``frepj_tables.FREPJ_TABLE_MANIFEST``. The archive itself needs nothing here: it is a
 plain ``download_uris`` file, which the base class takes from the backup.

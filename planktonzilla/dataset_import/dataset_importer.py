@@ -1686,7 +1686,7 @@ class DatasetImporter:
         ``download_targets`` without ``super()`` — so the pre-flight probes them like any
         other download. Three kinds are valid here: ``url`` for one
         :meth:`ensure_sidecars` fetches from its publisher, ``backup`` for one it takes
-        from the raw-source backup, and ``bundled`` for one that ships with the package.
+        from the Hub backup, and ``bundled`` for one that ships with the package.
         A ``backup`` target is built with :meth:`target_for` or :meth:`backup_target`,
         which is how the pre-flight learns what the file falls back to
         (:meth:`backup_fallback_targets`). ``[]`` for an archive-only source.
@@ -1741,7 +1741,7 @@ class DatasetImporter:
             return False
         return any(path.is_file() for path in self.imagefolder_dir.rglob("*"))
 
-    # --- The raw-source backup ----------------------------------------------------------
+    # --- The Hub backup -----------------------------------------------------------------
     #
     # ``self.backup`` is this source's slice of the pins, or None when no backup is in use
     # (``raw_files_from=origin``, or no ``backup_source``). With None every method below
@@ -3369,16 +3369,15 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     for real.
 
     **So the generator is the last resort, not the first.** The data has not changed
-    since 2015, so a copy of it is kept on the Hugging Face Hub and pinned in the config's
-    ``archive_mirrors`` (KI-30): a 91 MB archive of the labeled tree, at a commit-pinned
-    URL, checked against its sha256 and size. The import tries that first, and falls
-    back to the generator only when no mirror serves the pinned bytes.
+    since 2015, so a stored copy of the archive is as good as a fresh one, and the import
+    looks for one before it asks NCEI. With a backup in use (``raw_files_from``) that is
+    first the backup's pinned copy of an archive the generator once built. Then come the
+    config's ``archive_mirrors`` (KI-30): copies kept at a public address, each at a URL
+    that cannot move and checked against its sha256 and size. The generator is asked only
+    when none of them serves its pinned bytes, and under ``backup_only`` the backup is
+    the only route.
 
-    With a backup in use (``raw_files_from``) one more route comes before both: the
-    backup's pinned copy of an archive the generator once built. The order is then
-    backup, mirrors, generator, and under ``backup_only`` the backup alone.
-
-    When both fail there is NOAA's static FTP copy of the same accession, which
+    When every route fails there is NOAA's static FTP copy of the same accession, which
     ``manual_download_url`` points a human at. It carries no tarball, only the extracted
     tree, so ``scripts/mirror_planktonset1.py`` fetches it (~4.3 h at 4 workers) and
     packages it, and the result goes in ``manual_download_local_file_names``.
@@ -3399,7 +3398,7 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     EXPECTED_FILES: ClassVar[int] = 60_736
     EXPECTED_BYTES: ClassVar[int] = 108_723_866
     # class_tree_digest() of that tree: every image's bytes AND class, whatever the route.
-    # None skips the check; set from the copy pinned in archive_mirrors.
+    # None skips the check; scripts/mirror_planktonset1.py prints the value of the tree it packaged.
     EXPECTED_TREE_SHA256: ClassVar[Optional[str]] = None
 
     # Matched as a PREFIX, and searched for rather than walked to. The path used to be

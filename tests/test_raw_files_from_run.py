@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-Where a RUN takes its raw files from: the run-level side of the raw-source backup.
+Where a RUN takes its raw files from: the run-level side of the Hub backup.
 
 ``test_backup_route.py`` pins what one importer makes of ``raw_files_from``. This file
 pins what the commands that build many of them do with it:

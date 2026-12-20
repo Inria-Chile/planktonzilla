@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-Doubles for the raw-source backup: a Hub that lives in memory, pins for synthetic
+Doubles for the Hub backup: a Hub that lives in memory, pins for synthetic
 sources, and tar shards packed the way ``pz_backup_sources`` packs them.
 
 ``planktonzilla.dataset_import.source_backup`` reaches the Hub through two functions of
@@ -383,7 +383,9 @@ class FakeHub:
 
     Attributes:
         repo_id, revision: The repo's coordinates.
-        files: ``{path in the repo: bytes}``, what the repo holds now.
+        files: ``{path in the repo: bytes}``, what the repo holds now. A file held by
+            its pin alone (:meth:`of_pins`) is not in it: the repo can answer about it
+            and cannot deliver it.
         calls: Every call received, in order (see :attr:`downloads`, :attr:`probes`).
         max_calls: More calls than this fail the test: code that asks for ever is
             looping, and a failed test is a better report of it than a hung one.
@@ -396,6 +398,7 @@ class FakeHub:
         self.calls = []
         self.max_calls = 100
         self._entries = {}
+        self._described = {}
         self._small = set()
         self._scripted = []
         self._spoiled = {}
@@ -414,6 +417,31 @@ class FakeHub:
                 hub.add(f"{source}/{name}", spec.data, origin=spec.origin, route=spec.route, small=spec.small)
         return hub
 
+    @classmethod
+    def of_pins(cls, pins: dict, *, small=()) -> "FakeHub":
+        """A Hub holding every file ``pins`` names, each known BY ITS PIN ALONE: its size and sha256, no bytes.
+
+        For pins of real archives (the packaged file names tens of gigabytes): the Hub
+        answers a question about any of them as it would for the file itself, which is
+        all a pre-flight asks, and a download of one fails the test. :meth:`pins` gives
+        ``pins`` back, entry for entry.
+
+        Args:
+            pins: A pins mapping, as ``source_backup.load_backup_pins`` returns it.
+            small: Paths the Hub keeps in plain git rather than LFS. Its etag for those
+                is a git blob id, which no pin can foretell, so it confirms their size only.
+        """
+        pins = source_backup.validate_backup_pins(pins, where="FakeHub.of_pins")
+        hub = cls(repo_id=pins["repo_id"], revision=pins["revision"])
+        for source in pins["sources"]:
+            for entry in source_backup.source_backup(pins, source).entries:
+                hub._entries[entry.path] = hub._described[entry.path] = entry
+        unknown = set(small) - set(hub._described)
+        if unknown:
+            pytest.fail(f"FakeHub.of_pins: no pin names {sorted(unknown)}")
+        hub._small.update(small)
+        return hub
+
     # ... What the repo holds, and its pins .................................................
 
     def add(
@@ -429,16 +457,19 @@ class FakeHub:
         )
         self.files[path] = data
         self._entries[path] = entry
+        self._described.pop(path, None)
         (self._small.add if small else self._small.discard)(path)
         return entry
 
     def replace(self, path: str, data: bytes) -> None:
         """The repo now holds ``data`` at ``path``; its pin still describes the old bytes."""
+        self._described.pop(path, None)
         self.files[path] = data
 
     def remove(self, path: str) -> None:
         """The repo no longer holds ``path``; its pin stays."""
-        del self.files[path]
+        if self._described.pop(path, None) is None:
+            del self.files[path]
 
     def corrupt(self, path: str, *, times: Optional[int] = 1, data: Optional[bytes] = None) -> None:
         """The next ``times`` transfers of ``path`` (None: all) deliver other bytes than the repo holds.
@@ -466,10 +497,20 @@ class FakeHub:
 
     def etag(self, path: str) -> str:
         """The Hub's etag of what it holds at ``path``: the sha256 for an LFS file, a git blob id for a small one."""
+        described = self._described.get(path)
+        if described is not None:
+            # No bytes to hash for a blob id: any 40 hex digits tell a caller what a real one does, which is nothing.
+            small_id = hashlib.sha1(described.sha256.encode(), usedforsecurity=False).hexdigest()
+            return small_id if path in self._small else described.sha256
         data = self.files[path]
         if path in self._small:
             return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
         return hashlib.sha256(data).hexdigest()
+
+    def size(self, path: str) -> int:
+        """How many bytes the Hub says it holds at ``path``."""
+        described = self._described.get(path)
+        return len(self.files[path]) if described is None else described.size
 
     def entry(self, path: str) -> source_backup.BackupEntry:
         """The pin of ``path``."""
@@ -614,6 +655,9 @@ class FakeHub:
                 _write_bookkeeping(bookkeeping, self.revision, etag)
                 return _done(call, "reused", target)
 
+        if filename in self._described:
+            pytest.fail(f"FakeHub: «{filename}» is held by its pin alone (of_pins): it can be asked about, not downloaded.")
+
         bytes_url = _bytes_url(url, etag)
         # Into a temporary file of this call's own, moved into place when complete: no reader sees half a
         # file, and nothing of a failed transfer is left for a later call to find, let alone to resume.
@@ -687,7 +731,7 @@ class FakeHub:
             commit_hash=self.revision,
             etag=etag,
             location=_bytes_url(url, etag),
-            size=len(self.files[filename]),
+            size=self.size(filename),
             xet_file_data=None,
         )
 
@@ -707,7 +751,7 @@ class FakeHub:
             raise scripted.error(url, "HEAD")
         if call.repo_type != "dataset" or call.repo_id != self.repo_id:
             raise NO_REPO.error(url)
-        if call.revision != self.revision or call.filename not in self.files:
+        if call.revision != self.revision or not (call.filename in self.files or call.filename in self._described):
             raise MISSING.error(url)
         return self.etag(call.filename)
 

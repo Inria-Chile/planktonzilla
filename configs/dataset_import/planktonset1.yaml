@@ -3,7 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.PlanktonSet1DatasetImporter
 hf_dataset_name: planktonset1.0
-# The source's folder in the raw-source backup is its registry name, not this file's.
+# The source's folder in the Hub backup is its registry name, not this file's.
 backup_source: planktonset1.0
 push_to_hub: true
 
@@ -26,7 +26,7 @@ description: |
   dataset with a fair amount of complexity where image classification improvements can still be made.
 
 # The archive is looked for in three places, in this order:
-#   1. the raw-source backup (backup_source above; raw_files_from in default.yaml), which
+#   1. the Hub backup (backup_source above; raw_files_from in default.yaml), which
 #      holds an archive the NCEI generator once built. That repo is gated, so a machine
 #      without access to it is refused there and moves on;
 #   2. archive_mirrors, below;
@@ -39,7 +39,7 @@ description: |
 # names a commit), and sha256 + size are checked on every download and before every
 # reuse. A copy that does not match is refused and the next route is tried.
 # A mirror is fetched anonymously, with no token, so its repo must be public and ungated.
-# An entry therefore CANNOT point at the raw-source backup (mofomo/raw-plankton-datasets):
+# An entry therefore CANNOT point at the Hub backup (mofomo/raw-plankton-datasets):
 # that repo is gated, the request would be refused, and its copy is route 1 already.
 # The shape of an entry:
 #   - url: "https://huggingface.co/datasets/<public repo>/resolve/<commit hash>/0127422.2.3.tar.gz"
@@ -72,8 +72,8 @@ source_url: "https://www.ncei.noaa.gov/archive/archive-management-system/OAS/bin
 # accession landing page itself advertises.
 manual_download_url: "ftp://ftp-oceans.ncei.noaa.gov/nodc/archive/arc0075/0127422/2.3/"
 manual_download_notes: |
-  The import tries the raw-source backup first (a gated Hub repo: it serves the archive
-  only to an account that was granted access), then any public copy pinned in
+  The import tries the Hub backup first (a gated repo: it serves the archive only
+  to an account that was granted access), then any public copy pinned in
   archive_mirrors, then the AMS download endpoint. All of them failing usually means a
   network problem on this machine (is huggingface.co reachable?); otherwise, retry later.
 

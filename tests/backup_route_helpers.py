@@ -2,7 +2,7 @@
 (c) Inria
 
 The publishers' side of an import, for tests of an importer that takes its raw files
-from the raw-source backup.
+from the Hub backup.
 
 ``backup_doubles.FakeHub`` is the Hub. A test of the backup ROUTE needs the other side
 as well, because what it pins is which of the two an importer asks, and in what shape:

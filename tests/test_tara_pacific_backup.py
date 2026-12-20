@@ -2,7 +2,7 @@
 (c) Inria
 
 The four Tara Pacific sources take their manifests and their vignettes from the
-raw-source backup.
+Hub backup.
 
 Every other source hands the backup an archive and the base class does the rest
 (``test_backup_route.py``). These have no archive: without a backup an import pages a

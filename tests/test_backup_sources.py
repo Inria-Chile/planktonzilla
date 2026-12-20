@@ -1328,7 +1328,7 @@ def test_a_gated_repo_is_reported_as_serving_the_builds_it_admits(tmp_path, capl
     message = record.getMessage()
     assert record.levelno == logging.WARNING and message.startswith("o/r is gated (manual)")
     assert "raw_files_from" in message and "granted access" in message and "falls back to the publishers" in message
-    # It is no longer said to be useless to a build: builds read it, authenticated.
+    # A gated repo is not called useless to a build: builds read it, authenticated.
     assert "archive mirror" not in message and "anonymously" not in message
 
 
@@ -1606,8 +1606,8 @@ def test_a_run_uploads_and_a_second_run_changes_nothing(tmp_path, monkeypatch, c
     for published in (card, api.files["manifest.json"].decode()):
         assert str(tmp_path) not in published
     # The run says how the pins a build reads stand against what it just uploaded, and how
-    # to bring them up to date. It prints no `archive_mirrors` entry any more: the repo is
-    # gated, and an anonymous mirror download from it cannot work.
+    # to bring them up to date. It prints no `archive_mirrors` entry: the repo is gated,
+    # and an anonymous mirror download from it cannot work.
     assert f"is at commit {api.head}" in caplog.text
     assert "The backup pins" in caplog.text and "are STALE" in caplog.text
     assert "pz_backup_sources sources=[] update_pins=true" in caplog.text

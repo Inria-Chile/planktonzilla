@@ -3,7 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.JEDISystemsOceansCPICSDatasetImporter
 hf_dataset_name: jedi_system_oceans_cpics
-# The source's folder in the raw-source backup is its registry name, not this file's.
+# The source's folder in the Hub backup is its registry name, not this file's.
 backup_source: jedioceans
 # This used to default to a hand-downloaded archive, which shadowed the direct
 # download_uris below so the automatic path was never tried. Checked on 2026-08-01: that

@@ -41,7 +41,7 @@ One request per vignette is what EcoTaxa allows an anonymous client, not what a 
 wants: 2.35 million of them across the four sources, hours of walking a service that is
 somebody else's, and a manifest that is paged from a LIVE annotation database, so two
 builds a month apart need not import the same objects. ``pz_backup_sources`` therefore
-keeps both in the raw-source backup — each manifest as it was paged, and the vault's
+keeps both in the Hub backup — each manifest as it was paged, and the vault's
 files, unmodified, packed into tar shards — and with a backup in use
 (``raw_files_from`` other than ``origin``) the importer reads them from there:
 
@@ -164,7 +164,7 @@ class TaraPacificDatasetImporter(DatasetImporter):
     :data:`tara_pacific_layout.SOURCES`; a config (or a test) may override it.
 
     With a backup in use (``self.backup``, see the base class) the manifests and the
-    vignettes are read from the source's folder of the raw-source backup, and EcoTaxa
+    vignettes are read from the source's folder of the Hub backup, and EcoTaxa
     is asked only for what the backup cannot serve. Without one, every method here does
     what it did before there was a backup.
     """

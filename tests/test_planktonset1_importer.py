@@ -48,7 +48,7 @@ def _importer(tmp_path, extra=()):
 
     ``raw_files_from=origin`` unless ``extra`` says otherwise: this file is about the
     mirror and NCEI routes, which are the whole of the download under ``origin`` and
-    what follows the raw-source backup under the config's default. The backup coming
+    what follows the Hub backup under the config's default. The backup coming
     first is pinned in tests/test_backup_route.py.
     """
     GlobalHydra.instance().clear()

@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-Read side of the raw-source backup: the pinned copy of every source's files on the Hub.
+Read side of the Hub backup: the pinned copy of every source's files on the Hub.
 
 ``pz_backup_sources`` copies each source's raw files, unmodified, to one Hugging Face
 dataset repo (one folder per registry ``name``) and describes them in its
@@ -78,7 +78,7 @@ DEFAULT_PINS_PATH = Path(__file__).parent / "raw_backup_pins.json"
 #   backup       the pinned backup copy; a file the backup cannot serve comes from its
 #                publisher instead, with a warning that says why.
 #   backup_only  the pinned backup copy or an error; no request reaches a publisher.
-#   origin       the publisher only, as before the backup existed.
+#   origin       the publisher only, as if there were no backup.
 RAW_FILES_FROM = ("backup", "backup_only", "origin")
 
 ENTRY_KEYS = ("path", "size", "sha256", "origin", "route")

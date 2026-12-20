@@ -90,6 +90,7 @@ from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     build_taxonomy_lookup,
     clean_corrupt_examples_optimized,
     import_and_redefine_source,
+    refuse_route_beside_importer,
 )
 from planktonzilla.planktonzilla_dataset.update_planktonzilla import (
     add_license_columns,
@@ -828,6 +829,7 @@ def instantiate_selected(selected, cfg) -> list:
             refresh=cfg.refresh,
             import_overrides=import_overrides,
         )
+        refuse_route_beside_importer(entry.get("name", entry["import_name"]), overrides)
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
         importer = hydra.utils.instantiate(import_cfg.dataset_import)
         # Only an importer that HAS the field, holding a token or nothing: the pre-flight
@@ -977,9 +979,11 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
 
     ``scope`` decides the question being asked. ``needed`` answers "can THIS run
     proceed?" and skips the sources whose imagefolder is already built, since those are
-    never downloaded. ``all`` answers "is every selected source still downloadable?",
-    which is the one worth running on a schedule — upstream archives move, and finding
-    out at the start of the next rebuild is late.
+    never downloaded. ``all`` answers "could every selected source be fetched today?",
+    which is the one worth running on a schedule: finding out at the start of the next
+    rebuild is late. It is asked where a run would take each file, by default the backup.
+    Upstream archives move too, and asking the publishers themselves takes
+    ``raw_files_from=origin``.
 
     ``audit`` is what keeps ``all`` usable in both roles. When nothing is being built
     (a dry run) every failure blocks, so the audit exits non-zero on any breakage. On a

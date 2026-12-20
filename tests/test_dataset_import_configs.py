@@ -307,7 +307,7 @@ def _importer(config_name, tmp_path, extra=()):
     ``raw_files_from=origin`` unless ``extra`` says otherwise: the tests built on this
     helper pin what an importer asks of its PUBLISHER (targets, probes, the Fairdata
     flow), and a registry config would by default take the same files from the
-    raw-source backup instead. That route is pinned in tests/test_backup_route.py.
+    Hub backup instead. That route is pinned in tests/test_backup_route.py.
     """
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_manual_dl")

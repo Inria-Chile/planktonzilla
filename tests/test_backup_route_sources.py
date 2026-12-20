@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-The raw-source backup, for the three sources whose download is not the base class's.
+The Hub backup, for the three sources whose download is not the base class's.
 
 ``test_backup_route.py`` pins the route for a plain ``download_uris`` source. Three
 importers obtain a file their own way, and each had to be taught where the backup comes

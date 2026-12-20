@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-FREPJ takes its three md5-pinned geodata tables from the raw-source backup.
+FREPJ takes its three md5-pinned geodata tables from the Hub backup.
 
 The tables are not in the image archive: the redefine step joins them on EVERY run, so
 ``FREPJDatasetImporter.ensure_sidecars`` obtains them before the first import, into

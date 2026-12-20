@@ -45,7 +45,7 @@ What is copied, by kind of download target (``DatasetImporter.download_targets``
   * ``fairdata`` the package the build downloads through the Fairdata API.
   * ``bundled``  a file shipped in this repository (lensless): hard-linked, and the card
                  says it is not the publisher's original.
-  * ``mirror``   skipped: a mirror is another copy of the same archive, usually this one.
+  * ``mirror``   skipped: a mirror is a public copy of an archive this backup already holds.
 
 plus each source's fetched sidecars (FREPJ's tables). The Tara Pacific sources have no
 archive: their images exist only as one EcoTaxa vault file per object. Their folders hold
@@ -1283,7 +1283,8 @@ def render_card(manifest: dict, *, repo_id: str, order=(), notes=None) -> str:
         "",
         (
             f"`pz_backup_sources`, in [planktonzilla]({REPOSITORY_URL}), composes each source's importer from the "
-            "configuration the build uses, and copies the files a build of that source downloads, unmodified. "
+            "configuration the build uses, and copies, unmodified, the files a build of that source downloads from "
+            "its publisher. "
             f"[`{MANIFEST_NAME}`](https://huggingface.co/datasets/{repo_id}/blob/main/{MANIFEST_NAME}) lists every file "
             "with its size, sha256 and origin. A file the Hub already holds with the same content is never uploaded "
             "again, so a new commit in a source's folder means one of its files changed."

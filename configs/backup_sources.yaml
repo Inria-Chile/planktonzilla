@@ -129,10 +129,11 @@ pins_path: null
 notes:
   planktonset1.0: >-
     NCEI assembles this accession's archive on request, so no two downloads of it are
-    byte-identical. When the build was pointed at a copy made by hand with
-    scripts/mirror_planktonset1.py, which fetches every file of the accession over NCEI's
-    FTP and packs them into a deterministic tar.gz, that copy is the one kept here: the
-    accession's 60,736 images in their 121 class folders, in planktonzilla's container.
+    byte-identical. A file whose origin, in the table of files, is NCEI's download address
+    is one such download, kept as it arrived. A file whose origin is NCEI's FTP tree is a
+    copy made by hand with scripts/mirror_planktonset1.py, which fetches every file of the
+    accession over FTP and packs them into a deterministic tar.gz: the accession's 60,736
+    images in their 121 class folders, in planktonzilla's container.
     planktonzilla records no license for this accession, hence `other`; NCEI's record is
     the authority on its terms of use.
   lensless: >-

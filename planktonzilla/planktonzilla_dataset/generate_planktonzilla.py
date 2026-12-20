@@ -1058,6 +1058,26 @@ def build_overrides(data_dir, import_name, cleanup, extra_overrides=(), refresh=
     return overrides
 
 
+def refuse_route_beside_importer(name: str, overrides) -> None:
+    """Refuse a block that sets ``raw_files_from`` at the TOP of the import configuration.
+
+    The key is declared there for ``pz_import_dataset``, which applies it to the one
+    importer it builds. A run builds its importers from ``dataset_import`` alone, so
+    here the override would compose without a word and change nothing: the source
+    would keep the route it had, the opposite of what was asked.
+
+    Raises:
+        ValueError: Naming the override and the two spellings a run does read.
+    """
+    for override in overrides:
+        if str(override).split("=", 1)[0].lstrip("+~") == "raw_files_from":
+            raise ValueError(
+                f"«{name}»: the override {str(override)!r} sets raw_files_from beside the importer, where a run does not "
+                "read it. Write dataset_import.raw_files_from=<route> to set it for this source, or raw_files_from=<route> "
+                "on the command line to set it for every source of the run."
+            )
+
+
 def import_and_redefine_source(
     entry, *, data_dir, redefiner, num_proc_arg, refresh="reuse", import_overrides=(), importer=None
 ):
@@ -1097,6 +1117,7 @@ def import_and_redefine_source(
     )
 
     if importer is None:
+        refuse_route_beside_importer(dataset_name, overrides)
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
         dataset_importer = hydra.utils.instantiate(import_cfg.dataset_import)
     else:

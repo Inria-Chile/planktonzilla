@@ -31,7 +31,7 @@ def _importer(stem, tmp_path, raw_files_from="origin"):
     """The real config of ``stem``, downloading from its publisher unless a test asks otherwise.
 
     What is pinned here is what reaches ``DownloadManager.download``, and under the
-    registry's default route (the raw-source backup) a pinned file never does.
+    registry's default route (the Hub backup) a pinned file never does.
     """
     overrides = build_overrides(
         str(tmp_path), stem, True, [], refresh="reuse", import_overrides=[f"dataset_import.raw_files_from={raw_files_from}"]

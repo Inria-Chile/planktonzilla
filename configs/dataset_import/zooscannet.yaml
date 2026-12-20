@@ -3,7 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.ZooScanNetDatasetImporter
 hf_dataset_name: zooscannet
-# The source's folder in the raw-source backup is its registry name, not this file's.
+# The source's folder in the Hub backup is its registry name, not this file's.
 backup_source: zooscan
 push_to_hub: true
 

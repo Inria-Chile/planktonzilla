@@ -1,7 +1,7 @@
 """
 (c) Inria
 
-An importer takes its raw files from the raw-source backup: the route itself.
+An importer takes its raw files from the Hub backup: the route itself.
 
 Every source's files are copied, unmodified, to one gated Hub dataset repo and pinned by
 size and sha256 (``planktonzilla/dataset_import/source_backup.py`` is the code that talks

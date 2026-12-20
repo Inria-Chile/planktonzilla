@@ -2,7 +2,7 @@
 (c) Inria
 
 Network-free tests for ``planktonzilla.dataset_import.source_backup``, the read side of
-the raw-source backup, and for the doubles the rest of the suite reaches it through.
+the Hub backup, and for the doubles the rest of the suite reaches it through.
 
 They pin:
 

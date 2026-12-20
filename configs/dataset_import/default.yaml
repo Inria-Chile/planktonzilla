@@ -14,8 +14,8 @@ manual_download_local_file_names: null
 # Where an import takes its raw files from.
 #
 # Every source's files are also kept, unmodified, in one Hugging Face dataset repo (the
-# raw-source backup that pz_backup_sources maintains), and a pins file names one commit
-# of that repo and, for each file, its size and sha256. An import asks for the file at
+# Hub backup, which pz_backup_sources maintains), and a pins file names one commit of
+# that repo and, for each file, its size and sha256. An import asks for the file at
 # that commit and accepts it only if both match, so a build made today and a build made
 # in a year read the same bytes, whatever has happened to a publisher's server meanwhile.
 #
