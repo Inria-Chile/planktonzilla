@@ -80,6 +80,15 @@ http_user_agent: null
 # number so the config does not pin one machine's core count.
 num_proc: null
 
+# Tries of each file fetched from the backup and of each EcoTaxa request, and of the
+# patient fetch of a Tara Pacific shard from the backup, which waits for an unreachable
+# Hub to come back between two tries (the vault fetch that replaces a shard costs one
+# request per vignette). datasets' DownloadManager is handed it too, and does not read
+# it. Declared here, with the dataclass's own default, for the same reason as num_proc
+# above: undeclared, `dataset_import.max_download_retries=3` was refused and only the
+# `+dataset_import.max_download_retries=3` add-form worked.
+max_download_retries: 5
+
 force_download: false
 resume_download: true
 force_imagefolder_preparation: false
