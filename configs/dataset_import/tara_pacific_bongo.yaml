@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.tara_pacific_importer.TaraPacificBongoDatasetImporter
 hf_dataset_name: tara-pacific-bongo
+backup_source: tara_pacific_bongo
 push_to_hub: false
 check_image_file_integrity: true
 

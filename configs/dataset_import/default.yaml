@@ -11,6 +11,47 @@ data_dir: ${paths.data_dir}
 # which would otherwise make the documented override fail on most sources.
 manual_download_local_file_names: null
 
+# Where an import takes its raw files from.
+#
+# Every source's files are also kept, unmodified, in one Hugging Face dataset repo (the
+# raw-source backup that pz_backup_sources maintains), and a pins file names one commit
+# of that repo and, for each file, its size and sha256. An import asks for the file at
+# that commit and accepts it only if both match, so a build made today and a build made
+# in a year read the same bytes, whatever has happened to a publisher's server meanwhile.
+#
+#   backup       (default) The pinned backup copy of each file. A file the backup cannot
+#                serve (no access to the repo, Hub unreachable, file gone from the pinned
+#                commit, bytes that are not the pinned ones) is downloaded from its
+#                publisher instead, with a WARNING that says why.
+#   backup_only  The pinned backup copy or an error. No request reaches a publisher, so
+#                a file the backup cannot serve stops the import, naming the file, the
+#                reason and the remedy.
+#   origin       The publisher only, as if the backup did not exist.
+#
+# The backup repo is GATED: it serves an account that was granted access, authenticated
+# by HF_TOKEN or by the login `hf auth login` saved (hf_token below; HF_TOKEN takes
+# precedence over a saved login). Without access the default mode still works: the first
+# file is refused, a warning says so and how to request access, and the files come from
+# their publishers. raw_files_from=origin skips that attempt.
+#
+# A hand-downloaded archive (manual_download_local_file_names) shadows the backup as it
+# shadows download_uris. refresh=redownload / force_download does not fetch a pinned
+# file again: the copy on disk is checked against its sha256 before every reuse, so it
+# is the file a new download would give.
+raw_files_from: backup
+
+# The pins file. null -> the one shipped with the package
+# (planktonzilla/dataset_import/raw_backup_pins.json, which pz_backup_sources
+# update_pins=true rewrites after a backup run); a path selects another, e.g. the pins
+# of a backup kept in another repo. Not read at all under raw_files_from=origin.
+backup_pins: null
+
+# The source's folder in the backup repo: its registry `name` (the `datasets:` table of
+# generate_planktonzilla.yaml), which is NOT always the name of its config file here.
+# Each source's config sets it. null -> the source has no backup and is downloaded from
+# its publisher (raw_files_from=backup_only is then refused).
+backup_source: null
+
 # How this project identifies itself to the archives it downloads from, on every
 # download AND on every `pz_planktonzilla check_downloads=...` probe — the two read this
 # same value, so they cannot disagree about what a server will do.

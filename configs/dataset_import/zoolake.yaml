@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.ZooLakeDatasetImporter
 hf_dataset_name: zoolake
+backup_source: zoolake
 push_to_hub: true
 
 human_readable_name: "ZooLake Plankton Dataset"

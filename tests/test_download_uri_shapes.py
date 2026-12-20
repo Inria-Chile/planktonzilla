@@ -27,8 +27,15 @@ from planktonzilla.planktonzilla_dataset.generate_planktonzilla import build_ove
 CONFIG_DIR = str(Path(__file__).resolve().parents[1] / "configs")
 
 
-def _importer(stem, tmp_path):
-    overrides = build_overrides(str(tmp_path), stem, True, [], refresh="reuse", import_overrides=[])
+def _importer(stem, tmp_path, raw_files_from="origin"):
+    """The real config of ``stem``, downloading from its publisher unless a test asks otherwise.
+
+    What is pinned here is what reaches ``DownloadManager.download``, and under the
+    registry's default route (the raw-source backup) a pinned file never does.
+    """
+    overrides = build_overrides(
+        str(tmp_path), stem, True, [], refresh="reuse", import_overrides=[f"dataset_import.raw_files_from={raw_files_from}"]
+    )
     with initialize_config_dir(config_dir=CONFIG_DIR, version_base="1.3"):
         cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
         return hydra.utils.instantiate(cfg.dataset_import)

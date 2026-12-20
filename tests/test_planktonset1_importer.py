@@ -44,7 +44,13 @@ import planktonzilla.dataset_import.dataset_importer as di
 
 
 def _importer(tmp_path, extra=()):
-    """Instantiate the real planktonset1 config against a temporary data_dir."""
+    """Instantiate the real planktonset1 config against a temporary data_dir.
+
+    ``raw_files_from=origin`` unless ``extra`` says otherwise: this file is about the
+    mirror and NCEI routes, which are the whole of the download under ``origin`` and
+    what follows the raw-source backup under the config's default. The backup coming
+    first is pinned in tests/test_backup_route.py.
+    """
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_planktonset1")
     cfg = hydra.compose(
@@ -55,6 +61,7 @@ def _importer(tmp_path, extra=()):
             "dataset_import.show_progress=False",
             f"paths.data_dir={tmp_path}",
             f"dataset_import.data_dir={tmp_path}",
+            "dataset_import.raw_files_from=origin",
             *extra,
         ],
     )

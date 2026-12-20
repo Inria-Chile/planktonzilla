@@ -64,7 +64,6 @@ from urllib.parse import quote, unquote, urlparse
 import hydra
 import pyrootutils
 import requests
-from datasets.utils.file_utils import hash_url_to_filename
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 from humanize import naturalsize
@@ -74,6 +73,7 @@ from tqdm import tqdm
 from planktonzilla.dataset_import import ecotaxa_client, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import (
     ProbeResult,
+    cached_blobs,
     file_sha256,
     probe_fairdata_package,
     probe_local_file,
@@ -346,27 +346,6 @@ def _claim_name(staging: Path, url: str, candidate: str) -> str:
 def cache_dirs_for(importer) -> list[Path]:
     """Where the build may already hold completed downloads of this importer's URLs."""
     return [Path(importer.raw_dir), *(Path(importer.data_dir) / name for name in EXTRA_CACHE_DIRNAMES)]
-
-
-_ETAG_SUFFIX = re.compile(r"\.[0-9a-f]{64}")
-
-
-def cached_blobs(directory: Path, url: str) -> list[Path]:
-    """The build's completed downloads of ``url`` in ``directory``, newest first.
-
-    The ``datasets`` cache names a download after the sha256 of its URL, plus
-    ``.<sha256 of the ETag>`` when the server sent one (``DownloadConfig.use_etag``
-    defaults to true), so a file that changed upstream leaves one blob per version. It
-    writes to ``<blob>.incomplete`` and renames only once the download is complete, so a
-    blob that exists is a whole file.
-    """
-    prefix = hash_url_to_filename(url)
-    blobs = []
-    for candidate in Path(directory).glob(f"{prefix}*"):
-        rest = candidate.name[len(prefix) :]
-        if (not rest or _ETAG_SUFFIX.fullmatch(rest)) and candidate.is_file():
-            blobs.append(candidate)
-    return sorted(blobs, key=lambda blob: blob.stat().st_mtime_ns, reverse=True)
 
 
 def find_local_copy(url: str, staging: Path, cache_dirs) -> tuple[Optional[Path], Optional[str]]:

@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.ZooCAMNetDatasetImporter
 hf_dataset_name: zoocamnet
+backup_source: zoocamnet
 push_to_hub: true
 
 human_readable_name: "ZooCAMNet: plankton images captured with the ZooCAM"

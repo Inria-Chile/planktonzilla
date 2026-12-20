@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.UVP6NetDatasetImporter
 hf_dataset_name: uvp6net
+backup_source: uvp6net
 push_to_hub: true
 
 human_readable_name: "UVP6Net: plankton images captured with the UVP6"

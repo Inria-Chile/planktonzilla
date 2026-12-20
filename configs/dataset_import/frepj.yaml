@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.frepj_importer.FREPJDatasetImporter
 hf_dataset_name: frepj
+backup_source: frepj
 push_to_hub: false
 check_image_file_integrity: true
 

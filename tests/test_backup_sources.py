@@ -442,7 +442,9 @@ def test_selection_rejects_unknown_names():
 
 
 def test_every_registry_source_has_something_to_back_up(tmp_path):
-    cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
+    # From the publishers: what there is to back up is what THEY serve, and an importer
+    # left on its default route would name the copies already in the backup instead.
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}", 'import_overrides=["dataset_import.raw_files_from=origin"]'])
     importers = dict(
         (entry["name"], importer) for entry, importer in mk.instantiate_selected(bs.select_backup_sources(cfg), cfg)
     )
