@@ -32,6 +32,11 @@ push_to_hub: false
 push_as_private: true
 hf_token: ${oc.env:HF_TOKEN, null}
 
+# Where frepj's raw files come from, as in generate_planktonzilla.yaml. null leaves the
+# importer its own setting (the pinned copy in the Hub backup first, the publisher for
+# what the backup cannot serve); `backup`, `backup_only` or `origin` forces that route.
+raw_files_from: null
+
 data_dir: ${paths.data_dir}
 
 # Null defaults: the in-code fallbacks.

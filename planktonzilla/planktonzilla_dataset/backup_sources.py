@@ -21,12 +21,26 @@ gives every source's provenance, license and citation; and ``manifest.json``, th
 facts plus every file's size, sha256 and origin. A run merges its sources into the
 manifest already on the Hub, so a run over some sources keeps the others' entries.
 
+The repo is gated, and it is what a build reads first: every importer takes its raw
+files from here (``raw_files_from``, authenticated as an account that was granted
+access), pinned by ``planktonzilla/dataset_import/raw_backup_pins.json``: the repo, one
+commit, and each file's size and sha256. That is why this command reads the PUBLISHERS
+and nothing else, whatever the configuration says: its importers are always built with
+``raw_files_from=origin``, because a backup copied from itself would only confirm what it
+already holds. After a run that pushed without a failure the log says whether those pins
+still describe the repo, and ``update_pins=true`` rewrites them from the manifest::
+
+    pz_backup_sources sources=[] update_pins=true   # copy nothing, pin what the Hub holds
+
 What is copied, by kind of download target (``DatasetImporter.download_targets``):
 
   * ``url``      downloaded byte for byte under the server's file name, resumed with an
                  HTTP Range request where the server allows it, and checked for
-                 completeness. A file the build already downloaded (the ``datasets``
-                 cache in the importer's ``raw_dir``) is hard-linked, not fetched again.
+                 completeness. A file a build already downloaded FROM ITS PUBLISHER (the
+                 ``datasets`` cache in the importer's ``raw_dir``) is hard-linked, not
+                 fetched again. A build on the default route has no such file: it took
+                 the archive from this backup and keeps that copy elsewhere, where this
+                 command never looks, so the publisher is asked again.
   * ``file``     a hand-downloaded archive configured for the source: hard-linked.
   * ``fairdata`` the package the build downloads through the Fairdata API.
   * ``bundled``  a file shipped in this repository (lensless): hard-linked, and the card
@@ -38,7 +52,10 @@ archive: their images exist only as one EcoTaxa vault file per object. Their fol
 the per-object manifests and every vignette the manifests name, unmodified, in tar shards
 whose member names are the vault paths; any vignette the vault did not serve (only as many
 as the importer's ``ecotaxa_max_missing_images`` allows, 0 by default) is named in
-``missing-vignettes.txt``.
+``missing-vignettes.txt``. Manifests and vignettes a build left in ``data_dir`` are
+reused, and after a build on the default route those are this backup's own bytes: packing
+them again gives the same shards, and nothing is uploaded. ``refresh=redownload`` is how
+such a source is copied from EcoTaxa itself again.
 
 Uploads are one commit per source (several for a large one), and a file the Hub already
 holds with the same content is not uploaded again, so a second run uploads only the files
@@ -46,6 +63,7 @@ that changed.
 """
 
 import concurrent.futures
+import copy
 import hashlib
 import json
 import os
@@ -57,7 +75,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, unquote, urlparse
 
@@ -65,12 +83,18 @@ import hydra
 import pyrootutils
 import requests
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
-from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
+from huggingface_hub.errors import (
+    EntryNotFoundError,
+    GatedRepoError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
 from humanize import naturalsize
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from tqdm import tqdm
 
-from planktonzilla.dataset_import import ecotaxa_client, tara_pacific_layout
+from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import (
     ProbeResult,
     cached_blobs,
@@ -152,6 +176,51 @@ def select_backup_sources(cfg) -> list:
     if unknown:
         raise ValueError(f"Unknown source(s) in exclude: {', '.join(unknown)}. Valid names: {', '.join(sorted(known))}.")
     return [entry for entry in selected if entry["name"] not in excluded]
+
+
+def origin_importers(selected, cfg) -> list:
+    """Every selected source's importer, built to read its PUBLISHER whatever ``cfg`` says.
+
+    A backup is copied from the publishers, never from itself: on the default route an
+    importer names the backup's own files as its targets. So the run-level
+    ``raw_files_from`` is set to ``origin`` on a COPY of ``cfg``, where
+    ``instantiate_selected`` gives it the last word over a registry entry's
+    ``extra_overrides`` and the user's ``import_overrides`` alike; the caller's ``cfg``
+    is left as it was. The run, the dry run and the tests of the registry all build
+    their importers here, so there is one place where that holds.
+    """
+    forced = copy.deepcopy(cfg)
+    with open_dict(forced):
+        forced.raw_files_from = "origin"
+    return mk.instantiate_selected(selected, forced)
+
+
+def refuse_backup_route(name: str, importer) -> None:
+    """Raise if ``importer`` would hand a backup of «name» files of the backup itself.
+
+    Refused, not skipped: a run that left such a target out would stage the source
+    WITHOUT that file, and ``sync_source`` deletes from the Hub whatever a run did not
+    stage. Importers from :func:`origin_importers` never trip this; it is there for one
+    built any other way.
+
+    Raises:
+        RuntimeError: Naming the source and what gives the importer away.
+    """
+    signs = []
+    if isinstance(getattr(importer, "backup", None), source_backup.SourceBackup):
+        signs.append(f"it reads {importer.backup.description}")
+    for method in ("download_targets", "sidecar_targets"):
+        # Read with a default, like every attribute of an importer here: the Tara
+        # Pacific sources are also collected through stand-ins that list no targets.
+        targets = getattr(importer, method, None)
+        listed = [location for kind, location in (targets() if callable(targets) else ()) if kind == "backup"]
+        if listed:
+            signs.append(f"{method}() lists {len(listed)} file(s) of the backup, first {listed[0]}")
+    if signs:
+        raise RuntimeError(
+            f"«{name}»: this importer takes its files from the Hub backup ({'; '.join(signs)}), and a backup is never "
+            "copied from itself. Build it with raw_files_from=origin, as origin_importers() does."
+        )
 
 
 # --- File names -------------------------------------------------------------------------
@@ -653,18 +722,9 @@ def collect_sidecars(importer, staging: Path, sidecars) -> list[BackupFile]:
     return files
 
 
-def safe_member_name(file_name: str) -> str:
-    """An EcoTaxa vault path as a tar member name; refuses one that could leave a directory."""
-    parts = PurePosixPath(file_name).parts if file_name else ()
-    if (
-        not parts
-        or file_name.startswith("/")
-        or "\\" in file_name
-        or "\x00" in file_name
-        or any(part in ("", ".", "..") for part in parts)
-    ):
-        raise ValueError(f"refusing the vault path {file_name!r}: not a plain relative path")
-    return PurePosixPath(*parts).as_posix()
+# One definition for the packer here and the reader in the Tara Pacific importer: a vignette
+# is found in a shard under exactly the name it was packed with.
+safe_member_name = source_backup.shard_member_name
 
 
 def _shard_plan(members: dict, max_bytes: int) -> list[list[str]]:
@@ -727,7 +787,7 @@ def manifest_origin(project_id) -> str:
     return f"{ecotaxa_client.API_BASE}/object_set/{project_id}/query"
 
 
-def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int) -> list[BackupFile]:
+def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int, redownload: bool = False) -> list[BackupFile]:
     """A Tara Pacific source: its EcoTaxa manifests, and every vignette they name, in shards.
 
     EcoTaxa serves no file for these projects. The vignettes are the vault's own files,
@@ -739,6 +799,12 @@ def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int) -> 
     objects whose taxon the build does not import, are fetched from the vault. The ones
     the vault does not serve, as many as ``ecotaxa_max_missing_images`` tolerates, are
     named in ``missing-vignettes.txt``, so the backup says what it lacks.
+
+    An imagefolder built on the default route holds the vignettes of this very backup,
+    which is harmless (packed again they give the same shards) but is not a copy from
+    EcoTaxa. ``redownload`` takes no vignette from the imagefolder: every one the manifests
+    name is fetched from the vault, unless an earlier run of this command already left
+    it in ``staging``. The importer re-pages the manifests under the same setting.
     """
     importer.ensure_sidecars()
     files = []
@@ -757,7 +823,7 @@ def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int) -> 
             continue
         class_dir = importer.class_map.get(row.get("classif_id"))
         built = importer.imagefolder_dir / class_dir / tara_pacific_layout.image_file_name(row["objid"]) if class_dir else None
-        if built is not None and built.is_file():
+        if built is not None and built.is_file() and not redownload:
             members[member] = built
             reused += 1
             continue
@@ -816,10 +882,17 @@ def collect_source(
 ) -> list[BackupFile]:
     """Every file of one source, staged under ``staging``, unmodified."""
     name = entry["name"]
+    refuse_backup_route(name, importer)
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True)
     if isinstance(importer, TaraPacificDatasetImporter):
-        files = collect_ecotaxa_source(importer, staging, shard_max_bytes=shard_max_bytes)
+        files = collect_ecotaxa_source(
+            importer,
+            staging,
+            shard_max_bytes=shard_max_bytes,
+            # `refresh=redownload`, as the importer was handed it.
+            redownload=bool(getattr(importer, "force_download", False)),
+        )
     else:
         files = []
         sidecars = list(importer.sidecar_targets())
@@ -978,10 +1051,12 @@ def sync_root_files(api, repo_id: str, contents: dict, *, token) -> Optional[str
 
 
 def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
-    """Create the dataset repo if it does not exist; warn about settings that defeat its purpose.
+    """Create the dataset repo if it does not exist; report the settings that decide who can read it.
 
-    An existing repo's visibility is never changed here. A private or gated repo cannot
-    serve the anonymous downloads ``archive_mirrors`` makes, so both are reported.
+    An existing repo's visibility is never changed here. A build reads the backup
+    authenticated (``raw_files_from``), so a gated or private repo serves it all the
+    same, but only to the accounts it admits: both are reported, since everyone else's
+    build downloads from the publishers instead.
     """
     api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
     info = api.repo_info(repo_id, repo_type="dataset", token=token)
@@ -991,16 +1066,37 @@ def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
         logger.warning(f"{repo_id} is {actual}, not {wanted} as configured. Its visibility is left as it is.")
     if getattr(info, "gated", False):
         logger.warning(
-            f"{repo_id} is gated ({info.gated}): builds cannot download from it anonymously, so it cannot serve as an "
-            "archive mirror."
+            f"{repo_id} is gated ({info.gated}): it serves a build (raw_files_from) only for an account that was "
+            "granted access, through its token; any other build falls back to the publishers."
         )
 
 
 def read_remote_manifest(api, repo_id: str, *, token) -> dict:
-    """The manifest on the Hub, or {} when the repo or the file does not exist yet."""
+    """The manifest the Hub holds NOW, or {} when the repo or the file does not exist yet.
+
+    A run merges its sources into what this returns and uploads the result, so a wrong
+    answer here costs the other sources their records. Two things keep it right:
+
+    * It is read at the head COMMIT, not at the branch. Asked for a branch, the client
+      answers a failed request with the copy an earlier run left in its cache, which is
+      the manifest as it was before that run's upload. At a commit the cache can only
+      hold that commit's file. The commit comes from ``repo_info``, which fails loudly.
+    * Only the Hub saying so means "not there yet". The client raises a subclass of
+      ``EntryNotFoundError`` for a network failure too (nothing cached, nobody
+      answering), and an empty manifest in its place would make the run upload one that
+      holds its own sources only. Whatever is not the Hub's own "no such file" (or "no
+      such repo", before the first run creates it) propagates: so does a gated repo's
+      refusal, which the client raises as a kind of "no such repo".
+    """
     try:
-        path = api.hf_hub_download(repo_id, MANIFEST_NAME, repo_type="dataset", token=token)
-    except (EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
+        head = api.repo_info(repo_id, repo_type="dataset", token=token).sha
+    except GatedRepoError:
+        raise
+    except RepositoryNotFoundError:
+        return {}
+    try:
+        path = api.hf_hub_download(repo_id, MANIFEST_NAME, repo_type="dataset", revision=head, token=token)
+    except RemoteEntryNotFoundError:
         return {}
     return _read_json(Path(path))
 
@@ -1209,6 +1305,7 @@ def _notes(cfg) -> dict:
 
 def _probe_source(entry, importer, cfg) -> list[ProbeResult]:
     """Probe every target a backup of this source copies, without downloading anything."""
+    refuse_backup_route(entry["name"], importer)
     staging = Path(cfg.staging_dir) / entry["name"]
     results = []
     with requests.Session() as session:
@@ -1268,7 +1365,9 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
     for (entry, importer), results in zip(importers, probed):
         name = entry["name"]
         logger.info(f"╰─ {name}")
-        if isinstance(importer, TaraPacificDatasetImporter):
+        if isinstance(importer, TaraPacificDatasetImporter) and getattr(importer, "force_download", False):
+            logger.info("   vignettes: every one fetched from the vault (refresh=redownload takes none from the imagefolder)")
+        elif isinstance(importer, TaraPacificDatasetImporter):
             logger.info("   vignettes: taken from the build's imagefolder where it holds them, the rest fetched from the vault")
         for result in results:
             mark = "ok " if result.ok else "FAIL"
@@ -1285,22 +1384,219 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
     return problems
 
 
-def _pins(importers, records: dict, *, repo_id: str, revision: str) -> list[str]:
-    """``archive_mirrors`` entries for the sources whose importer can download from one."""
-    lines = []
-    for entry, importer in importers:
-        if not getattr(importer, "SUPPORTS_ARCHIVE_MIRRORS", False) or entry["name"] not in records:
-            continue
-        for item in records[entry["name"]]["files"]:
-            if item["path"].endswith((".tar.gz", ".tgz")):
-                lines += [
-                    f"# configs/dataset_import/{entry['import_name']}.yaml",
-                    "archive_mirrors:",
-                    f'  - url: "https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{quote(item["path"])}"',
-                    f'    sha256: "{item["sha256"]}"',
-                    f"    size: {item['size']}",
-                ]
-    return lines
+# --- The pins ------------------------------------------------------------------------------
+#
+# A build does not read the backup's branch: it reads the files named in a pins file
+# (``source_backup``), each at one commit, by size and sha256. A run that changes the
+# backup therefore changes nothing for a build until the pins are derived again from the
+# manifest it uploaded, which is what ``update_pins=true`` does.
+
+REFRESH_PINS_COMMAND = "pz_backup_sources sources=[] update_pins=true"
+
+
+def refuse_unusable_settings(cfg) -> None:
+    """Reject, before anything is composed or fetched, the settings this command cannot honour.
+
+    Raises:
+        ValueError: For a ``raw_files_from`` other than ``origin``, and for
+            ``update_pins`` on a run that makes no commit to pin.
+    """
+    route = cfg.get("raw_files_from")
+    if route not in (None, "origin"):
+        raise ValueError(
+            f"pz_backup_sources copies every source from its publisher: raw_files_from={route!r} cannot be honoured, "
+            "because a backup is never copied from itself. Leave it unset (the importers are built with "
+            "raw_files_from=origin whatever the configuration says)."
+        )
+    if cfg.get("update_pins", False) and cfg.dry_run:
+        raise ValueError(
+            "update_pins=true cannot go with dry_run=true: a dry run uploads nothing, so there is no commit to pin."
+        )
+    if cfg.get("update_pins", False) and not cfg.push_to_hub:
+        raise ValueError(
+            "update_pins=true cannot go with push_to_hub=false: the pins name a commit of the Hub repo, and a run that "
+            "only stages files makes none."
+        )
+
+
+def _listed(names) -> str:
+    """Up to five names, and how many more there are: a line of a log, not a register."""
+    names = list(names)
+    return ", ".join(names[:5]) + (f", +{len(names) - 5} more" if len(names) > 5 else "")
+
+
+def pins_differences(committed: dict, derived: dict) -> list[str]:
+    """How ``derived`` differs from ``committed`` in what a build reads; empty when the pins are current.
+
+    The revision is left out on purpose: a commit that touches only the card moves it
+    and changes no file, so pins naming the older commit serve the very same bytes.
+    """
+    if committed["repo_id"] != derived["repo_id"]:
+        return [f"they name {committed['repo_id']}, and this backup is {derived['repo_id']}"]
+    before, after = committed["sources"], derived["sources"]
+    differences = []
+    added = [name for name in after if name not in before]
+    removed = [name for name in before if name not in after]
+    changed = [name for name in after if name in before and after[name] != before[name]]
+    if added:
+        differences.append(f"{len(added)} source(s) of the backup are not in them ({_listed(added)})")
+    if removed:
+        differences.append(f"{len(removed)} source(s) they describe are no longer in the backup ({_listed(removed)})")
+    if changed:
+        differences.append(f"the files of {len(changed)} source(s) changed ({_listed(changed)})")
+    return differences
+
+
+def tree_problems(api, pins: dict, *, manifest_bytes: bytes, staging_root: Path, token) -> list[str]:
+    """Every way the repo, AT the commit ``pins`` name, is not what they say; empty when it holds exactly that.
+
+    The pins come from the manifest, and the manifest says what this run meant to
+    upload. Before they are written they are held against what the commit really
+    contains, in one recursive listing of its tree: each file's size, and its sha256
+    where the Hub discloses one (a file in LFS). A plain git file discloses only its git
+    blob id, compared when the staged copy is still at hand to compute it from; so is
+    the manifest itself, whose bytes this run has.
+    """
+    listing = api.list_repo_tree(pins["repo_id"], recursive=True, revision=pins["revision"], repo_type="dataset", token=token)
+    held = {item.path: item for item in listing if hasattr(item, "blob_id")}  # folders have none
+
+    problems = []
+    for entries in pins["sources"].values():
+        for entry in entries:
+            path, item = entry["path"], held.get(entry["path"])
+            if item is None:
+                problems.append(f"{path}: not in the repo at that commit")
+                continue
+            if item.size != entry["size"]:
+                problems.append(f"{path}: {item.size} bytes at that commit, {entry['size']} in the manifest")
+                continue
+            sha256 = _lfs_sha256(item)
+            if sha256:
+                if sha256 != entry["sha256"]:
+                    problems.append(f"{path}: sha256 {sha256} at that commit, {entry['sha256']} in the manifest")
+                continue
+            staged = Path(staging_root) / path
+            if staged.is_file() and staged.stat().st_size == entry["size"] and file_sha256(staged) == entry["sha256"]:
+                if git_blob_sha1(staged) != item.blob_id:
+                    problems.append(f"{path}: not the bytes of the staged file the manifest describes")
+
+    manifest_item = held.get(MANIFEST_NAME)
+    if manifest_item is None:
+        problems.append(f"{MANIFEST_NAME}: not in the repo at that commit")
+    elif _lfs_sha256(manifest_item):
+        if _lfs_sha256(manifest_item) != hashlib.sha256(manifest_bytes).hexdigest():
+            problems.append(f"{MANIFEST_NAME}: not the manifest the pins were derived from")
+    elif (
+        manifest_item.blob_id
+        != hashlib.sha1(f"blob {len(manifest_bytes)}\0".encode() + manifest_bytes, usedforsecurity=False).hexdigest()
+    ):
+        problems.append(f"{MANIFEST_NAME}: not the manifest the pins were derived from")
+    return problems
+
+
+def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: str, failures: dict, token) -> None:
+    """Say whether the pins still describe the backup and, with ``update_pins``, write them.
+
+    Called once the run has pushed everything it was going to. The pins are derived from
+    the manifest this run uploaded (or found unchanged) and the commit that followed, so
+    a refresh changes only what the backup changed.
+
+    Nothing is written unless ``update_pins`` is set, and then only when every guard
+    holds. The first is the run itself: after a source failed, the head commit may hold
+    some of that source's files replaced while the manifest still carries its old
+    record, and pins derived from the two would name files the commit does not hold.
+
+    Raises:
+        RuntimeError: Under ``update_pins``, when the pins cannot be written: the
+            message says which guard refused. A failed source is not raised here, the
+            run raises for it itself.
+    """
+    update = bool(cfg.get("update_pins", False))
+    explicit = cfg.get("pins_path")
+    pins_path = Path(explicit) if explicit else source_backup.DEFAULT_PINS_PATH
+    command = REFRESH_PINS_COMMAND + (f" pins_path={explicit}" if explicit else "")
+
+    if failures:
+        logger.warning(
+            f"The backup pins ({pins_path}) were not compared{' or written' if update else ''}: {len(failures)} "
+            f"source(s) failed ({', '.join(failures)}), so commit {revision[:12]} may hold some of their files replaced "
+            f"while the manifest keeps their old record. Once they pass, refresh the pins with `{command}`."
+        )
+        return
+
+    def refuse(reason: str) -> None:
+        """The one way out of a refresh that cannot be trusted: loud under ``update_pins``, a warning otherwise."""
+        if update:
+            raise RuntimeError(f"The backup pins ({pins_path}) were NOT written: {reason}")
+        logger.warning(f"The backup pins ({pins_path}) could not be compared with the backup: {reason}")
+
+    try:
+        pins = source_backup.pins_from_manifest(
+            manifest, manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(), revision=revision
+        )
+    except (KeyError, ValueError) as e:
+        return refuse(f"no pins can be derived from this manifest ({e}).")
+
+    committed = None
+    try:
+        committed = source_backup.load_backup_pins(pins_path)
+    except FileNotFoundError:
+        state = "do not exist yet"
+    except ValueError as e:
+        state = f"cannot be read ({e})"
+    else:
+        differences = pins_differences(committed, pins)
+        state = f"are STALE: {'; '.join(differences)}" if differences else None
+
+    if state is None:
+        logger.info(
+            f"The backup pins ({pins_path}) are current: they name {pins['repo_id']} and, for every source, the files "
+            f"of commit {revision[:12]} (pinned at {committed['revision'][:12]})."
+        )
+    elif not update:
+        logger.warning(
+            f"The backup pins ({pins_path}) {state}. Builds keep reading what those pins name until they are "
+            f"refreshed: `{command}` derives them from the manifest on the Hub (it copies nothing), and the file is "
+            "then committed."
+        )
+    if not update:
+        return
+
+    problems = tree_problems(api, pins, manifest_bytes=manifest_bytes, staging_root=Path(cfg.staging_dir), token=token)
+    if problems:
+        more = f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""
+        return refuse(
+            f"the repo at commit {revision} is not what the manifest describes: {'; '.join(problems[:3])}{more}. "
+            "Run the backup of those sources again, then refresh the pins."
+        )
+    # The packaged file is the one every default build reads at importer construction:
+    # pins for another repo, or without a source the registry names, would stop them all.
+    # A pins file named explicitly is the caller's own, whatever it holds.
+    if not explicit and committed is not None:
+        if pins["repo_id"] != committed["repo_id"]:
+            return refuse(
+                f"they are the pins every build reads, and they name {committed['repo_id']}, not {pins['repo_id']}. "
+                "Give pins_path to write the pins of another repo to a file of their own."
+            )
+        dropped = [name for name in committed["sources"] if name not in pins["sources"]]
+        if dropped:
+            return refuse(
+                f"they are the pins every build reads, and the manifest no longer holds {len(dropped)} source(s) they "
+                f"describe ({_listed(dropped)}): a build of those would stop. Give pins_path to write these pins to "
+                "a file of their own."
+            )
+
+    text = source_backup.render_backup_pins(pins)
+    if pins_path.is_file() and pins_path.read_bytes() == text.encode("utf-8"):
+        logger.info(f"The backup pins ({pins_path}) already say exactly this: nothing written.")
+        return
+    pins_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text(pins_path, text)
+    count = sum(len(entries) for entries in pins["sources"].values())
+    logger.info(
+        f"Wrote the backup pins to {pins_path}: {count} file(s) of {len(pins['sources'])} source(s) in "
+        f"{pins['repo_id']} at commit {revision}. Commit the file for builds to read this state of the backup."
+    )
 
 
 def backup_sources(cfg, *, api=None) -> dict:
@@ -1311,8 +1607,9 @@ def backup_sources(cfg, *, api=None) -> dict:
     to ``staging_dir`` and, with ``push_to_hub``, uploaded last. Raises at the end if any
     source failed, naming each.
     """
+    refuse_unusable_settings(cfg)
     selected = select_backup_sources(cfg)
-    importers = mk.instantiate_selected(selected, cfg)
+    importers = origin_importers(selected, cfg)
     order = [entry["name"] for entry in cfg.datasets]
     notes = _notes(cfg)
     api = api or HfApi()
@@ -1391,12 +1688,10 @@ def backup_sources(cfg, *, api=None) -> dict:
     for name, outcome in outcomes.items():
         logger.info(f"╰─ {name:22s} {outcome}")
     logger.info(f"Card and manifest: {staging_root / CARD_NAME}, {staging_root / MANIFEST_NAME}.")
-    if cfg.push_to_hub and records:
+    if cfg.push_to_hub:
         revision = api.repo_info(cfg.repo_id, repo_type="dataset", token=token).sha
         logger.info(f"https://huggingface.co/datasets/{cfg.repo_id} is at commit {revision}.")
-        pins = _pins(importers, records, repo_id=cfg.repo_id, revision=revision)
-        if pins:
-            logger.info("To download these archives from the backup first, pin them:\n" + "\n".join(pins))
+        refresh_pins(api, cfg, manifest, manifest_bytes, revision=revision, failures=failures, token=token)
     if failures:
         raise RuntimeError(
             f"{len(failures)} source(s) could not be backed up; the others were:\n  - "

@@ -31,6 +31,15 @@ blocking is raised as a single summarised error, so the command doubles as a CI 
 ``check_downloads`` is independent of ``dry_run``: set on a real run, it refuses to start
 rather than failing four sources in. See :func:`run_preflight`.
 
+By default each source takes its raw files from the pinned copy in the Hub backup of the
+sources and falls back to its publisher for what the backup cannot serve; the top-level
+``raw_files_from`` forces one route for every source of the run (``backup``,
+``backup_only`` or ``origin``). The pre-flight probes what the run would really fetch, so
+a file held by the backup is checked there. Asking whether every source is still
+downloadable from where it is PUBLISHED therefore takes the publisher route::
+
+    pz_planktonzilla dry_run=true check_downloads=all raw_files_from=origin
+
 INVARIANT: the output holds exactly one contribution per source — freshly built for
 the sources in ``sources``, carried over from ``base`` for every other one —
 concatenated in the ``datasets`` declaration order. Reassembling in registry order
@@ -44,12 +53,16 @@ Prerequisites:
     (Dataset, Raw_Labels).
   - Network access for ``base=hub``, and for any source whose imagefolder must be
     downloaded. ``base=null`` with existing imagefolders is fully offline.
+  - To read the backup, which is a gated repo: an account that was granted access, and
+    its token (``HF_TOKEN``, ``hf auth login``, or ``hf_token=`` for this run). Without
+    one the default route downloads from the publishers, with a warning.
 """
 
 import concurrent.futures
 import csv
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +80,7 @@ from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, Revi
 from humanize import naturalsize
 from omegaconf import DictConfig
 
+from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     LOOKUP_COLS,
@@ -469,6 +483,9 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
     logger.info(f"Base          : {base_desc}")
     logger.info(f"Rebuilding    : {len(names)}/{len(registry)} sources" + (f" ({', '.join(names)})" if names else ""))
     logger.info(f"Refresh depth : {cfg.refresh}")
+    # Only when the run forces it: left null, each source follows its own config.
+    if cfg.get("raw_files_from"):
+        logger.info(f"Raw files from: {cfg.get('raw_files_from')} (for every source of this run)")
     logger.info(f"Dropping      : {', '.join(sorted(dropped)) if dropped else '(nothing)'}")
     logger.info(f"Taxonomy sync : {'carried-over rows, unmatched=' + cfg.sync_unmatched if cfg.sync_taxonomy else 'off'}")
     logger.info(f"Corrupt scan  : {cfg.clean}")
@@ -485,7 +502,8 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
 #
 #   local    the taxonomy CSV, a ``base`` on disk, the output and data directories,
 #            every hand-downloaded archive, each source's imagefolder — free
-#   remote   one HEAD (or ranged GET) per file a real run would fetch, the Fairdata
+#   remote   one HEAD (or ranged GET) per file a real run would fetch from its publisher,
+#            one metadata request per file it would take from the Hub backup, the Fairdata
 #            packaging API, the Hub base, the push target and the version tag — gated
 #            on ``check_downloads``, since this is the only part that uses the network
 #
@@ -762,6 +780,17 @@ def check_writable_dir(name, path, *, needed_bytes=0) -> list:
     return [Check(name, True, detail)]
 
 
+# The override that names the account ONE source reads the Hub with. A source that sets it
+# keeps it: the run's token is only a default for the sources that say nothing.
+HF_TOKEN_OVERRIDE = "dataset_import.hf_token"
+_NO_ATTRIBUTE = object()
+
+
+def _names_its_own_token(overrides) -> bool:
+    """Whether a source's override block sets (or deletes) the importer's ``hf_token`` itself."""
+    return any(str(override).split("=", 1)[0].lstrip("+~") == HF_TOKEN_OVERRIDE for override in overrides)
+
+
 def instantiate_selected(selected, cfg) -> list:
     """Compose and instantiate every selected source's importer. Touches nothing.
 
@@ -769,19 +798,44 @@ def instantiate_selected(selected, cfg) -> list:
     ``extra_overrides`` (a hand-downloaded archive, say), the ``refresh`` flags and
     ``import_overrides`` all change what a source would fetch, and none of them is
     visible in ``configs/dataset_import/*.yaml``.
+
+    Two run-level settings reach the importers here and nowhere else, because this is
+    where every importer of a run is built (``import_and_redefine_source`` is handed the
+    result and composes nothing):
+
+    * ``raw_files_from``, when set, goes LAST in each block. Hydra keeps the last of two
+      overrides of one key, so the run's choice beats a registry entry's
+      ``extra_overrides`` and the user's ``import_overrides`` alike.
+    * ``hf_token``, when set, is given to each importer as an ATTRIBUTE, so that the
+      account that pushes is also the one that reads the gated backup, whatever
+      ``HF_TOKEN`` holds. Never as an override: the blocks are logged. A source whose
+      overrides name a token of their own keeps it.
     """
+    import_overrides = list(cfg.import_overrides)
+    raw_files_from = cfg.get("raw_files_from")
+    if raw_files_from:
+        import_overrides.append(f"dataset_import.raw_files_from={raw_files_from}")
+    token = cfg.get("hf_token")
+
     importers = []
     for entry in selected:
+        extra_overrides = entry.get("extra_overrides", [])
         overrides = build_overrides(
             cfg.data_dir,
             entry["import_name"],
             entry["cleanup"],
-            entry.get("extra_overrides", []),
+            extra_overrides,
             refresh=cfg.refresh,
-            import_overrides=cfg.import_overrides,
+            import_overrides=import_overrides,
         )
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
-        importers.append((entry, hydra.utils.instantiate(import_cfg.dataset_import)))
+        importer = hydra.utils.instantiate(import_cfg.dataset_import)
+        # Only an importer that HAS the field, holding a token or nothing: the pre-flight
+        # is also driven with stand-ins that have none, and those are left as they are.
+        held = getattr(importer, "hf_token", _NO_ATTRIBUTE)
+        if token and (held is None or isinstance(held, str)) and not _names_its_own_token(overrides):
+            importer.hf_token = token
+        importers.append((entry, importer))
     return importers
 
 
@@ -871,12 +925,51 @@ def report_source_state(importers, cfg) -> tuple:
                         )
                         checks.append(Check(f"sidecars:{name}", False, drifted, blocking=False))
             elif not gone:
-                fetched = sum(1 for kind, _ in targets if kind == "url")
+                # A sidecar taken from the Hub backup is fetched all the same: only where from differs.
+                fetched = sum(1 for kind, _ in targets if kind in ("url", "backup"))
                 bundled = sum(1 for kind, _ in targets if kind == "bundled")
                 detail = f"{fetched} fetched sidecar target(s) satisfied, {bundled} bundled"
                 checks.append(Check(f"sidecars:{name}", True, detail))
 
     return checks, fetch_names
+
+
+# A file of the Hub backup as a probe reports it (``SourceBackup.url``): the repo and the
+# pinned commit are read back from the address, because the verdict is all a report is
+# handed — it is also run over stand-in importers that know nothing of a backup.
+_BACKUP_FILE_URL = re.compile(r"/datasets/(?P<repo>[^/]+/[^/]+)/resolve/(?P<revision>[0-9a-f]{40})/")
+
+
+def _confirmed_in_backup(result):
+    """``<repo>@<short commit>`` when ``result`` is a file the Hub backup was confirmed to hold, else None."""
+    if result.kind != "backup" or not result.ok or result.warning:
+        return None
+    match = _BACKUP_FILE_URL.search(result.location)
+    return f"{match['repo']}@{match['revision'][:12]}" if match else None
+
+
+def _is_backup_outage(result) -> bool:
+    """Whether ``result`` is the line a source reports when the backup AS A WHOLE is out of reach.
+
+    Told from the line of one file by its location, which is the repo and not a file of
+    it. Every source of a run reports the same one, so the report says it once.
+    """
+    return result.kind == "backup" and bool(result.warning) and not _BACKUP_FILE_URL.search(result.location)
+
+
+def _backup_route(results) -> str:
+    """What a passing line adds when targets were checked in the Hub backup rather than at their publishers.
+
+    Without it ``dry_run=true check_downloads=all`` would read as an audit of the
+    publishers when not one of them was asked.
+    """
+    confirmed = [backup for backup in map(_confirmed_in_backup, results) if backup]
+    if not confirmed:
+        return ""
+    where = f"the Hub backup {', '.join(sorted(set(confirmed)))}"
+    if len(confirmed) == len(results):
+        return f", all checked in {where}"
+    return f", {len(confirmed)} of them checked in {where}"
 
 
 def check_source_downloads(importers, fetch_names, *, scope, timeout, session=None, audit=True) -> tuple:
@@ -894,6 +987,12 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
     build because an archive is unreachable for a source whose imagefolder is already on
     disk would stop a run that was going to succeed.
 
+    A source that takes its files from the Hub backup is probed THERE, and its line says
+    so. When the backup as a whole cannot be used (no access to the gated repo, the Hub
+    unreachable) each source probes what it would fetch instead, its publishers, and the
+    outage itself is reported once for the run: seventeen identical warnings would bury
+    the verdicts that differ.
+
     Returns ``(checks, total_bytes)``. The byte total counts only what would really be
     downloaded, so the free-space check is not inflated by an ``all``-scope audit.
     """
@@ -902,6 +1001,10 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
     skipped = [entry["name"] for entry, _ in importers if scope != "all" and entry["name"] not in wanted]
 
     checks, total = [], 0
+    # The backup's address -> (why it is out of reach, the sources that said so). By the
+    # address alone: two sources turned away in two ways (one timed out, the other was
+    # refused) still report the one backup this run has to do without.
+    outages = {}
 
     def _probe(target):
         """Probe one source, converting any crash into a verdict about that source.
@@ -940,6 +1043,17 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             checks.append(Check(f"download:{name}", False, crashed, blocking))
             continue
 
+        # The line about the backup as a whole is not one of this source's targets: it
+        # leaves the count, and joins the one check the run reports for it below.
+        whole_backup = [result for result in results if _is_backup_outage(result)]
+        for result in whole_backup:
+            reasons, names = outages.setdefault(result.location, ([], []))
+            if result.detail not in reasons:
+                reasons.append(result.detail)
+            if name not in names:
+                names.append(name)
+        results = [result for result in results if not _is_backup_outage(result)]
+
         failures = [result for result in results if not result.ok]
         sizes = [result.size for result in results if result.size]
         if name in wanted:
@@ -952,9 +1066,14 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             if not blocking:
                 detail += " (not blocking: this run reuses the imagefolder it already has)"
             checks.append(Check(f"download:{name}", False, detail, blocking))
+        elif whole_backup and not results:
+            # Nothing stands for what this source would fetch instead (a Tara Pacific
+            # source re-pages EcoTaxa): saying «0 target(s) reachable» would read as a verdict.
+            checks.append(Check(f"download:{name}", True, "no publisher target to probe; see the backup check"))
         else:
             volume = f", {naturalsize(sum(sizes))}" if sizes else ""
-            checks.append(Check(f"download:{name}", True, f"{len(results)} target(s) reachable{volume}"))
+            detail = f"{len(results)} target(s) reachable{volume}{_backup_route(results)}"
+            checks.append(Check(f"download:{name}", True, detail))
 
         checks.extend(
             Check(f"download:{name}", False, f"{result.location} — {result.warning}", blocking=False)
@@ -969,7 +1088,20 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             Check("downloads-skipped", True, f"imagefolder already built, not probed: {', '.join(skipped)}", blocking=False)
         )
 
-    return checks, total
+    # First, because it explains every line after it: those sources were probed at their
+    # publishers. A warning and not a failure — the run goes on without the backup.
+    backup_checks = [
+        Check(
+            "backup",
+            False,
+            f"{location} — unavailable - {'; '.join(reasons)}; a real run takes the files of {len(names)} source(s) "
+            f"from their publisher(s) instead: {', '.join(names)}",
+            blocking=False,
+        )
+        for location, (reasons, names) in outages.items()
+    ]
+
+    return backup_checks + checks, total
 
 
 def run_preflight(*, selected, cfg, base_location, output_dir, taxo_csv_path, version) -> list:
@@ -1202,6 +1334,14 @@ def main(cfg: DictConfig) -> None:
 
     if cfg.refresh not in REFRESH_MODES:
         raise ValueError(f"refresh must be one of {REFRESH_MODES}, got {cfg.refresh!r}")
+    # Here and not left to the importers: they would reject it too, but one source at a
+    # time and only once the run reaches them. null leaves each source its own setting.
+    raw_files_from = cfg.get("raw_files_from")
+    if raw_files_from is not None and raw_files_from not in source_backup.RAW_FILES_FROM:
+        raise ValueError(
+            f"raw_files_from must be one of {source_backup.RAW_FILES_FROM} "
+            f"(or null: each source's own setting), got {raw_files_from!r}"
+        )
     if cfg.clean not in CLEAN_SCOPES:
         raise ValueError(f"clean must be one of {CLEAN_SCOPES}, got {cfg.clean!r}")
     if cfg.sync_unmatched not in UNMATCHED_POLICIES:

@@ -1236,6 +1236,12 @@ def main(cfg: DictConfig) -> None:
     logger.info(f"Creating Planktonzilla dataset (HF: https://hf.co/{cfg.repo_id}).")
     parts = []
 
+    # Where the raw files come from is the one run-level choice this entry point hands to
+    # its importers, as the last override of each block so that it wins. Left null, nothing
+    # is forwarded and every block is the frozen 4-element one.
+    raw_files_from = cfg.get("raw_files_from")
+    forwarded = {"import_overrides": [f"dataset_import.raw_files_from={raw_files_from}"]} if raw_files_from else {}
+
     # The inner hydra.compose calls reuse the GlobalHydra that @hydra.main already
     # initialized; the former outer initialize() context manager has been removed.
     for dataset_name, ds_cfg in datasets_configs.items():
@@ -1247,6 +1253,7 @@ def main(cfg: DictConfig) -> None:
                 data_dir=cfg.data_dir,
                 redefiner=ds_cfg["redefiner"],
                 num_proc_arg=num_proc_arg,
+                **forwarded,
             )
         )
 

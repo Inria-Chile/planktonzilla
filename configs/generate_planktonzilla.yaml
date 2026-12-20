@@ -21,6 +21,14 @@ push_to_hub: false
 push_as_private: true
 hf_token: ${oc.env:HF_TOKEN, null}
 
+# Where every source of the run takes its raw files from. null leaves each source its own
+# setting, which is `backup` unless its config says otherwise
+# (configs/dataset_import/default.yaml): the pinned copy in the gated Hub backup of the
+# sources, and the publisher for whatever the backup cannot serve. `backup`, `backup_only`
+# or `origin` forces that route for all of them, over any per-source setting. The
+# account that reads the backup is hf_token above, when it is set.
+raw_files_from: null
+
 data_dir: ${paths.data_dir}
 
 # Null defaults: the in-code fallbacks.

@@ -31,7 +31,6 @@ from typing import Optional
 import hydra
 import pytest
 from datasets.utils.file_utils import hash_url_to_filename
-from hydra import initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
 
@@ -107,7 +106,7 @@ def compose_importer(stem: str, data_dir, *overrides: str, raw_files_from=None, 
         selected.append(f"dataset_import.backup_pins={pins}")
     GlobalHydra.instance().clear()
     try:
-        with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base="1.3"):
+        with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base="1.3"):
             cfg = hydra.compose(config_name="import_dataset", overrides=[*selected, *overrides])
             return hydra.utils.instantiate(cfg.dataset_import)
     finally:

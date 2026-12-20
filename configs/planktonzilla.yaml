@@ -111,6 +111,27 @@ base_repo_id: ${repo_id}
 #                 <data_dir>/<classname>_imagefolder is removed.
 refresh: reuse
 
+# WHERE THE RAW FILES OF THOSE SOURCES COME FROM: `raw_files_from`. Not repeated here: it
+# is declared in generate_planktonzilla.yaml (null) and inherited, so set it on the
+# command line.
+#   null        -> each source's own setting, `backup` unless its config says otherwise
+#                  (configs/dataset_import/default.yaml)
+#   backup      -> the pinned copy in the Hub backup of the sources; a file the backup
+#                  cannot serve is downloaded from its publisher, with a warning
+#   backup_only -> the backup copy or an error: no request reaches a publisher
+#   origin      -> the publisher only, as if the backup did not exist
+# A value applies to EVERY source of the run and wins over an `extra_overrides` entry
+# of the registry and over `import_overrides` below. A value that is none of these is
+# refused before anything is built.
+#
+# The backup repo is gated. Reading it takes an account that was granted access, and its
+# token: HF_TOKEN, the login `hf auth login` saved, or `hf_token=` for this run, which is
+# then the account that reads the backup AND pushes. Without access `backup` still
+# builds: it says so and downloads from the publishers.
+#
+#   pz_planktonzilla raw_files_from=origin       # build from the publishers only
+#   pz_planktonzilla raw_files_from=backup_only  # never ask a publisher
+
 # WHETHER THE CARRIED-OVER BASE ROWS GET THEIR TAXONOMY RE-READ FROM THE CSV.
 # Freshly rebuilt rows always carry the current CSV, so this only affects base rows.
 # Inert when `base` is null. NOTE: it maps over every carried row, which re-encodes
@@ -157,7 +178,9 @@ dry_run: false
 #             is missing, or all of them under refresh=redownload — plus the Hub
 #             endpoints it would use (`base=hub`, the push target, an existing version
 #             tag). One HEAD per URL, falling back to a one-byte ranged GET for the
-#             servers that refuse HEAD; nothing is downloaded.
+#             servers that refuse HEAD; nothing is downloaded. A file the run would
+#             take from the Hub backup is asked about THERE (one metadata request, which
+#             also confirms its checksum), and the source's line says so.
 #   all    -> also probe the sources whose imagefolder already exists, i.e. answer "is
 #             every source in the registry still downloadable?" rather than "can this
 #             run proceed?".
@@ -177,7 +200,15 @@ dry_run: false
 # whose imagefolder is already on disk is reported loudly and does not block a build that
 # was going to succeed without it.
 #
-#   pz_planktonzilla dry_run=true check_downloads=all      # audit every source
+# The probes follow the route the run would take (`raw_files_from` above), so by default
+# `all` audits the BACKUP for every file it holds, not the publishers. When the backup as
+# a whole cannot be used (no access to the gated repo, the Hub unreachable) the report
+# says so once, and each source is probed where the run would then go: its publisher.
+# Whether every source is still downloadable from where it is PUBLISHED is asked on the
+# publisher route:
+#
+#   pz_planktonzilla dry_run=true check_downloads=all raw_files_from=origin  # audit the publishers
+#   pz_planktonzilla dry_run=true check_downloads=all      # audit what a build would fetch
 #   pz_planktonzilla sources=[whoi] check_downloads=needed # gate the real build
 check_downloads: none
 

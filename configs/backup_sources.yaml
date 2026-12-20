@@ -13,9 +13,17 @@
 #   pz_backup_sources sources=[zoolake,frepj]  # only these; the card keeps listing the others
 #   pz_backup_sources exclude=[tara_pacific_hsn,tara_pacific_manta]
 #   pz_backup_sources push_to_hub=false        # stage files, card and manifest locally only
+#   pz_backup_sources sources=[] update_pins=true  # copy nothing: refresh the pins builds read
 #
-# Use the same data_dir as the build: files the build has already downloaded are then
-# hard-linked into staging_dir instead of being downloaded again.
+# Every source is copied from its PUBLISHER. The importers are built with
+# raw_files_from=origin whatever this config or the command line says, and a run given
+# another value of `raw_files_from` (inherited, null) is refused: a build takes its files
+# from this very repo by default, and a backup copied from itself would prove nothing.
+#
+# Use the same data_dir as the build: files a build downloaded from their publisher
+# (raw_files_from=origin, or the files the backup could not serve) are then hard-linked
+# into staging_dir instead of being downloaded again. The copies a build took from this
+# backup are kept apart and never reused here, so their publishers are asked again.
 defaults:
   - generate_planktonzilla
   - _self_
@@ -34,8 +42,10 @@ repo_id: mofomo/raw-plankton-datasets
 push_to_hub: true
 
 # Visibility given to the repo when this run creates it. An existing repo's visibility is
-# never changed, only reported. Public by default: a private or gated repo cannot serve
-# the anonymous downloads a build makes from an `archive_mirrors` entry.
+# never changed, only reported. A build reads the backup authenticated (raw_files_from),
+# so a private or gated repo serves it as well, to the accounts it admits; any other
+# build falls back to the publishers. Gating is a setting of the repo on the Hub, not of
+# this run: mofomo/raw-plankton-datasets is public and gated.
 push_as_private: false
 
 # ============================================================== the sources ===
@@ -48,7 +58,10 @@ sources: all
 exclude: []
 
 # Passed to every importer as for the build. `redownload` makes this run fetch every file
-# again instead of reusing the copies already on disk.
+# again instead of reusing the copies already on disk. For a Tara Pacific source that
+# includes the vignettes of the build's imagefolder, which after a build on the default
+# route are this backup's own copies: `redownload` is how such a source is copied from
+# EcoTaxa itself again.
 refresh: reuse
 import_overrides: []
 
@@ -85,6 +98,29 @@ shard_max_bytes: 2000000000
 # A source is uploaded in commits of at most about this size, so an interruption loses at
 # most one of them. A single larger file still goes in a commit of its own.
 commit_max_bytes: 10000000000
+
+# ================================================================== the pins ===
+# A build does not follow this repo's branch. It reads the files named in a pins file:
+# the repo, ONE commit, and each file's size and sha256. A run that changes the backup
+# therefore changes nothing for a build until the pins are refreshed, and after a run
+# that pushed without a failed source the log says whether they are current or stale.
+#
+# update_pins=true also WRITES them: derived from the manifest the run uploaded and the
+# commit that followed, once every file they name has been checked against the repo's
+# tree at that commit. Refused with dry_run=true or push_to_hub=false (there is no commit
+# to pin), and nothing is written after a run in which a source failed. Commit the
+# rewritten file: builds read it from the package.
+#
+#   pz_backup_sources sources=[] update_pins=true   # copy nothing, pin what the Hub holds
+update_pins: false
+
+# The pins file the run compares with, and the one update_pins writes. null -> the one
+# shipped with the package (planktonzilla/dataset_import/raw_backup_pins.json), which
+# every default build reads: writing it is refused when the pins would name another
+# repo_id, or no longer hold a source it describes. A path names a pins file of your own,
+# e.g. for a backup kept in another repo (a build selects it with
+# dataset_import.backup_pins), and lifts both refusals.
+pins_path: null
 
 # =================================================================== notes ===
 # Shown in the card under the source's name, and recorded in the manifest. Say here what
