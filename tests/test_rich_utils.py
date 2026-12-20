@@ -35,11 +35,11 @@ root = pyrootutils.setup_root(
     dotenv=True,
 )
 
-import hydra
 import pytest
 import rich
 import rich.syntax
 import rich.tree
+from hydra import compose, initialize
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import InterpolationKeyError
@@ -352,8 +352,8 @@ def _import_dataset_cfg(tmp_path, *overrides):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     GlobalHydra.instance().clear()
-    hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_rich_utils")
-    return hydra.compose(
+    initialize(config_path="../configs", version_base="1.3", job_name="test_rich_utils")
+    return compose(
         config_name="import_dataset",
         overrides=[
             "dataset_import=lensless",
