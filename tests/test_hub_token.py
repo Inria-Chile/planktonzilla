@@ -32,6 +32,9 @@ import http.server
 import inspect
 import json
 import logging
+import os
+import subprocess
+import sys
 import threading
 import traceback
 from pathlib import Path
@@ -75,6 +78,8 @@ UNSENDABLE = "hf_ab\x0c" + FORM_FEED_TAIL
 # What is said in place of the client's words about such a token, as the backup route already says it.
 REMEDY = "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters"
 
+# Where the runs of a test of its own start, so that ``-p tests.conftest`` finds the fixtures of this repository.
+ROOT = Path(__file__).resolve().parents[1]
 REPO = "someorg/somerepo"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
@@ -172,6 +177,69 @@ def local_hub(monkeypatch):
     server.shutdown()
     server.server_close()
     thread.join(timeout=5)
+
+
+# A test in a run of its own, with a Hub on 127.0.0.1 as ``local_hub`` sets one up: one call of the client, and what
+# the Hub was asked.
+AGENT_LIST_PROBE = """
+import http.server
+import threading
+
+import pytest
+from huggingface_hub import HfApi
+from huggingface_hub import constants as hub_constants
+from huggingface_hub.errors import HfHubHTTPError
+
+
+def test_the_hub_is_asked_only_what_the_test_asks_it(monkeypatch):
+    paths = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path.split("?", 1)[0])
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setattr(hub_constants, "ENDPOINT", endpoint)
+    try:
+        with pytest.raises(HfHubHTTPError):
+            HfApi(endpoint=endpoint).dataset_info("someorg/somerepo", token=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert paths == ["/api/datasets/someorg/somerepo"]
+"""
+
+
+def test_a_hub_on_127_0_0_1_hears_only_what_the_test_sends_it_whatever_the_hub_cache_holds(tmp_path):
+    # The client asks the Hub for its list of AI agents unless the Hub cache holds a copy of the day, and a CI runner
+    # starts with no cache at all: a test that counts the requests of its Hub passed on a machine that had used the
+    # client that day, and failed in CI. Here the run has a cache of its own, empty, as a CI runner has.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_agent_list_probe.py").write_text(AGENT_LIST_PROBE, encoding="utf-8")
+    # The variables that would keep the client from asking (or from reaching the Hub at all) go too.
+    left_out = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY")
+    environment = {key: value for key, value in os.environ.items() if key not in left_out}
+    environment.update(PYTHONIOENCODING="utf-8", HF_HOME=str(tmp_path / "hub-cache"))
+
+    def run(*plugins):
+        command = [sys.executable, "-m", "pytest", *plugins, "-p", "no:cacheprovider", "-q", "-rfE", str(tmp_path)]
+        done = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, encoding="utf-8", timeout=600)
+        return done.returncode, done.stdout + done.stderr
+
+    status, report = run("-p", "tests.conftest")
+    assert status == 0, report
+    # Without the fixtures of conftest.py the client asks for its list first: this check has not lost its subject.
+    status, report = run()
+    assert status == 1 and "'/api/agent-harnesses'" in report, report
 
 
 def _sent(hub) -> set:

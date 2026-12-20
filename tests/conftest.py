@@ -14,6 +14,11 @@ from hydra.core.global_hydra import GlobalHydra
 from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import backup_sources
 
+try:
+    from huggingface_hub.utils import _detect_agent as hub_agent_detection
+except ImportError:  # A client from before it named, in its user agent, the AI agent it runs under.
+    hub_agent_detection = None
+
 
 @pytest.fixture(autouse=True)
 def _reset_global_hydra():
@@ -242,6 +247,27 @@ def no_saved_hub_login(request, monkeypatch, tmp_path_factory):
     monkeypatch.setattr(hub_constants, "HF_STORED_TOKENS_PATH", str(home / "stored_tokens"), raising=False)
     monkeypatch.delenv("HF_OIDC_RESOURCE", raising=False)
     yield home / "token"
+
+
+@pytest.fixture(autouse=True)
+def no_agent_list_lookup(monkeypatch):
+    """Keep the Hub's client from asking the Hub, by itself, for its list of AI agents.
+
+    ``huggingface_hub`` names in its user agent the AI agent (a coding assistant) it runs
+    under, if any, and tells them apart by a list it asks the Hub for, without a token, at
+    ``{ENDPOINT}/api/agent-harnesses``: the first time a process builds the headers of a
+    request or colours a message, unless ``HF_HOME`` holds a copy less than a day old.
+    Whether a test sends that request therefore depends on the machine it runs on: not
+    where the copy is fresh (a developer who used the client today), but on a CI runner,
+    which starts with none, the first test of the run that calls the client sends it, to
+    ``huggingface_hub.constants.ENDPOINT``: to a Hub of the test's own on 127.0.0.1, where
+    the test pointed it there, which then counts a request the test never made; to the real
+    Hub otherwise. So every test finds the list looked up already, and empty: the client
+    names no agent, and asks the Hub for nothing it was not told to. The files that read
+    the real Hub are no exception: they read a dataset, which the list has no part in.
+    """
+    if hub_agent_detection is not None:
+        monkeypatch.setattr(hub_agent_detection, "_registry", {"standardEnvVars": [], "harnesses": {}})
 
 
 @pytest.fixture(autouse=True)
