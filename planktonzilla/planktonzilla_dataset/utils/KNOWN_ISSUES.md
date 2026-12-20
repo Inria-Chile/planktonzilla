@@ -1763,8 +1763,18 @@ Consequences, stated plainly:
   repo's tree at that commit is not what the manifest describes, and, for the packaged file, when
   the pins would name another repo or drop a source they describe (`pins_path` lifts the last two).
   Pins without a source stop its import at construction, so these are refusals and not warnings.
+- **A copy supplied by hand is preserved, not served.** A source backed up while a hand-downloaded
+  archive shadows its download is recorded with that archive, by the route `manual`. A build finds
+  a file of the backup by the address its publisher serves it at, and such a copy has none: pins
+  derived from that state name the source and serve nothing of it, so a default build downloads
+  from the publisher and `backup_only` refuses the source. Every comparison of the pins warns of
+  it, with the files a refresh would give up. It is a warning and not a refusal because no build
+  stops, and because the day a publisher's own file can no longer be had, the copy made by hand is
+  the only one left to keep (`scripts/mirror_planktonset1.py` exists for that day, KI-30).
 - **A new source builds from its publisher until it is pinned.** `backup_source` is `null` by
   default; a source gets it once a backup run holds its files and the refreshed pins are committed.
+  The same holds for one file: an import says at `INFO` that a file is not in the pins and is taken
+  from the publisher, and under `backup_only` that is an error.
 
 **Unchanged:** how an imagefolder is laid out from the raw files, the class-tree and md5 checks that
 gate `planktonset1.0` and FREPJ's tables whichever route served them, the Fairdata flow of KI-38

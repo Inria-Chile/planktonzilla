@@ -159,15 +159,17 @@ class FREPJDatasetImporter(DatasetImporter):
         )
         missing = frepj_tables.missing_frepj_tables(self.sidecar_dir, self.SIDECAR_MANIFEST)
         unpinned = [table for table in missing if self.backup_entry_for(table["url"]) is None]
-        if unpinned and backup_only:
-            # Before anything is fetched, as the base class refuses an unpinned archive:
-            # no request can change this answer, so none is spent on the other tables.
+        if unpinned:
             listed = ", ".join(f"«{table['name']}» ({table['url']})" for table in unpinned)
-            raise RuntimeError(
-                f"«{self.backup.source}»: {listed} {'is' if len(unpinned) == 1 else 'are'} not in the backup pins "
-                f"({self.backup.description}), and raw_files_from=backup_only forbids taking "
-                f"{'it' if len(unpinned) == 1 else 'them'} from the publisher. {remedy}"
-            )
+            if backup_only:
+                # Before anything is fetched, as the base class refuses an unpinned archive:
+                # no request can change this answer, so none is spent on the other tables.
+                raise RuntimeError(
+                    f"«{self.backup.source}»: {listed} {'is' if len(unpinned) == 1 else 'are'} not in the backup pins "
+                    f"({self.backup.description}), and raw_files_from=backup_only forbids taking "
+                    f"{'it' if len(unpinned) == 1 else 'them'} from the publisher. {remedy}"
+                )
+            self._say_not_pinned(listed, "the publisher", several=len(unpinned) > 1)
 
         for table in missing:
             name = table["name"]

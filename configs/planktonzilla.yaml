@@ -129,9 +129,10 @@ refresh: reuse
 # refused before anything is built.
 #
 # The backup repo is gated. Reading it takes an account that was granted access, and its
-# token: HF_TOKEN, the login `hf auth login` saved, or `hf_token=` for this run, which is
-# then the account that reads the backup AND pushes. Without access `backup` still
-# builds: it says so and downloads from the publishers.
+# token: HF_TOKEN or the login `hf auth login` saved. (`hf_token=` sets it for one run,
+# for the account that reads the backup AND pushes, but Hydra saves the command line of a
+# run in its output directory, token included: prefer HF_TOKEN.) Without access `backup`
+# still builds: it says so and downloads from the publishers.
 #
 #   pz_planktonzilla raw_files_from=origin       # build from the publishers only
 #   pz_planktonzilla raw_files_from=backup_only  # never ask a publisher

@@ -30,7 +30,7 @@ and nothing else, whatever the configuration says: its importers are always buil
 already holds. After a run that pushed without a failure the log says whether those pins
 still describe the repo, and ``update_pins=true`` rewrites them from the manifest::
 
-    pz_backup_sources sources=[] update_pins=true   # copy nothing, pin what the Hub holds
+    pz_backup_sources 'sources=[]' update_pins=true   # copy nothing, pin what the Hub holds
 
 What is copied, by kind of download target (``DatasetImporter.download_targets``):
 
@@ -1392,7 +1392,8 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
 # backup therefore changes nothing for a build until the pins are derived again from the
 # manifest it uploaded, which is what ``update_pins=true`` does.
 
-REFRESH_PINS_COMMAND = "pz_backup_sources sources=[] update_pins=true"
+# Quoted: zsh, the default shell on macOS, reads bare brackets as a pattern and refuses the line.
+REFRESH_PINS_COMMAND = "pz_backup_sources 'sources=[]' update_pins=true"
 
 
 def refuse_unusable_settings(cfg) -> None:
@@ -1446,6 +1447,68 @@ def pins_differences(committed: dict, derived: dict) -> list[str]:
     if changed:
         differences.append(f"the files of {len(changed)} source(s) changed ({_listed(changed)})")
     return differences
+
+
+def hand_supplied_files(pins: dict) -> dict[str, list[str]]:
+    """``{source: [path, ...]}`` for the files of ``pins`` that reached the backup as a copy supplied by hand.
+
+    A source backed up while ``manual_download_local_file_names`` named an archive is
+    recorded with that archive in place of the publisher's download, by the route
+    ``manual``: the hand-supplied copy shadows the download here as it does in a build.
+    A build never takes such a file from the backup. It finds a file there by the
+    address its publisher serves it at (``BackupPins.for_origin``), and a copy made by
+    hand has none. Pins that describe this state still name the source, so no guard
+    refuses them and no build stops: the build goes back to the publisher for the file
+    instead.
+    """
+    found = {}
+    for name, entries in pins["sources"].items():
+        paths = [entry["path"] for entry in entries if entry["route"] == "manual"]
+        if paths:
+            found[name] = paths
+    return found
+
+
+def no_longer_served(committed: dict, derived: dict, name: str) -> list[str]:
+    """The files of source ``name`` that a build finds in the backup under ``committed`` and would not under ``derived``.
+
+    By what a build looks a file up with: the address its publisher serves it at, for a
+    file that was downloaded from one, and its name, for a Fairdata package. As paths
+    of the backup, in the committed pins' order.
+    """
+    after = derived["sources"].get(name, [])
+    addresses = {entry["origin"] for entry in after if entry["route"] in source_backup.URL_ROUTES}
+    packages = {entry["path"].rsplit("/", 1)[-1] for entry in after if entry["route"] == "fairdata"}
+    lost = []
+    for entry in committed["sources"].get(name, []):
+        by_address = entry["route"] in source_backup.URL_ROUTES and entry["origin"] not in addresses
+        by_name = entry["route"] == "fairdata" and entry["path"].rsplit("/", 1)[-1] not in packages
+        if by_address or by_name:
+            lost.append(entry["path"])
+    return lost
+
+
+def _warn_of_hand_supplied_files(pins: dict, committed: Optional[dict]) -> None:
+    """Say, whenever the pins are compared, which sources the backup holds as a copy made by hand and what that costs."""
+    by_hand = hand_supplied_files(pins)
+    if not by_hand:
+        return
+    paths = [path for found in by_hand.values() for path in found]
+    them = "them" if len(by_hand) > 1 else "it"
+    lost = [] if committed is None else [path for name in by_hand for path in no_longer_served(committed, pins, name)]
+    given_up = (
+        f" The committed pins serve {len(lost)} file(s) from the backup that pins derived from this state would not "
+        f"({_listed(lost)})."
+        if lost
+        else ""
+    )
+    logger.warning(
+        f"{len(paths)} file(s) of the backup are copies supplied by hand ({_listed(paths)}), not downloads from a "
+        "publisher. A build never takes such a copy from the backup, since it finds a file there by the address its "
+        f"publisher serves it at: under pins that describe this state, a default build of {_listed(by_hand)} "
+        f"downloads from the publisher and raw_files_from=backup_only refuses {them}.{given_up} For the backup to "
+        f"serve {them}, back {them} up from the publisher, without manual_download_local_file_names."
+    )
 
 
 def tree_problems(api, pins: dict, *, manifest_bytes: bytes, staging_root: Path, token) -> list[str]:
@@ -1561,6 +1624,8 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
             f"refreshed: `{command}` derives them from the manifest on the Hub (it copies nothing), and the file is "
             "then committed."
         )
+    # After the line that says how to refresh, and before anything is written: what a refresh would cost.
+    _warn_of_hand_supplied_files(pins, committed)
     if not update:
         return
 

@@ -1819,6 +1819,20 @@ class DatasetImporter:
         """
         return None
 
+    def _say_not_pinned(self, what: str, instead: str, *, several: bool = False) -> None:
+        """Say that something this import needs is not in the backup pins, and where it is taken from instead.
+
+        At INFO, and not a warning: nothing went wrong, the backup never held the file.
+        But a build that is thought to read the backup and reads a publisher for one of
+        its files has to say so somewhere, or the only trace of it is a download nobody
+        expected. Under ``raw_files_from=backup_only`` the same condition is an error,
+        which the caller raises before it gets here.
+        """
+        logger.info(
+            f"«{self.backup.source}»: {what} {'are' if several else 'is'} not in the backup pins "
+            f"({self.backup.description}): taking {'them' if several else 'it'} from {instead}."
+        )
+
     def _explain_refresh(self) -> None:
         """Say, once per importer, what ``force_download`` means for a pinned file.
 
@@ -2004,6 +2018,8 @@ class DatasetImporter:
                 f"{'it' if len(unpinned) == 1 else 'them'} from the publisher. Set raw_files_from=backup to download "
                 "what the backup does not hold, or raw_files_from=origin to skip the backup."
             )
+        if unpinned:
+            self._say_not_pinned(", ".join(unpinned), "the publisher", several=len(unpinned) > 1)
 
         cache_dir = self.raw_dir if cache_dir is None else cache_dir
         paths = [None] * len(wanted)
@@ -3443,6 +3459,8 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
                     "raw_files_from=backup to download what the backup does not hold, or raw_files_from=origin to "
                     "skip the backup."
                 )
+            else:
+                self._say_not_pinned("the archive", "a mirror or NCEI")
 
         archive, mirror_failures = self._fetch_from_mirrors()
 
@@ -3829,6 +3847,8 @@ class FairdataPackagedDatasetImporter(DatasetImporter):
                     "raw_files_from=backup to download what the backup does not hold, or raw_files_from=origin to "
                     "skip the backup."
                 )
+            elif self.backup is not None:
+                self._say_not_pinned(f"the Fairdata package {self.fairdata_pid}.zip", "Fairdata")
 
             if archive is None:
                 resolved = resolve_fairdata_download_url(

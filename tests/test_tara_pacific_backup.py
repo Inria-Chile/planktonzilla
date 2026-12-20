@@ -724,6 +724,11 @@ def test_a_project_the_pins_do_not_know_is_paged_from_ecotaxa_as_without_a_backu
         path.name: _manifest_bytes(OTHER_ROWS),
     }
     assert _fetched(hub) == [entry.name]
+    assert _said(log, logging.WARNING, logger=di.logger) == [], "nothing went wrong: the backup never held this manifest"
+    assert _said(log, logging.INFO, "not in the backup pins", logger=di.logger) == [
+        f"«{SOURCE}»: the manifest of EcoTaxa project {unpinned} ({manifest_name(unpinned)}) is not in the backup pins "
+        f"({importer.backup.description}): taking it from EcoTaxa, or from its copy on disk."
+    ]
     if on_disk:
         assert not ecotaxa.asked
         assert _said(log, logging.INFO, "Reusing") == [f"Reusing EcoTaxa manifest «{path}» ({unpinned})."]

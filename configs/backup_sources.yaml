@@ -13,7 +13,7 @@
 #   pz_backup_sources sources=[zoolake,frepj]  # only these; the card keeps listing the others
 #   pz_backup_sources exclude=[tara_pacific_hsn,tara_pacific_manta]
 #   pz_backup_sources push_to_hub=false        # stage files, card and manifest locally only
-#   pz_backup_sources sources=[] update_pins=true  # copy nothing: refresh the pins builds read
+#   pz_backup_sources 'sources=[]' update_pins=true  # copy nothing: refresh the pins builds read
 #
 # Every source is copied from its PUBLISHER. The importers are built with
 # raw_files_from=origin whatever this config or the command line says, and a run given
@@ -111,7 +111,7 @@ commit_max_bytes: 10000000000
 # to pin), and nothing is written after a run in which a source failed. Commit the
 # rewritten file: builds read it from the package.
 #
-#   pz_backup_sources sources=[] update_pins=true   # copy nothing, pin what the Hub holds
+#   pz_backup_sources 'sources=[]' update_pins=true   # copy nothing, pin what the Hub holds
 update_pins: false
 
 # The pins file the run compares with, and the one update_pins writes. null -> the one

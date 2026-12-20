@@ -26,10 +26,11 @@ importer then downloads it from there before it ever tries NCEI (KNOWN_ISSUES.md
 
 The Hub backup of the sources (``mofomo/raw-plankton-datasets``) is not that public
 address: it is gated, and a mirror is downloaded anonymously. What a build
-takes from the backup is an archive NCEI itself once built, pinned by its sha256.
-``pz_backup_sources`` does keep this script's archive there when the build is pointed at
-it, recorded as a copy made by hand, which preserves it but is not a copy a build
-downloads.
+takes from the backup is an archive NCEI itself once built, pinned by its sha256, and
+the backup needs nothing from this script. ``pz_backup_sources`` does put this script's
+archive there when the build is pointed at it, IN PLACE of NCEI's and recorded as a copy
+made by hand. That preserves it, but a build never takes such a copy from the backup: it
+is worth doing only when NCEI's own archive can no longer be had.
 
 Making (or remaking) that copy::
 
@@ -375,10 +376,13 @@ def _report(archive, *, archive_sha256, tree):
         f"   in archive_mirrors of configs/dataset_import/planktonset1.yaml. A mirror is downloaded\n"
         f"   anonymously, so the gated Hub backup cannot be one.\n"
         f"3. Set the tree digest above as PlanktonSet1DatasetImporter.EXPECTED_TREE_SHA256.\n"
-        f"4. With step 1 in place, the Hub backup keeps this copy as the source's archive:\n"
+        f"4. The Hub backup needs nothing from this archive: it holds one that NCEI itself built, and\n"
+        f"   that is the one builds read. With step 1 in place,\n"
         f"     uv run pz_backup_sources 'sources=[planktonset1.0]'\n"
-        f"   It is recorded there as made by hand, which preserves it; a build does not download such a\n"
-        f"   copy from the backup, so steps 1 and 2 are what hand the archive to a build.\n\n"
+        f"   would put this copy in its place, recorded as made by hand. A build never takes such a\n"
+        f"   copy from the backup: once the backup pins are refreshed, a default build asks a mirror\n"
+        f"   or NCEI again, and the run warns of it. Do it only to preserve this copy when NCEI's own\n"
+        f"   archive can no longer be had; steps 1 and 2 are what hand the archive to a build.\n\n"
         f"Without the build, the archive also works as a hand-downloaded file:\n"
         f"  uv run pz_import_dataset action=import dataset_import=planktonset1 \\\n"
         f"    dataset_import.push_to_hub=false \\\n"

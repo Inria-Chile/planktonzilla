@@ -269,6 +269,11 @@ export HF_TOKEN=hf_...
 good login. A fine-grained token must itself be allowed to read gated repos. `pz_planktonzilla`
 reads the backup with the token it pushes with (`hf_token`, which defaults to `HF_TOKEN`).
 
+Give the token through `HF_TOKEN` or the saved login, not as `hf_token=hf_...` on the command line.
+Hydra writes a run's command line to its output directory (`.hydra/overrides.yaml`, `hydra.yaml` and
+`config.yaml`), and a token typed there is saved with it, in clear. A token from the environment is
+not: the saved configuration holds the reference `${oc.env:HF_TOKEN, null}`, never its value.
+
 Without access, the default build still runs. Each file is downloaded from its publisher, and the
 log says why (one line, wrapped here):
 
@@ -316,6 +321,12 @@ The key lives in two places:
     `extra_overrides` and over `import_overrides`. The plan then logs
     `Raw files from: <value> (for every source of this run)`;
   - for `pz_import_dataset` it applies to the one source being imported.
+
+A file the pins do not list is not a failure of the backup, so it draws no warning. That is the case
+of an archive added to a source's `download_uris` since the pins were last refreshed. The log says
+it at `INFO` level, once per import:
+`«<source>»: <url> is not in the backup pins (<repo>@<commit>): taking it from the publisher.` Under
+`backup_only` the same file is an error.
 
 Any other value than the three above is refused before anything is built. Inside `import_overrides`
 or a registry entry's `extra_overrides` the key must carry its prefix
@@ -610,6 +621,17 @@ the pins are refreshed and committed.
   - for the packaged file, when the pins would name another repo or drop a source the committed
     pins describe: a build of that source would stop when its importer is created. Giving
     `pins_path` lifts these two refusals, since the file is then your own.
+
+**A source backed up from a copy supplied by hand is not served to builds.** When a source's
+importer is given a hand-downloaded archive (`manual_download_local_file_names`), that archive is what
+the tool copies, in place of the publisher's download, and the manifest records it as made by hand
+(route `manual`). A build finds a file of the backup by the address its publisher serves it at, and
+such a copy has none. Pins derived from that state still name the source, so no guard refuses them,
+but a default build of it downloads from the publisher again and `backup_only` refuses it. Every
+comparison of the pins says so, after the line on how to refresh them:
+`<N> file(s) of the backup are copies supplied by hand (<paths>), not downloads from a publisher. …`,
+with the files the committed pins still serve and a refresh would give up. To have the backup serve
+the source, back it up from its publisher, without `manual_download_local_file_names`.
 
 **Do not point an `archive_mirrors` entry at the backup.** A mirror is downloaded anonymously, with
 no token, and a gated repo refuses that request. `planktonset1.0`, the one source whose importer

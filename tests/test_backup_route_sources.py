@@ -254,6 +254,26 @@ def test_planktonset1_under_backup_only_refuses_an_archive_the_pins_do_not_hold(
     assert web.requests == [] and hub.calls == []
 
 
+def test_planktonset1_says_that_the_pins_do_not_hold_its_archive_and_goes_on_to_the_mirror(
+    tmp_path, hub, monkeypatch, log, accession_shape
+):
+    """What a backup of a hand-made archive leaves in the pins: the source is there, its NCEI download is not."""
+    hub.add("planktonset1.0/0127422.2.3.tar.gz", MIRRORED, origin="ftp://ftp.invalid/0127422/2.3/", route="manual")
+    importer = compose_importer("planktonset1", tmp_path / "data", MIRROR, pins=hub.write_pins(tmp_path / "pins"))
+    web = Web({MIRROR_URL: MIRRORED, importer.download_uris: AssertionError("NCEI must not be asked")}).install(monkeypatch)
+    Publisher().install(monkeypatch)
+
+    importer._download_and_extract()
+
+    assert web.requests == [MIRROR_URL] and hub.calls == [], "a copy made by hand is not the file NCEI serves"
+    assert _said(log, logging.WARNING) == [], "nothing went wrong: the backup never held NCEI's archive"
+    assert _said(log, logging.INFO, "not in the backup pins") == [
+        f"«planktonset1.0»: the archive is not in the backup pins ({importer.backup.description}): taking it from a "
+        "mirror or NCEI."
+    ]
+    assert _imagefolder(importer) == {"amphipods/0.jpg": b"a", "copepods/0.jpg": b"c"}
+
+
 def test_a_backup_copy_the_class_tree_gate_rejects_sends_the_import_on_to_the_other_routes(
     tmp_path, hub, monkeypatch, log, accession_shape
 ):
@@ -534,7 +554,7 @@ def test_under_backup_only_a_fairdata_source_never_reaches_etsin(tmp_path, hub, 
 
 
 @pytest.mark.parametrize("mode", ["backup", "backup_only"])
-def test_a_fairdata_source_whose_package_is_not_pinned(tmp_path, hub, monkeypatch, mode):
+def test_a_fairdata_source_whose_package_is_not_pinned(tmp_path, hub, monkeypatch, log, mode):
     """Another PID's package is no stand-in: under ``backup`` Etsin serves it, under ``backup_only`` nothing does."""
     hub.add("sykezooscan2024/00000000-0000-0000-0000-000000000000.zip", PACKAGE, origin="another dataset", route="fairdata")
     importer = compose_importer(
@@ -551,12 +571,18 @@ def test_a_fairdata_source_whose_package_is_not_pinned(tmp_path, hub, monkeypatc
         assert etsin.resolved == [importer.fairdata_pid]
         assert publisher.extract_calls == [os.path.abspath(importer.raw_dir / f"{importer.fairdata_pid}.zip")]
         assert probe == probes.result("fairdata", importer.fairdata_pid)
+        assert _said(log, logging.WARNING) == [], "nothing went wrong: the backup never held this package"
+        assert _said(log, logging.INFO, "not in the backup pins") == [
+            f"«sykezooscan2024»: the Fairdata package {importer.fairdata_pid}.zip is not in the backup pins "
+            f"({importer.backup.description}): taking it from Fairdata."
+        ]
     else:
         with pytest.raises(RuntimeError, match="is not in the backup pins") as refused:
             importer._download_and_extract()
         assert f"{importer.fairdata_pid}.zip" in str(refused.value) and "«sykezooscan2024»" in str(refused.value)
         assert etsin.resolved == []
         assert (probe.kind, probe.ok) == ("fairdata", False) and probes.asked == []
+        assert _said(log, logging.INFO, "not in the backup pins") == [], "an error, and said once: by the error"
     assert hub.calls == []
 
 

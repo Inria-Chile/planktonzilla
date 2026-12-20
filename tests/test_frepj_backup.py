@@ -552,6 +552,10 @@ def test_a_table_the_pins_do_not_hold_comes_from_figshare(tmp_path, figshare, mo
     assert sidecars == _expected_sidecars(importer)
     assert _on_disk(importer) == TABLES
     assert _said(log, logging.WARNING) == [], "nothing went wrong: the backup never held it"
+    assert _said(log, logging.INFO, "not in the backup pins") == [
+        f"«frepj»: «Table_S3.csv» ({URLS['Table_S3.csv']}) is not in the backup pins ({importer.backup.description}): "
+        "taking it from the publisher."
+    ]
 
 
 def test_under_backup_only_a_table_the_pins_do_not_hold_is_an_error_before_anything_is_fetched(tmp_path, figshare, monkeypatch):

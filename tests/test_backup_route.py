@@ -569,10 +569,28 @@ def test_a_url_with_no_pinned_copy_comes_from_the_publisher(tmp_path, hub, monke
         [_copy_path(importer, pinned), os.path.abspath(publisher.blob(importer.raw_dir, unpinned))]
     ]
     assert _said(log, logging.WARNING) == [], "nothing went wrong: the backup never held this file"
+    # Said all the same, so that a build believed to read the backup leaves a trace of the file it did not.
+    assert _said(log, logging.INFO, "not in the backup pins") == [
+        f"«tiny»: {unpinned} is not in the backup pins ({importer.backup.description}): taking it from the publisher."
+    ]
 
     alone = _importer(tmp_path, hub, unpinned, data_dir=tmp_path / "alone")
     alone._download_and_extract()
     assert publisher.download_calls[-1] == unpinned, "a bare URL reaches the publisher as a bare URL"
+
+
+def test_several_urls_with_no_pinned_copy_are_named_in_one_line(tmp_path, hub, monkeypatch, log):
+    pinned = hub.add("tiny/archive.zip", ARCHIVE)
+    first, second = "https://publisher.example/tiny/2024.zip", "https://publisher.example/tiny/2025.zip"
+    publisher = Publisher({first: OTHER_ARCHIVE, second: OTHER_ARCHIVE}).install(monkeypatch, extract=False)
+    importer = _importer(tmp_path, hub, [first, pinned.origin, second])
+
+    importer._download_and_extract()
+
+    assert publisher.download_calls == [[first, second]]
+    assert _said(log, logging.INFO, "not in the backup pins") == [
+        f"«tiny»: {first}, {second} are not in the backup pins ({importer.backup.description}): taking them from the publisher."
+    ]
 
 
 def test_backup_only_refuses_a_url_with_no_pinned_copy_before_anything_is_fetched(tmp_path, hub, monkeypatch):

@@ -341,6 +341,11 @@ class TaraPacificDatasetImporter(DatasetImporter):
                     f"not in the backup pins ({self.backup.description}), and raw_files_from=backup_only forbids paging "
                     f"it from EcoTaxa. {remedy}"
                 )
+            # "or from its copy on disk": the caller reuses a manifest it finds, and says which it did.
+            self._say_not_pinned(
+                f"the manifest of EcoTaxa project {project_id} ({manifest_name(project_id)})",
+                "EcoTaxa, or from its copy on disk",
+            )
             return False
 
         # The size settles nearly every manifest that is not the pinned one; only one of

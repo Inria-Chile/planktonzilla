@@ -1610,7 +1610,7 @@ def test_a_run_uploads_and_a_second_run_changes_nothing(tmp_path, monkeypatch, c
     # and an anonymous mirror download from it cannot work.
     assert f"is at commit {api.head}" in caplog.text
     assert "The backup pins" in caplog.text and "are STALE" in caplog.text
-    assert "pz_backup_sources sources=[] update_pins=true" in caplog.text
+    assert "pz_backup_sources 'sources=[]' update_pins=true" in caplog.text
     assert "archive_mirrors" not in caplog.text
 
     commits = len(api.commits)

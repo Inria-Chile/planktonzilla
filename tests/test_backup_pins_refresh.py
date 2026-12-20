@@ -12,7 +12,8 @@ when asked, derives them again. These tests pin:
   (a) what is derived: the pins of the manifest the run uploaded, at the commit that
       followed, written byte for byte as ``render_backup_pins`` renders them;
   (b) what every pushing run reports: the pins are current, or stale and how to refresh
-      them; a commit that moves the revision and no file leaves them current;
+      them; a commit that moves the revision and no file leaves them current; and a
+      source the backup holds as a copy made by hand is one no build takes from it;
   (c) the guards: nothing is written for a run that makes no commit, after a source
       failed, or when the commit does not hold what the manifest says; and the packaged
       file, the one every build reads, is neither pointed at another repo nor made to
@@ -83,8 +84,16 @@ def info(caplog):
     return caplog
 
 
-def _publishers(tmp_path, monkeypatch, **sources):
-    """One stand-in importer per source, holding the files given as ``{file name: bytes}``. Returns their folder."""
+PUBLISHER = "https://publisher.example"
+
+
+def _publishers(tmp_path, monkeypatch, by_hand=(), **sources):
+    """One stand-in importer per source, whose publisher serves the files given as ``{file name: bytes}``.
+
+    Each file is a download from an address of its own, ``PUBLISHER/<source>/<file name>``, read from the
+    folder this returns. A source named in ``by_hand`` is backed up from copies supplied by hand instead
+    (``manual_download_local_file_names``): the same files, recorded without an address.
+    """
     folder = tmp_path / "publishers"
     importers = {}
     for name, files in sources.items():
@@ -92,8 +101,19 @@ def _publishers(tmp_path, monkeypatch, **sources):
             path = folder / name / file_name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        importers[name] = FakeImporter(tmp_path, targets=[("file", str(folder / name / file_name)) for file_name in files])
+        if name in by_hand:
+            targets = [("file", str(folder / name / file_name)) for file_name in files]
+        else:
+            targets = [("url", f"{PUBLISHER}/{name}/{file_name}") for file_name in files]
+        importers[name] = FakeImporter(tmp_path, targets=targets)
     _with_importers(monkeypatch, importers)
+
+    def obtain_url(url, staging, **_):
+        # What the real one does with a download it finds complete on disk: stage it, record its address.
+        staged = bs.stage_file(folder / url.removeprefix(f"{PUBLISHER}/"), staging)
+        return bs.BackupFile(staged.name, staged, url, "download")
+
+    monkeypatch.setattr(bs, "obtain_url", obtain_url)
     return folder
 
 
@@ -175,7 +195,7 @@ def test_update_pins_writes_the_pins_of_what_was_uploaded_at_the_commit_that_fol
 
 
 def test_the_refresh_command_derives_the_pins_from_the_hub_and_copies_nothing(tmp_path, monkeypatch, info):
-    # `pz_backup_sources sources=[] update_pins=true` is what every report tells the reader to run.
+    # `pz_backup_sources 'sources=[]' update_pins=true` is what every report tells the reader to run.
     _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
     api = FakeApi(tmp_path)
     bs.backup_sources(_pushing(tmp_path), api=api)
@@ -231,7 +251,7 @@ def test_a_run_says_whether_the_pins_are_current_or_stale_and_how_to_refresh_the
     pins_path = tmp_path / "pins.json"
     report = _pushing(tmp_path, pins_path=str(pins_path))
     how = (
-        f"Builds keep reading what those pins name until they are refreshed: `pz_backup_sources sources=[] "
+        f"Builds keep reading what those pins name until they are refreshed: `pz_backup_sources 'sources=[]' "
         f"update_pins=true pins_path={pins_path}` derives them from the manifest on the Hub (it copies nothing), and "
         "the file is then committed."
     )
@@ -270,7 +290,7 @@ def test_the_report_names_the_packaged_file_and_the_bare_command_when_no_path_is
 
     [warning] = _warnings(info)
     assert warning.startswith(f"The backup pins ({packaged}) do not exist yet. ")
-    assert "`pz_backup_sources sources=[] update_pins=true` derives them" in warning and "pins_path" not in warning
+    assert "`pz_backup_sources 'sources=[]' update_pins=true` derives them" in warning and "pins_path" not in warning
     assert not packaged.exists()
 
 
@@ -299,6 +319,95 @@ def test_a_commit_that_moves_the_revision_and_no_file_leaves_the_pins_current(tm
     # Asked to, a run moves them to the new commit: the revision changes and nothing else does.
     bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path)), api=api)
     assert source_backup.load_backup_pins(pins_path) == {**json.loads(written), "revision": api.head}
+
+
+def test_a_source_backed_up_from_a_copy_made_by_hand_is_said_to_be_one_no_build_takes_from_the_backup(
+    tmp_path, monkeypatch, info
+):
+    """Pins derived from such a backup still name the source, so no guard refuses them: the report is the notice."""
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "pins.json"
+    bs.backup_sources(_pushing(tmp_path, update_pins=True, pins_path=str(pins_path)), api=api)
+    assert _warnings(info) == [], "every file is a download from an address of its publisher"
+
+    # The same bytes, handed over as files this time: the backup keeps them at the same paths, without an address.
+    _publishers(tmp_path, monkeypatch, by_hand=["whoi"], whoi=WHOI, zoolake=ZOOLAKE)
+    by_hand = (
+        "2 file(s) of the backup are copies supplied by hand (whoi/2006.zip, whoi/notes.csv), not downloads from a "
+        "publisher. A build never takes such a copy from the backup, since it finds a file there by the address its "
+        "publisher serves it at: under pins that describe this state, a default build of whoi downloads from the "
+        "publisher and raw_files_from=backup_only refuses it."
+    )
+    given_up = (
+        " The committed pins serve 2 file(s) from the backup that pins derived from this state would not "
+        "(whoi/2006.zip, whoi/notes.csv)."
+    )
+    remedy = " For the backup to serve it, back it up from the publisher, without manual_download_local_file_names."
+
+    info.clear()
+    bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path)), api=api)
+    stale, cost = _warnings(info)
+    assert stale.startswith(f"The backup pins ({pins_path}) are STALE: the files of 1 source(s) changed (whoi). ")
+    assert cost == by_hand + given_up + remedy, "said after the line that tells how to refresh: it is what a refresh costs"
+
+    # Asked to, the run writes them all the same. No build stops for it, and whether to commit them is the reader's call.
+    info.clear()
+    bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path)), api=api)
+    assert _warnings(info) == [by_hand + given_up + remedy]
+    pinned = source_backup.load_backup_pins(pins_path)["sources"]
+    assert [entry["route"] for entry in pinned["whoi"]] == ["manual", "manual"]
+    assert [entry["route"] for entry in pinned["zoolake"]] == ["download"]
+
+    # And for as long as the backup holds the copy: pins that are current, and builds of whoi that read the publisher.
+    info.clear()
+    bs.backup_sources(_pushing(tmp_path, sources=[], pins_path=str(pins_path)), api=api)
+    assert _warnings(info) == [by_hand + remedy] and "are current" in info.text
+
+
+def test_what_a_refresh_would_stop_serving_is_judged_by_what_a_build_finds_a_file_with():
+    def entry(path, route, origin):
+        return {"path": path, "size": 1, "sha256": "0" * 64, "origin": origin, "route": route}
+
+    committed = {
+        "sources": {
+            "frepj": [
+                entry("frepj/images.zip", "download", "https://publisher.example/images.zip"),
+                entry("frepj/table.csv", "sidecar", "https://publisher.example/table.csv"),
+            ],
+            "syke": [entry("syke/0123.zip", "fairdata", "https://etsin.example/dataset/0123")],
+        }
+    }
+    assert bs.hand_supplied_files(committed) == {}
+    assert bs.no_longer_served(committed, committed, "frepj") == []
+
+    # The archive handed over, the table still downloaded; and a package saved from a browser under another name.
+    by_hand = {
+        "sources": {
+            "frepj": [
+                entry("frepj/images.zip", "manual", "https://publisher.example/landing"),
+                entry("frepj/table.csv", "sidecar", "https://publisher.example/table.csv"),
+            ],
+            "syke": [entry("syke/download.zip", "manual", "https://etsin.example/dataset/0123")],
+        }
+    }
+    assert bs.hand_supplied_files(by_hand) == {"frepj": ["frepj/images.zip"], "syke": ["syke/download.zip"]}
+    assert bs.no_longer_served(committed, by_hand, "frepj") == ["frepj/images.zip"], "the table keeps its address"
+    assert bs.no_longer_served(committed, by_hand, "syke") == ["syke/0123.zip"]
+
+    # An address is what counts, not the name its file is stored under; and a package is found by its name.
+    renamed = {
+        "sources": {
+            "frepj": [
+                entry("frepj/2024-images.zip", "download", "https://publisher.example/images.zip"),
+                entry("frepj/table.csv", "sidecar", "https://publisher.example/v2/table.csv"),
+            ],
+            "syke": [entry("syke/0123.zip", "fairdata", "another landing page")],
+        }
+    }
+    assert bs.no_longer_served(committed, renamed, "frepj") == ["frepj/table.csv"]
+    assert bs.no_longer_served(committed, renamed, "syke") == []
+    assert bs.no_longer_served(committed, {"sources": {}}, "frepj") == ["frepj/images.zip", "frepj/table.csv"]
 
 
 def _pins(sources, repo_id=REPO, revision="1" * 40):
@@ -378,7 +487,7 @@ def test_a_run_with_a_failed_source_writes_no_pins_and_says_why(tmp_path, monkey
     assert (
         f"The backup pins ({pins_path}) were not compared or written: 1 source(s) failed (whoi), so commit "
         f"{api.head[:12]} may hold some of their files replaced while the manifest keeps their old record. Once they "
-        f"pass, refresh the pins with `pz_backup_sources sources=[] update_pins=true pins_path={pins_path}`."
+        f"pass, refresh the pins with `pz_backup_sources 'sources=[]' update_pins=true pins_path={pins_path}`."
     ) in _warnings(info)
     assert "Wrote the backup pins" not in info.text and "are current" not in info.text and "STALE" not in info.text
     assert len(_tree_checks(api)) == 1, "only the first run listed a commit: this one has no pins to hold against it"

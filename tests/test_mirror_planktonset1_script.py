@@ -197,7 +197,10 @@ def test_package_only_packages_without_the_network_and_says_how_to_back_it_up(tm
     assert f"sha256:      {sha256}" in out
     assert f"tree digest: {digest}" in out
     assert f'extra_overrides: ["dataset_import.manual_download_local_file_names={archive}"]' in out
+    # Named, and not as a step to take: that run would put this copy where builds read NCEI's own archive.
     assert "uv run pz_backup_sources 'sources=[planktonset1.0]'" in out
+    assert "would put this copy in its place, recorded as made by hand" in out
+    assert "A build never takes such a\n   copy from the backup" in out
     assert "hf upload" not in out
     assert "the gated Hub backup cannot be one" in out
     assert "archive_mirrors entry" not in out
