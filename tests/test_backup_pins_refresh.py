@@ -28,15 +28,20 @@ takes its place.
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
+import traceback
 from pathlib import Path
 
 import pytest
+import requests
 from huggingface_hub import CommitOperationAdd
 
 from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import backup_sources as bs
 
+from .backup_doubles import SIGNED_URL, SIGNED_URL_SECRETS
 from .test_backup_sources import FakeApi, FakeImporter, _cfg, _compose, _with_importers, _zip_bytes, recording_api
 
 REPO = "mofomo/raw-plankton-datasets"
@@ -154,6 +159,8 @@ def _warnings(caplog):
 def test_the_config_declares_the_pins_keys_and_asks_for_nothing(tmp_path):
     cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
     assert cfg.update_pins is False and cfg.pins_path is None
+    # The repo the bare refresh command works on: a run on any other one is told to name it.
+    assert cfg.repo_id == bs.DEFAULT_REPO_ID == REPO
 
     asked = _compose(
         "backup_sources", [f"data_dir={tmp_path}", "sources=[]", "update_pins=true", f"pins_path={tmp_path}/p.json"]
@@ -294,6 +301,31 @@ def test_the_report_names_the_packaged_file_and_the_bare_command_when_no_path_is
     assert not packaged.exists()
 
 
+def test_the_refresh_command_names_the_repo_of_a_run_that_was_not_on_the_default_one(tmp_path, monkeypatch, info):
+    # Pasted without it, the command would work on the default repo, and write THAT repo's pins into this file.
+    publishers = _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "mine.json"
+    own = _pushing(tmp_path, repo_id="someone/their-own-backup", pins_path=str(pins_path))
+    command = f"`pz_backup_sources 'sources=[]' update_pins=true repo_id=someone/their-own-backup pins_path={pins_path}`"
+
+    bs.backup_sources(own, api=api)
+    [warning] = _warnings(info)
+    assert warning == (
+        f"The backup pins ({pins_path}) do not exist yet. Builds keep reading what those pins name until they are "
+        f"refreshed: {command} derives them from the manifest on the Hub (it copies nothing), and the file is then "
+        "committed."
+    )
+
+    # The same command where a failed source put the refresh off.
+    (publishers / "whoi" / "2006.zip").unlink()
+    info.clear()
+    with pytest.raises(RuntimeError, match=r"1 source\(s\) could not be backed up"):
+        bs.backup_sources(own, api=api)
+    [warning] = _warnings(info)
+    assert warning.endswith(f"Once they pass, refresh the pins with {command}.")
+
+
 def test_a_commit_that_moves_the_revision_and_no_file_leaves_the_pins_current(tmp_path, monkeypatch, info):
     _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
     api = FakeApi(tmp_path)
@@ -339,8 +371,9 @@ def test_a_source_backed_up_from_a_copy_made_by_hand_is_said_to_be_one_no_build_
         "publisher serves it at: under pins that describe this state, a default build of whoi downloads from the "
         "publisher and raw_files_from=backup_only refuses it."
     )
+    # The pins compared are the file the run was given, which is not the committed one here: it is named.
     given_up = (
-        " The committed pins serve 2 file(s) from the backup that pins derived from this state would not "
+        f" The pins at {pins_path} serve 2 file(s) from the backup that pins derived from this state would not "
         "(whoi/2006.zip, whoi/notes.csv)."
     )
     remedy = " For the backup to serve it, back it up from the publisher, without manual_download_local_file_names."
@@ -354,7 +387,14 @@ def test_a_source_backed_up_from_a_copy_made_by_hand_is_said_to_be_one_no_build_
     # Asked to, the run writes them all the same. No build stops for it, and whether to commit them is the reader's call.
     info.clear()
     bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path)), api=api)
-    assert _warnings(info) == [by_hand + given_up + remedy]
+    assert _warnings(info) == [
+        by_hand + given_up + remedy,
+        f"{REPLACES.format(pins_path=pins_path)}\n"
+        f"  'whoi', {FROM_THE_HUB}:\n"
+        "    kept, recorded otherwise: 'whoi/2006.zip' (route 'download' -> 'manual'; another origin)\n"
+        "    kept, recorded otherwise: 'whoi/notes.csv' (route 'download' -> 'manual'; another origin)\n"
+        f"{READ_THEM}",
+    ]
     pinned = source_backup.load_backup_pins(pins_path)["sources"]
     assert [entry["route"] for entry in pinned["whoi"]] == ["manual", "manual"]
     assert [entry["route"] for entry in pinned["zoolake"]] == ["download"]
@@ -363,6 +403,167 @@ def test_a_source_backed_up_from_a_copy_made_by_hand_is_said_to_be_one_no_build_
     info.clear()
     bs.backup_sources(_pushing(tmp_path, sources=[], pins_path=str(pins_path)), api=api)
     assert _warnings(info) == [by_hand + remedy] and "are current" in info.text
+
+
+# ... and what a refresh changes ...........................................................
+
+REPLACES = (
+    "This run replaces the backup pins ({pins_path}), and what a build reads through them changes. Against the pins "
+    "that were there:"
+)
+BY_THIS_RUN = "backed up by this run (its files were collected and hashed here)"
+FROM_THE_HUB = "NOT backed up by this run (its record is the manifest's, as it was found on the Hub)"
+READ_THEM = (
+    "A build accepts a file by these pins alone: read these lines against what was meant to change before the file "
+    "is committed."
+)
+
+
+def _digest(data):
+    return f"{len(data)} bytes, sha256 {_sha256(data)[:16]}…"
+
+
+def test_a_refresh_says_what_it_changes_in_the_pins_and_which_sources_this_run_did_not_back_up(tmp_path, monkeypatch, info):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "pins.json"
+    asking = _pushing(tmp_path, update_pins=True, pins_path=str(pins_path))
+    refresh = _pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path))
+
+    # The first pins of a backup replace none: that is said, and it is no warning.
+    bs.backup_sources(asking, api=api)
+    assert (
+        f"The backup pins ({pins_path}) do not exist yet: this run writes them new, and there are no earlier pins to "
+        "hold them against."
+    ) in info.text
+    assert _warnings(info) == []
+
+    # Someone with write access to the repo, and not this command, replaces zoolake's archive and its record in
+    # the manifest, so that the two agree. The refresh every report recommends is then run, for whatever reason.
+    theirs = _zip_bytes({"z.png": b"not the publisher's image"})
+    manifest = json.loads(api.files["manifest.json"])
+    record = manifest["sources"]["zoolake"]["files"][0]
+    record["size"], record["sha256"] = len(theirs), _sha256(theirs)
+    operations = [
+        CommitOperationAdd(path_in_repo="zoolake/data.zip", path_or_fileobj=theirs),
+        CommitOperationAdd(
+            path_in_repo="manifest.json",
+            path_or_fileobj=(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n").encode("utf-8"),
+        ),
+    ]
+    api.create_commit(repo_id=REPO, repo_type="dataset", operations=operations, commit_message="tidy", token=None)
+    info.clear()
+    bs.backup_sources(refresh, api=api)
+
+    assert _warnings(info) == [
+        f"{REPLACES.format(pins_path=pins_path)}\n"
+        f"  'zoolake', {FROM_THE_HUB}:\n"
+        f"    changed:  'zoolake/data.zip': {_digest(ZOOLAKE['data.zip'])} -> {_digest(theirs)}\n"
+        f"{READ_THEM}"
+    ]
+    # Said before the write, and it is no refusal: the pins are the reader's to commit or not.
+    assert info.text.index("This run replaces the backup pins") < info.text.index("Wrote the backup pins")
+    assert source_backup.load_backup_pins(pins_path)["sources"]["zoolake"][0]["sha256"] == _sha256(theirs)
+
+    # A run that backs the sources up says so of each. zoolake's archive is the publisher's again; whoi's
+    # publisher serves an archive more and its table no longer.
+    more = _zip_bytes({"b.png": b"333"})
+    _publishers(tmp_path, monkeypatch, whoi={"2006.zip": WHOI["2006.zip"], "2007.zip": more}, zoolake=ZOOLAKE)
+    info.clear()
+    bs.backup_sources(asking, api=api)
+
+    assert _warnings(info) == [
+        f"{REPLACES.format(pins_path=pins_path)}\n"
+        f"  'whoi', {BY_THIS_RUN}:\n"
+        f"    appeared: 'whoi/2007.zip' ({_digest(more)})\n"
+        f"    vanished: 'whoi/notes.csv' ({_digest(WHOI['notes.csv'])})\n"
+        f"  'zoolake', {BY_THIS_RUN}:\n"
+        f"    changed:  'zoolake/data.zip': {_digest(theirs)} -> {_digest(ZOOLAKE['data.zip'])}\n"
+        f"{READ_THEM}"
+    ]
+
+    # Pins that change nothing for a build are written without a word of it: the same ones again, and the
+    # ones of a commit that moved the card alone.
+    info.clear()
+    bs.backup_sources(asking, api=api)
+    edit = [CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=b"A card edited on the Hub.\n")]
+    api.create_commit(repo_id=REPO, repo_type="dataset", operations=edit, commit_message="Edit the card", token=None)
+    bs.backup_sources(refresh, api=api)
+    assert source_backup.load_backup_pins(pins_path)["revision"] == api.head
+    assert _warnings(info) == [] and "do not exist yet" not in info.text
+
+
+def test_pins_that_cannot_be_read_are_replaced_with_the_warning_that_nothing_was_compared(tmp_path, monkeypatch, info):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "pins.json"
+    pins_path.write_text('{"format": 1, "sources": ', encoding="utf-8")
+    with pytest.raises(ValueError) as unreadable:
+        source_backup.load_backup_pins(pins_path)
+
+    bs.backup_sources(_pushing(tmp_path, update_pins=True, pins_path=str(pins_path)), api=api)
+
+    assert _warnings(info) == [
+        f"The backup pins ({pins_path}) cannot be read ({unreadable.value}): this run replaces them as a whole, and "
+        "what that changes for a build could not be worked out."
+    ]
+    assert source_backup.load_backup_pins(pins_path) == _pins_of(api)
+
+
+def test_what_a_refresh_changes_is_told_file_by_file_and_no_file_is_summed_up():
+    def entry(path, content, route="download", origin=None):
+        return {
+            "path": path,
+            "size": len(content),
+            "sha256": _sha256(content),
+            "origin": origin or f"{PUBLISHER}/{path}",
+            "route": route,
+        }
+
+    def pins(repo_id=REPO, revision="a" * 40, **sources):
+        return {"format": 1, "repo_id": repo_id, "revision": revision, "sources": sources}
+
+    whoi = [entry(f"whoi/{year}.zip", str(year).encode()) for year in range(2006, 2036)]
+    before = pins(whoi=whoi, zoolake=[entry("zoolake/data.zip", b"z")], syke=[entry("syke/a.zip", b"a")])
+
+    # Nothing a build reads: the same pins, the pins of a later commit, the same files listed in another order.
+    assert bs.pins_changes(before, before) == []
+    assert bs.pins_changes(before, {**before, "revision": "b" * 40}) == []
+    assert (
+        bs.pins_changes(before, pins(whoi=whoi[::-1], zoolake=before["sources"]["zoolake"], syke=before["sources"]["syke"]))
+        == []
+    )
+
+    # Every changed file is a line of its own, thirty of them as well as one: a replaced digest is not to be
+    # looked for behind «+25 more».
+    replaced = [entry(item["path"], b"other bytes") for item in whoi]
+    lines = bs.pins_changes(before, {**before, "sources": {**before["sources"], "whoi": replaced}}, collected=["whoi"])
+    assert lines[0] == f"  'whoi', {BY_THIS_RUN}:" and len(lines) == 31
+    assert lines[1] == f"    changed:  'whoi/2006.zip': {_digest(b'2006')} -> {_digest(b'other bytes')}"
+    assert [line.split("'")[1] for line in lines[1:]] == [item["path"] for item in whoi]
+
+    # A file kept under another address or route is found otherwise by a build, which looks it up by them.
+    moved = [
+        entry("zoolake/data.zip", b"z", origin=f"{PUBLISHER}/syke/a.zip"),
+        entry("zoolake/more.zip", b"m", route="manual"),
+    ]
+    after = pins("someone/their-own-backup", zoolake=moved, syke=before["sources"]["syke"], ifcb=[entry("ifcb/a.zip", b"i")])
+    assert bs.pins_changes(before, after, collected=["ifcb"]) == [
+        f"  the repo: '{REPO}' -> 'someone/their-own-backup'",
+        f"  'zoolake', {FROM_THE_HUB}:",
+        "    kept, recorded otherwise: 'zoolake/data.zip' (another origin)",
+        f"    appeared: 'zoolake/more.zip' ({_digest(b'm')})",
+        # A source that comes or goes whole replaces no file of another: one line, and its files are counted.
+        f"  'ifcb', {BY_THIS_RUN}: new in the pins, with 1 file(s).",
+        "  'whoi': no longer in the pins, with the 30 file(s) they named for it.",
+    ]
+
+    # A name is quoted as data: one that holds a line break does not start a line of this report.
+    forged = pins(
+        zoolake=[entry("zoolake/data.zip", b"other"), entry(f"zoolake/x\n  'whoi', {BY_THIS_RUN}:", b"x", route="a\nb")]
+    )
+    lines = bs.pins_changes(pins(zoolake=[entry("zoolake/data.zip", b"z")]), forged)
+    assert len(lines) == 3 and not [line for line in lines if "\n" in line]
 
 
 def test_what_a_refresh_would_stop_serving_is_judged_by_what_a_build_finds_a_file_with():
@@ -518,28 +719,54 @@ def _flip_last_byte(data):
 
 
 @pytest.mark.parametrize(
-    "path, on_the_hub, says",
+    "path, on_the_hub, staged, says",
     [
         (
             "zoolake/data.zip",
             _flip_last_byte,
+            "as uploaded",
             lambda before, after: f"sha256 {_sha256(after)} at that commit, {_sha256(before)} in the manifest",
         ),
         (
             "zoolake/data.zip",
             lambda data: data + b"and more",
+            "as uploaded",
             lambda before, after: f"{len(after)} bytes at that commit, {len(before)} in the manifest",
         ),
-        ("zoolake/data.zip", None, lambda before, after: "not in the repo at that commit"),
+        ("zoolake/data.zip", None, "as uploaded", lambda before, after: "not in the repo at that commit"),
         (
             "whoi/notes.csv",
             lambda data: data.upper(),
+            "as uploaded",
             lambda before, after: "not the bytes of the staged file the manifest describes",
         ),
+        # A plain git file is listed with its size and its git id alone. Without a staged copy of the manifest's
+        # file to compute that id from, a file of the same size would pass on its size: it is read instead.
+        (
+            "whoi/notes.csv",
+            lambda data: data.upper(),
+            "gone",
+            lambda before, after: f"sha256 {_sha256(after)} at that commit, {_sha256(before)} in the manifest",
+        ),
+        (
+            "whoi/notes.csv",
+            lambda data: data.upper(),
+            "other bytes",
+            lambda before, after: f"sha256 {_sha256(after)} at that commit, {_sha256(before)} in the manifest",
+        ),
     ],
-    ids=["other content in an archive", "another size", "the file is gone", "other content in a plain git file"],
+    ids=[
+        "other content in an archive",
+        "another size",
+        "the file is gone",
+        "other content in a plain git file",
+        "other content in a plain git file, and no staged copy",
+        "other content in a plain git file, and other bytes staged",
+    ],
 )
-def test_pins_the_commit_does_not_bear_out_are_not_written_and_the_file_is_named(tmp_path, monkeypatch, path, on_the_hub, says):
+def test_pins_the_commit_does_not_bear_out_are_not_written_and_the_file_is_named(
+    tmp_path, monkeypatch, path, on_the_hub, staged, says
+):
     _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
     api = FakeApi(tmp_path)
     bs.backup_sources(_pushing(tmp_path), api=api)
@@ -551,7 +778,15 @@ def test_pins_the_commit_does_not_bear_out_are_not_written_and_the_file_is_named
     else:
         assert after != before
         api.files[path] = after
+    # What became of the copies the run staged: freed (delete_after_upload, another machine), or replaced since.
+    if staged == "gone":
+        shutil.rmtree(tmp_path / "staging")
+    elif staged == "other bytes":
+        _publish_again(tmp_path / "staging" / path, after)
+        later = (tmp_path / "staging" / path).stat().st_mtime + 100
+        os.utime(tmp_path / "staging" / path, (later, later))
     pins_path = tmp_path / "pins.json"
+    downloads = len(api.downloads)
 
     with pytest.raises(RuntimeError) as refusal:
         bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path)), api=api)
@@ -562,6 +797,12 @@ def test_pins_the_commit_does_not_bear_out_are_not_written_and_the_file_is_named
     )
     assert not pins_path.exists()
     assert _tree_checks(api) == [(None, True, api.head)], "one listing, of the whole tree, at the commit to be pinned"
+    # Read for the check: the manifest, as on every run, and the plain git files no staged copy could vouch for,
+    # each at the commit to be pinned. An archive is never downloaded: its listing gives its sha256.
+    unvouched = sorted(WHOI) if staged == "gone" else ["notes.csv"] if staged == "other bytes" else []
+    assert sorted(api.downloads[downloads:]) == sorted(
+        [("manifest.json", api.head), *((f"whoi/{name}", api.head) for name in unvouched if not name.endswith(".zip"))]
+    )
 
     # Which is the way out: the source's own run puts the file back, and the pins are then borne out.
     bs.backup_sources(_pushing(tmp_path, update_pins=True, pins_path=str(pins_path)), api=api)
@@ -619,6 +860,263 @@ def test_a_manifest_no_pins_can_be_derived_from_is_reported_and_never_written(tm
     with pytest.raises(RuntimeError, match=r"were NOT written: no pins can be derived from this manifest \(.*whoi/second\.zip"):
         bs.backup_sources(_pushing(tmp_path, ["whoi"], update_pins=True, pins_path=str(pins_path)), api=api)
     assert not pins_path.exists() and _tree_checks(api) == []
+
+
+def test_a_file_a_stopped_run_replaced_is_not_pinned_by_the_record_the_manifest_still_holds(tmp_path, monkeypatch, info):
+    publishers = _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "pins.json"
+    asking = _pushing(tmp_path, update_pins=True, pins_path=str(pins_path))
+    bs.backup_sources(asking, api=api)
+    written = pins_path.read_bytes()
+
+    # The publisher corrects a row of its table: a plain git file, of the same size. The next run uploads it and
+    # is stopped (Ctrl-C) before it uploads the manifest, which goes on describing the file it replaced.
+    old, new = WHOI["notes.csv"], WHOI["notes.csv"].replace(b"diatom", b"ciliat")
+    assert len(new) == len(old) and new != old
+    _publish_again(publishers / "whoi" / "notes.csv", new)
+    later = (publishers / "whoi" / "notes.csv").stat().st_mtime + 100
+    os.utime(publishers / "whoi" / "notes.csv", (later, later))
+
+    def stopped(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(bs, "sync_root_files", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            bs.backup_sources(_pushing(tmp_path), api=api)
+    assert api.files["whoi/notes.csv"] == new and _sha256(old) in api.files["manifest.json"].decode()
+
+    # The command every report gives. The staged copy is the new file, so it cannot vouch for the manifest's
+    # record: the file is read at the commit, and is not the one the pins would name.
+    with pytest.raises(RuntimeError) as refusal:
+        bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path)), api=api)
+    assert str(refusal.value) == (
+        f"The backup pins ({pins_path}) were NOT written: the repo at commit {api.head} is not what the manifest "
+        f"describes: whoi/notes.csv: sha256 {_sha256(new)} at that commit, {_sha256(old)} in the manifest. Run the "
+        "backup of those sources again, then refresh the pins."
+    )
+    assert pins_path.read_bytes() == written and api.downloads[-1] == ("whoi/notes.csv", api.head)
+
+    # The way out it names: the source's own run records what it uploaded, and the pins are then borne out.
+    bs.backup_sources(asking, api=api)
+    [pinned] = [entry for entry in source_backup.load_backup_pins(pins_path)["sources"]["whoi"] if "notes" in entry["path"]]
+    assert pinned["sha256"] == _sha256(new) == _sha256(api.files["whoi/notes.csv"])
+
+
+def test_a_plain_git_file_that_cannot_be_downloaded_for_the_check_refuses_the_pins_and_quotes_no_address(
+    tmp_path, monkeypatch, info
+):
+    made_up_token = "made-up-token-of-this-test"
+
+    class CutOff(FakeApi):
+        """A Hub that lists the repo and serves its manifest, and drops the transfer of any other file."""
+
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            if filename == "manifest.json":
+                return super().hf_hub_download(repo_id, filename, repo_type=repo_type, revision=revision, token=token)
+            self.downloads.append((filename, revision, token))
+            raise requests.ConnectionError(f"Connection reset by peer while downloading {SIGNED_URL} as {token}")
+
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = CutOff(tmp_path)
+    bs.backup_sources(_pushing(tmp_path, delete_after_upload=True), api=api)
+    pins_path = tmp_path / "pins.json"
+    info.clear()
+
+    with pytest.raises(RuntimeError) as refusal:
+        bs.backup_sources(
+            _pushing(tmp_path, sources=[], update_pins=True, pins_path=str(pins_path), hf_token=made_up_token), api=api
+        )
+
+    assert str(refusal.value) == (
+        f"The backup pins ({pins_path}) were NOT written: the repo at commit {api.head} is not what the manifest "
+        "describes: whoi/notes.csv: could not be downloaded at that commit to be compared with the manifest "
+        "(ConnectionError). Run the backup of those sources again, then refresh the pins."
+    )
+    assert not pins_path.exists()
+    # Asked for at the commit to be pinned, with the run's token; and neither that token nor the signed address
+    # the transfer failed on is in what the run said or raised.
+    assert api.downloads[-1] == ("whoi/notes.csv", api.head, made_up_token)
+    said = info.text + "".join(traceback.format_exception(refusal.value))
+    assert not [secret for secret in (made_up_token, *SIGNED_URL_SECRETS) if secret in said]
+
+
+def test_a_source_that_yields_no_file_fails_and_keeps_its_folder_on_the_hub_and_its_pins(tmp_path, monkeypatch, info):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    pins_path = tmp_path / "pins.json"
+    asking = _pushing(tmp_path, update_pins=True, pins_path=str(pins_path))
+    bs.backup_sources(asking, api=api)
+    written, held, commits = pins_path.read_bytes(), dict(api.files), len(api.commits)
+
+    # An override leaves zoolake's importer without a target (`dataset_import.download_uris=[]` among
+    # import_overrides does). The dry run calls that a problem; synced, it would empty zoolake's folder on the Hub.
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake={})
+    with pytest.raises(RuntimeError, match=r"(?s)^Dry run: .*\n  - zoolake: no file to back up$"):
+        bs.backup_sources(_pushing(tmp_path, ["zoolake"], dry_run=True), api=api)
+
+    info.clear()
+    with pytest.raises(RuntimeError) as failure:
+        bs.backup_sources(asking, api=api)
+
+    assert str(failure.value) == (
+        "1 source(s) could not be backed up; the others were:\n  - zoolake: RuntimeError: no file to back up: its "
+        "importer names no file to copy under this configuration, and a source synced without one would lose every "
+        "file the Hub holds for it."
+    )
+    assert re.search(r"╰─ zoolake +FAILED", info.text) and re.search(r"╰─ whoi +unchanged on the Hub", info.text)
+    assert api.files == held and len(api.commits) == commits, "the Hub is as it was, zoolake's archive included"
+    assert pins_path.read_bytes() == written
+    assert any(
+        warning.startswith(f"The backup pins ({pins_path}) were not compared or written: 1 source(s) failed (zoolake), ")
+        for warning in _warnings(info)
+    )
+
+    # Staged only, the same source fails the same way: the manifest a later push merges into never records it empty.
+    with pytest.raises(RuntimeError, match=r"zoolake: RuntimeError: no file to back up"):
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], staging_dir=str(tmp_path / "local")), api=recording_api())
+    assert list(json.loads((tmp_path / "local" / "manifest.json").read_text(encoding="utf-8"))["sources"]) == ["whoi"]
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["a run that only reports", "a run asked to write them"])
+def test_a_pins_path_that_names_a_directory_is_refused_before_anything_is_fetched(tmp_path, monkeypatch, update):
+    monkeypatch.setattr(bs.mk, "instantiate_selected", lambda *args: pytest.fail("no importer may be built"))
+    api = recording_api()
+    directory = tmp_path / "pins"
+    directory.mkdir()
+
+    with pytest.raises(ValueError) as refusal:
+        bs.backup_sources(_pushing(tmp_path, pins_path=str(directory), update_pins=update), api=api)
+
+    assert str(refusal.value) == (
+        f"pins_path={directory} is a directory. It names the pins FILE this run compares the backup with, and the one "
+        f"update_pins=true writes: give it a file, e.g. pins_path={directory / 'raw_backup_pins.json'}."
+    )
+    assert api.mock_calls == [] and not (tmp_path / "staging").exists()
+
+
+def test_pins_that_cannot_be_opened_are_reported_or_refused_and_never_end_the_run_in_a_traceback(tmp_path, monkeypatch, info):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    # A path below a FILE: nothing can be read there, nor written. (A file this account may not read is the same
+    # to the run, and cannot be staged here: the tests run as any user, root included.)
+    (tmp_path / "notes.txt").write_text("not a directory")
+    pins_path = tmp_path / "notes.txt" / "pins.json"
+    why = f"the file cannot be read (NotADirectoryError: [Errno 20] Not a directory: '{pins_path}')."
+
+    outcomes = bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path)), api=api)
+
+    assert [outcome.split(":")[0] for outcome in outcomes.values()] == ["uploaded", "uploaded"]
+    assert _warnings(info) == [f"The backup pins ({pins_path}) could not be compared with the backup: {why}"]
+
+    with pytest.raises(RuntimeError) as refusal:
+        bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path), update_pins=True), api=api)
+    assert str(refusal.value) == f"The backup pins ({pins_path}) were NOT written: {why}"
+    assert _tree_checks(api) == []
+
+
+def _why_no_pins(tripped_on):
+    return (
+        "no pins can be derived from this manifest (the record of legacy does not list its files as this command "
+        f"records them: {tripped_on}). Correct that record in manifest.json on the Hub, or back the source up again, "
+        "which writes it anew."
+    )
+
+
+@pytest.mark.parametrize(
+    "files, tripped_on",
+    [
+        (None, "TypeError: 'NoneType' object is not iterable"),
+        ("abc", "TypeError: string indices must be integers, not 'str'"),
+        ([None], "TypeError: 'NoneType' object is not subscriptable"),
+        (5, "TypeError: 'int' object is not iterable"),
+    ],
+    ids=["null", "a string", "a list of nulls", "a number"],
+)
+def test_a_manifest_record_without_a_list_of_files_is_reported_or_refused_and_never_ends_the_run_in_a_traceback(
+    tmp_path, monkeypatch, info, files, tripped_on
+):
+    publishers = _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    bs.backup_sources(_pushing(tmp_path), api=api)
+    # A record this command never writes: left by a hand edit of the manifest on the Hub. The card takes it for a
+    # source without a file, and the run gets as far as its pins report, past a source it uploads first.
+    manifest = json.loads(api.files["manifest.json"])
+    manifest["sources"]["legacy"] = {"title": "A source of long ago", "files": files}
+    api.files["manifest.json"] = json.dumps(manifest).encode()
+    _publish_again(publishers / "zoolake" / "data.zip", _zip_bytes({"z.png": b"4444"}))
+    pins_path = tmp_path / "pins.json"
+    why = _why_no_pins(tripped_on)
+    info.clear()
+
+    outcomes = bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path)), api=api)
+
+    assert [outcome.split(":")[0] for outcome in outcomes.values()] == ["unchanged on the Hub", "uploaded"]
+    assert "| **legacy**<br>A source of long ago | 0 files, 0 Bytes |" in api.files["README.md"].decode()
+    assert json.loads(api.files["manifest.json"])["sources"]["legacy"]["files"] == files, "kept as the Hub had it"
+    assert _warnings(info) == [f"The backup pins ({pins_path}) could not be compared with the backup: {why}"]
+
+    with pytest.raises(RuntimeError) as refusal:
+        bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path), update_pins=True), api=api)
+    assert str(refusal.value) == f"The backup pins ({pins_path}) were NOT written: {why}"
+    assert not pins_path.exists() and _tree_checks(api) == []
+
+
+@pytest.mark.parametrize("files", ["abc", [None], 5], ids=["a string", "a list of nulls", "a number"])
+def test_a_source_whose_record_on_the_hub_lists_no_files_is_backed_up_again_and_its_record_written_anew(
+    tmp_path, monkeypatch, info, files
+):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    bs.backup_sources(_pushing(tmp_path), api=api)
+    written = api.files["manifest.json"]
+    manifest = json.loads(written)
+    manifest["sources"]["zoolake"]["files"] = files
+    api.files["manifest.json"] = json.dumps(manifest).encode()
+    pins_path = tmp_path / "pins.json"
+
+    # What the refusal of such a record tells its reader to do: back the source up again.
+    outcomes = bs.backup_sources(_pushing(tmp_path, pins_path=str(pins_path), update_pins=True), api=api)
+
+    assert [outcome.split(":")[0] for outcome in outcomes.values()] == ["unchanged on the Hub", "unchanged on the Hub"]
+    assert api.files["manifest.json"] == written, "the record is the one the first run wrote"
+    assert json.loads(pins_path.read_text(encoding="utf-8")) == _pins_of(api)
+
+
+@pytest.mark.parametrize(
+    "files, tripped_on",
+    [
+        (None, "TypeError: 'NoneType' object is not iterable"),
+        ("abc", "TypeError: string indices must be integers, not 'str'"),
+        ([None], "TypeError: 'NoneType' object is not subscriptable"),
+    ],
+    ids=["null", "a string", "a list of nulls"],
+)
+@pytest.mark.parametrize("update", [False, True], ids=["reported", "refused"])
+def test_the_pins_report_names_the_record_whose_files_it_cannot_read(tmp_path, info, files, tripped_on, update):
+    # The report itself, whatever stands where a record lists its files.
+    manifest = {
+        "repo_id": REPO,
+        "sources": {"whoi": {"files": []}, "legacy": {"files": files}, "older": {"files": files}},
+    }
+    manifest_bytes = json.dumps(manifest).encode()
+    pins_path = tmp_path / "pins.json"
+    cfg = _pushing(tmp_path, pins_path=str(pins_path), update_pins=update)
+    api = recording_api()
+    why = _why_no_pins(tripped_on).replace("the record of legacy does", "the record of legacy, older does")
+
+    def report():
+        bs.refresh_pins(api, cfg, manifest, manifest_bytes, revision="c" * 40, failures={}, token=None)
+
+    if update:
+        with pytest.raises(RuntimeError) as refusal:
+            report()
+        assert str(refusal.value) == f"The backup pins ({pins_path}) were NOT written: {why}"
+    else:
+        report()
+        assert _warnings(info) == [f"The backup pins ({pins_path}) could not be compared with the backup: {why}"]
+    assert api.mock_calls == [] and not pins_path.exists()
 
 
 # ... the packaged file ...................................................................
@@ -686,6 +1184,39 @@ def test_the_pins_every_build_reads_do_not_lose_a_source(tmp_path, monkeypatch, 
     bs.backup_sources(_pushing(tmp_path, **fresh), api=again)
     assert packaged.read_text(encoding="utf-8") == source_backup.render_backup_pins(_pins_of(again))
     assert list(source_backup.load_backup_pins()["sources"]) == ["whoi", "zoolake"]
+
+
+def test_the_pins_every_build_reads_do_not_keep_a_source_without_its_files(tmp_path, monkeypatch, packaged):
+    _publishers(tmp_path, monkeypatch, whoi=WHOI, zoolake=ZOOLAKE)
+    api = FakeApi(tmp_path)
+    bs.backup_sources(_pushing(tmp_path, update_pins=True), api=api)
+    before = packaged.read_bytes()
+
+    # The manifest comes to record zoolake without a file. This command no longer writes such a record (a
+    # source that yields no file fails); an earlier version of it did, and a hand edit can.
+    manifest = json.loads(api.files["manifest.json"])
+    manifest["sources"]["zoolake"]["files"] = []
+    emptied = (json.dumps(manifest, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    edit = [CommitOperationAdd(path_in_repo="manifest.json", path_or_fileobj=emptied)]
+    api.create_commit(repo_id=REPO, repo_type="dataset", operations=edit, commit_message="Empty zoolake", token=None)
+
+    with pytest.raises(RuntimeError) as refusal:
+        bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True), api=api)
+
+    assert str(refusal.value) == (
+        f"The backup pins ({packaged}) were NOT written: they are the pins every build reads, and the manifest no "
+        "longer records a file for 1 source(s) they describe (zoolake): a default build of those would download "
+        "everything from the publishers, and raw_files_from=backup_only would refuse them. Give pins_path to write "
+        "these pins to a file of their own."
+    )
+    assert packaged.read_bytes() == before
+
+    # A file named explicitly is the caller's own: it takes the pins as the manifest gives them.
+    elsewhere = tmp_path / "emptied.json"
+    elsewhere.write_bytes(before)
+    bs.backup_sources(_pushing(tmp_path, sources=[], update_pins=True, pins_path=str(elsewhere)), api=api)
+    assert source_backup.load_backup_pins(elsewhere)["sources"]["zoolake"] == []
+    assert packaged.read_bytes() == before
 
 
 # --- (d) The packaged file and a run that did not ask -------------------------------------

@@ -373,7 +373,8 @@ class FakeApi:
         files = self._at(revision)
         if filename not in files:
             raise self._not_found(filename, revision)
-        path = self.tmp_path / f"downloaded-{filename}"
+        path = self.tmp_path / "downloaded" / revision / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(files[filename])
         return str(path)
 
@@ -1135,6 +1136,8 @@ def test_redownload_takes_every_vignette_from_the_vault_and_none_from_the_imagef
     built.parent.mkdir(parents=True)
     # What a build on the default route leaves there: the backup's copy, not EcoTaxa's.
     built.write_bytes(b"vignette one, as the backup has it")
+    # Beside the manifests it was laid out from, which come back the same here: the imagefolder stays (see below).
+    importer.ensure_sidecars()
     served = {
         ecotaxa_client.vault_url("0001/1.jpg"): b"vignette one, as EcoTaxa serves it",
         ecotaxa_client.vault_url("0001/2.png"): b"vignette two",
@@ -1156,6 +1159,105 @@ def test_redownload_takes_every_vignette_from_the_vault_and_none_from_the_imagef
     other = tmp_path / "other-staging"
     bs.collect_ecotaxa_source(importer, other, shard_max_bytes=10**9)
     assert requested == [ecotaxa_client.vault_url("0001/2.png")]
+
+
+MANIFEST_HEADER = "objid\tclassif_id\timg_file_name\n"
+
+
+@pytest.mark.parametrize(
+    "on_disk, served, vignette, redownload, replaced",
+    [
+        (["a", "b"], ["a", "b"], True, True, None),
+        (["a", "b"], ["a", "B"], True, True, "102"),
+        (["a", None], ["a", "b"], True, True, "102"),
+        (["a", "b"], ["A", "B"], True, True, "101, 102"),
+        (["a", "b"], ["A", RuntimeError("EcoTaxa does not answer")], True, True, "101"),
+        (["a", "b"], ["A", "b"], False, True, None),
+        (["a", "b"], ["A", "b"], True, False, None),
+    ],
+    ids=[
+        "the same manifests",
+        "another manifest for one project",
+        "a manifest that was not on disk",
+        "another manifest for both",
+        "the paging stopped after one was replaced",
+        "no vignette in the imagefolder",
+        "not asked to download again",
+    ],
+)
+def test_redownload_removes_the_builds_imagefolder_exactly_when_a_manifest_it_was_laid_out_from_was_replaced(
+    tmp_path, monkeypatch, caplog, on_disk, served, vignette, redownload, replaced
+):
+    """The manifests are the build's own, beside its imagefolder: one replaced under the other is the next build's labels."""
+    caplog.set_level(logging.INFO, logger=bs.__name__)
+    rows = [{"objid": 1, "classif_id": 99, "img_file_name": "0001/1.jpg"}]
+    importer = FakeTara(tmp_path, rows, class_map={10: "Copepoda"}, projects=(101, 102))
+    paths = manifest_paths(importer.manifests_dir, importer.projects)
+    importer.manifests_dir.mkdir(parents=True)
+    for path, rows_on_disk in zip(paths, on_disk):
+        if rows_on_disk is not None:
+            path.write_text(MANIFEST_HEADER + rows_on_disk, encoding="utf-8")
+    # A class directory alone is what a build interrupted before its first vignette leaves: nothing was laid out yet.
+    built = importer.imagefolder_dir / "Copepoda"
+    built.mkdir(parents=True)
+    if vignette:
+        (built / "7.jpg").write_bytes(b"a vignette the build placed")
+
+    def page_again():
+        # What the importer does under refresh=redownload: every manifest is written anew, in project order.
+        for path, answer in zip(paths, served):
+            if isinstance(answer, Exception):
+                raise answer
+            path.write_text(MANIFEST_HEADER + answer, encoding="utf-8")
+        return {}
+
+    importer.ensure_sidecars = page_again
+    fake_vault(monkeypatch, {ecotaxa_client.vault_url("0001/1.jpg"): b"vignette one"})
+    stopped = any(isinstance(answer, Exception) for answer in served)
+
+    if stopped:
+        with pytest.raises(RuntimeError, match="EcoTaxa does not answer"):
+            bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=redownload)
+    else:
+        bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=redownload)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    if replaced is None:
+        assert built.is_dir() and (built / "7.jpg").exists() == vignette
+        assert warnings == []
+    else:
+        assert not importer.imagefolder_dir.exists()
+        assert warnings == [
+            f"«tara_pacific_test»: refresh=redownload paged the manifest(s) of EcoTaxa project(s) {replaced} again, and "
+            f"what EcoTaxa serves now is not what this run found in «{importer.manifests_dir}». The imagefolder "
+            f"«{importer.imagefolder_dir}» was laid out from what was there, so it was removed: the next build would "
+            "have reused it, with its objects under the class directories of a manifest that is gone. That build now "
+            "lays the imagefolder out again, from the manifests on disk."
+        ]
+
+
+def test_an_imagefolder_that_cannot_be_removed_fails_the_source_and_says_to_remove_it_by_hand(tmp_path, monkeypatch):
+    # Run again, the command would find the new manifest on disk and nothing to tell it the imagefolder is older.
+    importer = FakeTara(tmp_path, [], class_map={10: "Copepoda"})
+    built = importer.imagefolder_dir / "Copepoda" / "7.jpg"
+    built.parent.mkdir(parents=True)
+    built.write_bytes(b"a vignette the build placed")
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(bs.shutil, "rmtree", refuse)
+
+    with pytest.raises(RuntimeError) as failure:
+        bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=True)
+
+    assert str(failure.value) == (
+        f"refresh=redownload replaced the manifest(s) of EcoTaxa project(s) 101 in «{importer.manifests_dir}», and the "
+        f"imagefolder «{importer.imagefolder_dir}», laid out from what was there before, could not be removed "
+        f"(PermissionError: [Errno 13] Permission denied: '{importer.imagefolder_dir}'). Remove it by hand before the "
+        "next build, which would otherwise reuse it."
+    )
+    assert built.exists()
 
 
 @pytest.mark.parametrize(
@@ -1327,7 +1429,8 @@ def test_a_gated_repo_is_reported_as_serving_the_builds_it_admits(tmp_path, capl
     [record] = caplog.records
     message = record.getMessage()
     assert record.levelno == logging.WARNING and message.startswith("o/r is gated (manual)")
-    assert "raw_files_from" in message and "granted access" in message and "falls back to the publishers" in message
+    assert "raw_files_from" in message and "granted access" in message
+    assert message.endswith("any other build falls back to the publishers, or stops under raw_files_from=backup_only.")
     # A gated repo is not called useless to a build: builds read it, authenticated.
     assert "archive mirror" not in message and "anonymously" not in message
 
@@ -1413,6 +1516,55 @@ def test_a_run_that_cannot_read_the_manifest_stops_before_it_replaces_it(tmp_pat
     with pytest.raises(LocalEntryNotFoundError):
         bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], sources=["zoolake"], push_to_hub=True), api=api)
     assert api.commits == [] and api.files == {"manifest.json": b'{"sources": {"whoi": {"files": []}}}'}
+
+
+@pytest.mark.parametrize(
+    "held, problem",
+    [
+        (b'{"sources": {"whoi": {"files": [', "it is not valid JSON (Expecting value: line 1 column 33 (char 32))"),
+        (b"[]", "it is valid JSON but not an object"),
+        (
+            b"\xff\xfe{\x00}\x00",
+            "it is not valid JSON ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte)",
+        ),
+    ],
+    ids=["cut short", "not an object", "not UTF-8"],
+)
+def test_a_manifest_that_is_there_and_cannot_be_parsed_stops_the_run_before_it_replaces_it(
+    tmp_path, monkeypatch, held, problem
+):
+    # Taken for "no manifest yet", it would be merged into as an empty one: the run over zoolake would
+    # upload a manifest and a card that hold zoolake alone, and whoi's record would be gone.
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    api = FakeApi(tmp_path, exists=True)
+    api.files["manifest.json"] = held
+
+    with pytest.raises(RuntimeError) as failure:
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], sources=["zoolake"], push_to_hub=True), api=api)
+
+    read_from = tmp_path / "downloaded" / api.head / "manifest.json"
+    assert str(failure.value) == (
+        f"The manifest of mofomo/raw-plankton-datasets at commit {api.head} cannot be used: {problem}. It was read from "
+        f"{read_from}. A run merges its sources into that manifest and uploads the result, so with this one the card "
+        "and the manifest would lose every other source: nothing was uploaded. Restore manifest.json on the Hub from "
+        "the repo's history, or delete that local copy if it alone is damaged, and run again."
+    )
+    assert api.commits == [] and api.files == {"manifest.json": held}
+
+
+def test_a_manifest_copy_that_cannot_be_opened_is_not_an_empty_manifest(tmp_path):
+    class Unreadable(FakeApi):
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            # What the client hands back from its cache without asking the Hub: a path, whatever became of the file.
+            return str(self.tmp_path / "cache" / "gone" / filename)
+
+    api = Unreadable(tmp_path, exists=True)
+    api.files["manifest.json"] = b'{"sources": {"whoi": {"files": []}}}'
+    with pytest.raises(FileNotFoundError):
+        bs.read_remote_manifest(api, "o/r", token=None)
 
 
 # --- (f) Manifest and card ----------------------------------------------------------------

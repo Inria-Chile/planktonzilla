@@ -670,9 +670,12 @@ def round_trip(tmp_path, monkeypatch):
     )
 
 
-def _second_backup(trip, monkeypatch, name, *overrides):
-    """The tool again, over the data directory of the build; returns ``(its outcome, its staging, its pins, EcoTaxa)``."""
-    ecotaxa = FakeEcoTaxa(vault=VAULT, projects={trip.project: trip.rows}).install(monkeypatch)
+def _second_backup(trip, monkeypatch, name, *overrides, rows=None):
+    """The tool again, over the data directory of the build; returns ``(its outcome, its staging, its pins, EcoTaxa)``.
+
+    EcoTaxa answers with ``rows`` for the project; None is the rows the first backup was made from.
+    """
+    ecotaxa = FakeEcoTaxa(vault=VAULT, projects={trip.project: trip.rows if rows is None else rows}).install(monkeypatch)
     staging, pins_path = trip.tmp_path / name / "staging", trip.tmp_path / name / "pins.json"
     cfg = _tool_cfg(trip.tmp_path / "build", staging, pins_path, *overrides)
     outcomes = bs.backup_sources(cfg, api=trip.api)
@@ -712,3 +715,98 @@ def test_told_to_download_again_the_tool_goes_back_to_ecotaxa_for_everything(rou
     assert len(ecotaxa.posts) == 1 and ecotaxa.vault_requests == sorted(VAULT)
     assert outcome.startswith("unchanged on the Hub: 3 file(s), ")
     _same_backup(round_trip, staging, pins_path)
+
+
+def _imagefolder(trip) -> Path:
+    """The imagefolder the first build laid out, in its data directory."""
+    [imagefolder] = (trip.tmp_path / "build" / "data").glob("*_imagefolder")
+    return imagefolder
+
+
+def _warnings(caplog) -> list:
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+
+
+def _plain_build(trip, monkeypatch, pins_path, hub):
+    """A plain build over the data directory of the first one, with the pins at ``pins_path``; returns its importer.
+
+    Decided as ``import_and_redefine_source`` decides it: the manifests first, then the
+    imagefolder, laid out only when the importer does not judge the one on disk complete.
+    """
+    hub.install(monkeypatch)
+    FakeEcoTaxa().install(monkeypatch)
+    build = _run_cfg(
+        trip.tmp_path / "build",
+        f"sources=[{SOURCE}]",
+        f'import_overrides=["dataset_import.backup_pins={pins_path}","dataset_import.show_progress=False"]',
+    )
+    [(_, importer)] = mk.instantiate_selected(mk.select_sources(build), build)
+    importer.ensure_sidecars()
+    if not importer.imagefolder_is_complete():
+        importer._download_and_extract()
+        importer._prepare_imagefolder()
+    return importer
+
+
+@pytest.mark.parametrize("next_build_reads", ["the refreshed pins", "the pins of the first backup"])
+def test_a_redownload_that_brings_another_manifest_removes_the_imagefolder_laid_out_from_the_old_one(
+    round_trip, monkeypatch, caplog, next_build_reads
+):
+    caplog.set_level(logging.INFO)
+    trip = round_trip
+    imagefolder = _imagefolder(trip)
+    laid_out = tree(imagefolder)
+    assert len(laid_out) == 3
+    # Since the first backup EcoTaxa gave object 1 the taxon of object 2: the same vignettes, another manifest.
+    rows = [dict(row) for row in trip.rows]
+    rows[0].update(classif_id=rows[1]["classif_id"], display_name=rows[1]["display_name"])
+
+    outcome, _, pins_path, _ = _second_backup(trip, monkeypatch, "forced", "refresh=redownload", rows=rows)
+
+    # The manifest in the build's data directory is the new one, and the imagefolder laid out from the old one is gone.
+    assert outcome.startswith("uploaded: 3 file(s), ")
+    assert not imagefolder.exists()
+    assert _warnings(caplog) == [
+        f"«{SOURCE}»: refresh=redownload paged the manifest(s) of EcoTaxa project(s) {trip.project} again, and what "
+        f"EcoTaxa serves now is not what this run found in «{imagefolder.parent / 'tara_pacific_manifests'}». The "
+        f"imagefolder «{imagefolder}» was laid out from what was there, so it was removed: the next build would have "
+        "reused it, with its objects under the class directories of a manifest that is gone. That build now lays the "
+        "imagefolder out again, from the manifests on disk."
+    ]
+
+    # The next plain build, whichever pins it reads: every object under the class its manifest on disk gives it.
+    if next_build_reads == "the refreshed pins":
+        pins = source_backup.load_backup_pins(pins_path)
+        hub = FakeHub(repo_id=pins["repo_id"], revision=pins["revision"])
+        for entry in pins["sources"][SOURCE]:
+            hub.add(entry["path"], trip.api.files[entry["path"]], origin=entry["origin"], route=entry["route"])
+    else:
+        pins_path, hub = trip.pins_path, trip.hub
+    importer = _plain_build(trip, monkeypatch, pins_path, hub)
+
+    named = {
+        f"{row['objid']}.jpg": importer.class_map[row["classif_id"]]
+        for row in importer.load_manifest()
+        if row["classif_id"] in importer.class_map
+    }
+    held = {Path(path).name: Path(path).parent.name for path in tree(importer.imagefolder_dir)}
+    assert held == named and sorted(held) == ["1.jpg", "2.jpg", "3.jpg"]
+    # With the refreshed pins object 1 moved to its new class; with the old ones the build went back to the old manifest.
+    moved = next_build_reads == "the refreshed pins"
+    assert (held["1.jpg"] == held["2.jpg"]) == moved and (held["1.jpg"] == held["3.jpg"]) != moved
+
+
+def test_a_redownload_that_brings_the_same_manifests_leaves_the_imagefolder_in_place_and_says_nothing(
+    round_trip, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    imagefolder = _imagefolder(round_trip)
+    laid_out = tree(imagefolder)
+    assert len(laid_out) == 3
+
+    _, _, _, ecotaxa = _second_backup(round_trip, monkeypatch, "forced", "refresh=redownload")
+
+    assert len(ecotaxa.posts) == 1, "the manifest was paged again"
+    assert tree(imagefolder) == laid_out
+    assert not [message for message in caplog.messages if "imagefolder" in message and "emov" in message]
+    assert _warnings(caplog) == []

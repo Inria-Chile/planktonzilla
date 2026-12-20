@@ -23,7 +23,10 @@
 # Use the same data_dir as the build: files a build downloaded from their publisher
 # (raw_files_from=origin, or the files the backup could not serve) are then hard-linked
 # into staging_dir instead of being downloaded again. The copies a build took from this
-# backup are kept apart and never reused here, so their publishers are asked again.
+# backup are kept apart and never reused here, so their publishers are asked again. The
+# Tara Pacific sources are the exception: the manifests in data_dir and the vignettes of
+# the build's imagefolder are reused wherever the build took them from, and only
+# refresh=redownload copies such a source from EcoTaxa itself again (see `refresh`).
 defaults:
   - generate_planktonzilla
   - _self_
@@ -44,8 +47,9 @@ push_to_hub: true
 # Visibility given to the repo when this run creates it. An existing repo's visibility is
 # never changed, only reported. A build reads the backup authenticated (raw_files_from),
 # so a private or gated repo serves it as well, to the accounts it admits; any other
-# build falls back to the publishers. Gating is a setting of the repo on the Hub, not of
-# this run: mofomo/raw-plankton-datasets is public and gated.
+# build falls back to the publishers, or stops under raw_files_from=backup_only. Gating
+# is a setting of the repo on the Hub, not of this run: mofomo/raw-plankton-datasets is
+# public and gated.
 push_as_private: false
 
 # ============================================================== the sources ===
@@ -58,10 +62,17 @@ sources: all
 exclude: []
 
 # Passed to every importer as for the build. `redownload` makes this run fetch every file
-# again instead of reusing the copies already on disk. For a Tara Pacific source that
-# includes the vignettes of the build's imagefolder, which after a build on the default
-# route are this backup's own copies: `redownload` is how such a source is copied from
-# EcoTaxa itself again.
+# again instead of reusing the copies already on disk; only the Tara Pacific vignettes an
+# earlier run of this command left in staging_dir, which that run copied from EcoTaxa's
+# vault, are kept. For a Tara Pacific source the files fetched again include the vignettes
+# of the build's imagefolder, which after a build on the default route are this backup's
+# own copies: `redownload` is how such a source is copied from EcoTaxa itself again.
+#
+# `redownload` also pages a Tara Pacific source's manifests again, into the build's own
+# data_dir. When one comes back other than it was (EcoTaxa reclassified, added or dropped
+# an object), the imagefolder the build laid out from the old one is REMOVED, with a
+# warning: a build reuses an imagefolder on a count of its vignettes, and would go on
+# labelling them by a manifest that is gone. The next build lays it out again.
 refresh: reuse
 import_overrides: []
 
@@ -107,19 +118,27 @@ commit_max_bytes: 10000000000
 #
 # update_pins=true also WRITES them: derived from the manifest the run uploaded and the
 # commit that followed, once every file they name has been checked against the repo's
-# tree at that commit. Refused with dry_run=true or push_to_hub=false (there is no commit
-# to pin), and nothing is written after a run in which a source failed. Commit the
-# rewritten file: builds read it from the package.
+# tree at that commit (a small file the tree lists without a sha256 is downloaded for it,
+# unless the staged copy vouches for it). Refused with dry_run=true or push_to_hub=false
+# (there is no commit to pin), and nothing is written after a run in which a source
+# failed. Before the write the log says, at WARNING and file by file, what the new pins
+# change for a build, and which of those sources this run did NOT back up itself: their
+# records are the Hub's word alone. Read it, then commit the rewritten file: builds read
+# it from the package.
 #
 #   pz_backup_sources 'sources=[]' update_pins=true   # copy nothing, pin what the Hub holds
+#
+# That command works on the repo_id above: for a backup kept in another repo, name the
+# repo in it too (the log of a run on such a repo prints the command with it).
 update_pins: false
 
 # The pins file the run compares with, and the one update_pins writes. null -> the one
 # shipped with the package (planktonzilla/dataset_import/raw_backup_pins.json), which
 # every default build reads: writing it is refused when the pins would name another
-# repo_id, or no longer hold a source it describes. A path names a pins file of your own,
-# e.g. for a backup kept in another repo (a build selects it with
-# dataset_import.backup_pins), and lifts both refusals.
+# repo_id, no longer hold a source it describes, or hold one without any of its files. A
+# path names a pins file of your own, e.g. for a backup kept in another repo (a build
+# selects it with dataset_import.backup_pins), and lifts these refusals. It must name a
+# file: a directory is refused before the run starts.
 pins_path: null
 
 # =================================================================== notes ===

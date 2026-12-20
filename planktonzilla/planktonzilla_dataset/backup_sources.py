@@ -28,7 +28,8 @@ commit, and each file's size and sha256. That is why this command reads the PUBL
 and nothing else, whatever the configuration says: its importers are always built with
 ``raw_files_from=origin``, because a backup copied from itself would only confirm what it
 already holds. After a run that pushed without a failure the log says whether those pins
-still describe the repo, and ``update_pins=true`` rewrites them from the manifest::
+still describe the repo, and ``update_pins=true`` rewrites them from the manifest, once
+it has said, file by file, what the new pins change for a build::
 
     pz_backup_sources 'sources=[]' update_pins=true   # copy nothing, pin what the Hub holds
 
@@ -55,7 +56,10 @@ as the importer's ``ecotaxa_max_missing_images`` allows, 0 by default) is named 
 ``missing-vignettes.txt``. Manifests and vignettes a build left in ``data_dir`` are
 reused, and after a build on the default route those are this backup's own bytes: packing
 them again gives the same shards, and nothing is uploaded. ``refresh=redownload`` is how
-such a source is copied from EcoTaxa itself again.
+such a source is copied from EcoTaxa itself again. It pages the manifests again, into the
+build's own ``data_dir``: when one comes back other than it was, the imagefolder the build
+laid out from the old one is removed, with a warning, and the next build lays it out again
+from the manifests then on disk.
 
 Uploads are one commit per source (several for a large one), and a file the Hub already
 holds with the same content is not uploaded again, so a second run uploads only the files
@@ -787,6 +791,54 @@ def manifest_origin(project_id) -> str:
     return f"{ecotaxa_client.API_BASE}/object_set/{project_id}/query"
 
 
+def _manifest_digests(importer) -> dict:
+    """``{project id: sha256 of its manifest on disk}`` of a Tara Pacific source, None for a manifest that is absent."""
+    paths = manifest_paths(importer.manifests_dir, importer.projects)
+    return {project_id: file_sha256(path) if path.is_file() else None for project_id, path in zip(importer.projects, paths)}
+
+
+def _remove_imagefolder_of_replaced_manifests(importer, before: dict) -> None:
+    """Remove the build's imagefolder when the manifests on disk are no longer those of ``before``.
+
+    The manifests live in the BUILD's ``data_dir``, beside the imagefolder that was laid
+    out from them, and a build reuses that imagefolder on a count of its vignettes
+    alone. A manifest paged again under ``refresh=redownload`` may give an object
+    another class directory, or drop it: under the old imagefolder the next build would
+    label that object by a manifest that is gone, and say nothing. So the two change
+    together, by the rule ``pz_planktonzilla refresh=redownload`` applies itself: the
+    imagefolder goes, and the next build lays it out again from the manifests on disk.
+    Nothing is lost to this command, which under that setting takes no vignette from it.
+
+    An imagefolder that holds no vignette was laid out from nothing and is left alone,
+    as is one whose manifests came back byte for byte.
+
+    Raises:
+        RuntimeError: When the imagefolder cannot be removed, naming it and the remedy:
+            a re-run would find the new manifests on disk and nothing left to compare.
+    """
+    after = _manifest_digests(importer)
+    replaced = [project_id for project_id in after if after[project_id] != before[project_id]]
+    imagefolder = Path(importer.imagefolder_dir)
+    if not replaced or not (imagefolder.is_dir() and any(imagefolder.rglob(f"*{tara_pacific_layout.IMAGE_SUFFIX}"))):
+        return
+    projects = ", ".join(str(project_id) for project_id in replaced)
+    try:
+        shutil.rmtree(imagefolder)
+    except OSError as e:
+        raise RuntimeError(
+            f"refresh=redownload replaced the manifest(s) of EcoTaxa project(s) {projects} in «{importer.manifests_dir}», "
+            f"and the imagefolder «{imagefolder}», laid out from what was there before, could not be removed "
+            f"({type(e).__name__}: {e}). Remove it by hand before the next build, which would otherwise reuse it."
+        ) from e
+    logger.warning(
+        f"«{importer.SOURCE_NAME}»: refresh=redownload paged the manifest(s) of EcoTaxa project(s) {projects} again, and "
+        f"what EcoTaxa serves now is not what this run found in «{importer.manifests_dir}». The imagefolder "
+        f"«{imagefolder}» was laid out from what was there, so it was removed: the next build would have reused it, with "
+        "its objects under the class directories of a manifest that is gone. That build now lays the imagefolder out "
+        "again, from the manifests on disk."
+    )
+
+
 def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int, redownload: bool = False) -> list[BackupFile]:
     """A Tara Pacific source: its EcoTaxa manifests, and every vignette they name, in shards.
 
@@ -804,9 +856,18 @@ def collect_ecotaxa_source(importer, staging: Path, *, shard_max_bytes: int, red
     which is harmless (packed again they give the same shards) but is not a copy from
     EcoTaxa. ``redownload`` takes no vignette from the imagefolder: every one the manifests
     name is fetched from the vault, unless an earlier run of this command already left
-    it in ``staging``. The importer re-pages the manifests under the same setting.
+    it in ``staging``. The importer re-pages the manifests under the same setting, into
+    the build's own ``data_dir``; when a manifest it brings is not the one that was
+    there, the imagefolder laid out from the old one is removed, with a warning, for
+    the next build to lay out again (:func:`_remove_imagefolder_of_replaced_manifests`).
     """
-    importer.ensure_sidecars()
+    before = _manifest_digests(importer) if redownload else None
+    try:
+        importer.ensure_sidecars()
+    finally:
+        # Also when the importer stopped at a later project: the manifests it had replaced by then are on disk.
+        if redownload:
+            _remove_imagefolder_of_replaced_manifests(importer, before)
     files = []
     for project_id, path in zip(importer.projects, manifest_paths(importer.manifests_dir, importer.projects)):
         staged = stage_file(path, staging)
@@ -1056,7 +1117,8 @@ def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
     An existing repo's visibility is never changed here. A build reads the backup
     authenticated (``raw_files_from``), so a gated or private repo serves it all the
     same, but only to the accounts it admits: both are reported, since everyone else's
-    build downloads from the publishers instead.
+    build downloads from the publishers instead, or stops when it was told to read the
+    backup alone (``raw_files_from=backup_only``).
     """
     api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
     info = api.repo_info(repo_id, repo_type="dataset", token=token)
@@ -1067,7 +1129,8 @@ def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
     if getattr(info, "gated", False):
         logger.warning(
             f"{repo_id} is gated ({info.gated}): it serves a build (raw_files_from) only for an account that was "
-            "granted access, through its token; any other build falls back to the publishers."
+            "granted access, through its token; any other build falls back to the publishers, or stops under "
+            "raw_files_from=backup_only."
         )
 
 
@@ -1087,6 +1150,15 @@ def read_remote_manifest(api, repo_id: str, *, token) -> dict:
       holds its own sources only. Whatever is not the Hub's own "no such file" (or "no
       such repo", before the first run creates it) propagates: so does a gated repo's
       refusal, which the client raises as a kind of "no such repo".
+
+    For the same reason a manifest that IS there is never read as an empty one. The
+    local manifest of a staging-only run may be read leniently (:func:`_read_json`):
+    this one may not.
+
+    Raises:
+        OSError: If the copy the client returned cannot be opened.
+        RuntimeError: If it is not valid JSON, or not a JSON object; the message names
+            the repo, the commit and the copy that was read.
     """
     try:
         head = api.repo_info(repo_id, repo_type="dataset", token=token).sha
@@ -1098,7 +1170,21 @@ def read_remote_manifest(api, repo_id: str, *, token) -> dict:
         path = api.hf_hub_download(repo_id, MANIFEST_NAME, repo_type="dataset", revision=head, token=token)
     except RemoteEntryNotFoundError:
         return {}
-    return _read_json(Path(path))
+    problem = cause = None
+    try:
+        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    except ValueError as e:  # bytes that are not UTF-8 text, or text that is not JSON
+        problem, cause = f"it is not valid JSON ({e})", e
+    else:
+        if isinstance(manifest, dict):
+            return manifest
+        problem = "it is valid JSON but not an object"
+    raise RuntimeError(
+        f"The manifest of {repo_id} at commit {head} cannot be used: {problem}. It was read from {path}. A run merges "
+        "its sources into that manifest and uploads the result, so with this one the card and the manifest would lose "
+        f"every other source: nothing was uploaded. Restore {MANIFEST_NAME} on the Hub from the repo's history, or "
+        "delete that local copy if it alone is damaged, and run again."
+    ) from cause
 
 
 # --- Manifest and card ---------------------------------------------------------------
@@ -1158,10 +1244,22 @@ def _cell(text) -> str:
     return " ".join(str(text or "").split()).replace("|", "\\|")
 
 
+def _recorded_files(record: dict) -> list:
+    """The file entries of a manifest record, read as this command writes them: a list of objects.
+
+    A hand edit of the manifest on the Hub can leave anything there (null, a string, a
+    number, a list of nulls). The card and the comparison with this run's files read
+    such a record as one without a file, so the run, whose uploads are done by then,
+    goes on to its pins report, which names the record and says how to correct it.
+    """
+    files = record.get("files")
+    return [item for item in files if isinstance(item, dict)] if isinstance(files, list) else []
+
+
 def provenance_text(record: dict) -> str:
     """One sentence on where a source's files came from, from their routes."""
     by_route = {}
-    for item in record.get("files") or []:
+    for item in _recorded_files(record):
         by_route.setdefault(item.get("route"), []).append(item)
     parts = []
     downloads = sorted({item.get("origin") for item in by_route.get("download", []) if item.get("origin")})
@@ -1245,7 +1343,7 @@ def render_card(manifest: dict, *, repo_id: str, order=(), notes=None) -> str:
     ]
     for name in names:
         record = sources[name]
-        files = record.get("files") or []
+        files = _recorded_files(record)
         total = sum(int(item.get("size") or 0) for item in files)
         dataset = f"**{_cell(name)}**" + (f"<br>{_cell(record.get('title'))}" if record.get("title") else "")
         count = f"{len(files)} file{'s' if len(files) != 1 else ''}, {naturalsize(total)}"
@@ -1258,7 +1356,7 @@ def render_card(manifest: dict, *, repo_id: str, order=(), notes=None) -> str:
 
     lines += ["", "## Files", "", "| File | Bytes | sha256 | Origin |", "| --- | ---: | --- | --- |"]
     for name in names:
-        for item in sources[name].get("files") or []:
+        for item in _recorded_files(sources[name]):
             path = item.get("path") or ""
             link = f"https://huggingface.co/datasets/{repo_id}/blob/main/{quote(path)}"
             lines.append(
@@ -1394,14 +1492,19 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
 
 # Quoted: zsh, the default shell on macOS, reads bare brackets as a pattern and refuses the line.
 REFRESH_PINS_COMMAND = "pz_backup_sources 'sources=[]' update_pins=true"
+# The ``repo_id`` of configs/backup_sources.yaml, which is the repo that command works on as it stands. A run on
+# another repo is told to name it: pasted without it, the command would derive the default repo's pins.
+DEFAULT_REPO_ID = "mofomo/raw-plankton-datasets"
 
 
 def refuse_unusable_settings(cfg) -> None:
     """Reject, before anything is composed or fetched, the settings this command cannot honour.
 
     Raises:
-        ValueError: For a ``raw_files_from`` other than ``origin``, and for
-            ``update_pins`` on a run that makes no commit to pin.
+        ValueError: For a ``raw_files_from`` other than ``origin``, for
+            ``update_pins`` on a run that makes no commit to pin, and for a
+            ``pins_path`` that names a directory (found out otherwise at the end of
+            the run, after every upload).
     """
     route = cfg.get("raw_files_from")
     if route not in (None, "origin"):
@@ -1418,6 +1521,12 @@ def refuse_unusable_settings(cfg) -> None:
         raise ValueError(
             "update_pins=true cannot go with push_to_hub=false: the pins name a commit of the Hub repo, and a run that "
             "only stages files makes none."
+        )
+    pins_path = cfg.get("pins_path")
+    if pins_path and Path(pins_path).is_dir():
+        raise ValueError(
+            f"pins_path={pins_path} is a directory. It names the pins FILE this run compares the backup with, and the "
+            f"one update_pins=true writes: give it a file, e.g. pins_path={Path(pins_path) / 'raw_backup_pins.json'}."
         )
 
 
@@ -1449,6 +1558,66 @@ def pins_differences(committed: dict, derived: dict) -> list[str]:
     return differences
 
 
+def pins_changes(committed: dict, derived: dict, *, collected=()) -> list[str]:
+    """What writing ``derived`` over ``committed`` changes in what a build reads, as lines to log; empty when nothing.
+
+    The pins are all a build trusts a file by, and a refresh takes them from whatever
+    the Hub holds: a file somebody replaced there, with its record in the manifest, is
+    pinned like any other. So every file of a source both pins describe is told on a
+    line of its own, and none is summed up, since one replaced digest among many is
+    exactly what a reader has to be able to see: the files whose size or sha256
+    changed, those that appeared, those that vanished, and those kept under another
+    address or route, which is what a build looks a file up by. A source that comes or
+    goes whole replaces no file of another, and is one line.
+
+    Each source says whether this run backed it up itself (``collected``: its files
+    were collected and hashed on this machine) or took its record as the manifest on
+    the Hub held it, which is then all there is to vouch for it. Names are written as
+    data (``repr``): they come from that manifest, and one holding a line break must
+    not start a line here. The revision is left out, as in :func:`pins_differences`.
+    """
+    lines = []
+    if committed["repo_id"] != derived["repo_id"]:
+        lines.append(f"  the repo: {committed['repo_id']!r} -> {derived['repo_id']!r}")
+    before, after = committed["sources"], derived["sources"]
+    for name, entries in after.items():
+        how = (
+            "backed up by this run (its files were collected and hashed here)"
+            if name in collected
+            else "NOT backed up by this run (its record is the manifest's, as it was found on the Hub)"
+        )
+        if name not in before:
+            lines.append(f"  {name!r}, {how}: new in the pins, with {len(entries)} file(s).")
+            continue
+        old = {entry["path"]: entry for entry in before[name]}
+        found = []
+        for entry in entries:
+            path, was = entry["path"], old.get(entry["path"])
+            now = f"{entry['size']} bytes, sha256 {entry['sha256'][:16]}…"
+            if was is None:
+                found.append(f"    appeared: {path!r} ({now})")
+            elif (was["size"], was["sha256"]) != (entry["size"], entry["sha256"]):
+                found.append(f"    changed:  {path!r}: {was['size']} bytes, sha256 {was['sha256'][:16]}… -> {now}")
+            elif was != entry:
+                route = [f"route {was['route']!r} -> {entry['route']!r}"] if was["route"] != entry["route"] else []
+                origin = ["another origin"] if was["origin"] != entry["origin"] else []
+                found.append(f"    kept, recorded otherwise: {path!r} ({'; '.join(route + origin)})")
+        paths = {entry["path"] for entry in entries}
+        found += [
+            f"    vanished: {path!r} ({was['size']} bytes, sha256 {was['sha256'][:16]}…)"
+            for path, was in old.items()
+            if path not in paths
+        ]
+        if found:
+            lines += [f"  {name!r}, {how}:", *found]
+    lines += [
+        f"  {name!r}: no longer in the pins, with the {len(entries)} file(s) they named for it."
+        for name, entries in before.items()
+        if name not in after
+    ]
+    return lines
+
+
 def hand_supplied_files(pins: dict) -> dict[str, list[str]]:
     """``{source: [path, ...]}`` for the files of ``pins`` that reached the backup as a copy supplied by hand.
 
@@ -1456,7 +1625,7 @@ def hand_supplied_files(pins: dict) -> dict[str, list[str]]:
     recorded with that archive in place of the publisher's download, by the route
     ``manual``: the hand-supplied copy shadows the download here as it does in a build.
     A build never takes such a file from the backup. It finds a file there by the
-    address its publisher serves it at (``BackupPins.for_origin``), and a copy made by
+    address its publisher serves it at (``SourceBackup.for_origin``), and a copy made by
     hand has none. Pins that describe this state still name the source, so no guard
     refuses them and no build stops: the build goes back to the publisher for the file
     instead.
@@ -1488,8 +1657,12 @@ def no_longer_served(committed: dict, derived: dict, name: str) -> list[str]:
     return lost
 
 
-def _warn_of_hand_supplied_files(pins: dict, committed: Optional[dict]) -> None:
-    """Say, whenever the pins are compared, which sources the backup holds as a copy made by hand and what that costs."""
+def _warn_of_hand_supplied_files(pins: dict, committed: Optional[dict], pins_path: Path) -> None:
+    """Say, whenever the pins are compared, which sources the backup holds as a copy made by hand and what that costs.
+
+    ``committed`` are the pins at ``pins_path``, which the message names: they are the
+    committed ones only when the run was given no path of its own.
+    """
     by_hand = hand_supplied_files(pins)
     if not by_hand:
         return
@@ -1497,7 +1670,7 @@ def _warn_of_hand_supplied_files(pins: dict, committed: Optional[dict]) -> None:
     them = "them" if len(by_hand) > 1 else "it"
     lost = [] if committed is None else [path for name in by_hand for path in no_longer_served(committed, pins, name)]
     given_up = (
-        f" The committed pins serve {len(lost)} file(s) from the backup that pins derived from this state would not "
+        f" The pins at {pins_path} serve {len(lost)} file(s) from the backup that pins derived from this state would not "
         f"({_listed(lost)})."
         if lost
         else ""
@@ -1518,8 +1691,13 @@ def tree_problems(api, pins: dict, *, manifest_bytes: bytes, staging_root: Path,
     upload. Before they are written they are held against what the commit really
     contains, in one recursive listing of its tree: each file's size, and its sha256
     where the Hub discloses one (a file in LFS). A plain git file discloses only its git
-    blob id, compared when the staged copy is still at hand to compute it from; so is
-    the manifest itself, whose bytes this run has.
+    blob id. That id is compared with the staged copy's when the manifest's file is
+    still staged, and with the manifest's own, whose bytes this run has. Where no such
+    copy is at hand (staging freed, another machine, a later run that staged other
+    bytes) the file itself is downloaded at that commit and hashed: a file of the right
+    size and other content would otherwise pass, and outside LFS a file is small by the
+    Hub's own rule. A download that fails is a problem like any other: pins that could
+    not be checked are not written.
     """
     listing = api.list_repo_tree(pins["repo_id"], recursive=True, revision=pins["revision"], repo_type="dataset", token=token)
     held = {item.path: item for item in listing if hasattr(item, "blob_id")}  # folders have none
@@ -1543,6 +1721,20 @@ def tree_problems(api, pins: dict, *, manifest_bytes: bytes, staging_root: Path,
             if staged.is_file() and staged.stat().st_size == entry["size"] and file_sha256(staged) == entry["sha256"]:
                 if git_blob_sha1(staged) != item.blob_id:
                     problems.append(f"{path}: not the bytes of the staged file the manifest describes")
+                continue
+            try:
+                fetched = api.hf_hub_download(
+                    pins["repo_id"], path, repo_type="dataset", revision=pins["revision"], token=token
+                )
+                sha256 = file_sha256(Path(fetched))
+            except Exception as e:  # whatever kept the file from being read, the pins were not checked
+                # Its class and not its words: the client's errors quote the address they failed on.
+                problems.append(
+                    f"{path}: could not be downloaded at that commit to be compared with the manifest ({type(e).__name__})"
+                )
+                continue
+            if sha256 != entry["sha256"]:
+                problems.append(f"{path}: sha256 {sha256} at that commit, {entry['sha256']} in the manifest")
 
     manifest_item = held.get(MANIFEST_NAME)
     if manifest_item is None:
@@ -1558,7 +1750,9 @@ def tree_problems(api, pins: dict, *, manifest_bytes: bytes, staging_root: Path,
     return problems
 
 
-def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: str, failures: dict, token) -> None:
+def refresh_pins(
+    api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: str, failures: dict, token, collected=()
+) -> None:
     """Say whether the pins still describe the backup and, with ``update_pins``, write them.
 
     Called once the run has pushed everything it was going to. The pins are derived from
@@ -1570,6 +1764,12 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
     some of that source's files replaced while the manifest still carries its old
     record, and pins derived from the two would name files the commit does not hold.
 
+    The guards hold the pins against the Hub, and the Hub is not the publishers: what
+    the pins about to be written change for a build is therefore said before the write,
+    at WARNING and file by file (:func:`pins_changes`), with the sources this run backed
+    up itself (``collected``) told from those whose record it took from the Hub. It is
+    said and not refused: whether the pins are committed is the reader's decision.
+
     Raises:
         RuntimeError: Under ``update_pins``, when the pins cannot be written: the
             message says which guard refused. A failed source is not raised here, the
@@ -1578,7 +1778,8 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
     update = bool(cfg.get("update_pins", False))
     explicit = cfg.get("pins_path")
     pins_path = Path(explicit) if explicit else source_backup.DEFAULT_PINS_PATH
-    command = REFRESH_PINS_COMMAND + (f" pins_path={explicit}" if explicit else "")
+    elsewhere = f" repo_id={cfg.repo_id}" if cfg.repo_id != DEFAULT_REPO_ID else ""
+    command = REFRESH_PINS_COMMAND + elsewhere + (f" pins_path={explicit}" if explicit else "")
 
     if failures:
         logger.warning(
@@ -1601,14 +1802,33 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
     except (KeyError, ValueError) as e:
         refuse(f"no pins can be derived from this manifest ({e}).")
         return
+    except (TypeError, AttributeError) as e:
+        # A record this command never writes (a hand edit of the manifest on the Hub: `files: null`, a string).
+        odd = []
+        for name, record in manifest["sources"].items():
+            files = record.get("files", []) if isinstance(record, dict) else None
+            if not (isinstance(files, list) and all(isinstance(item, dict) for item in files)):
+                odd.append(name)
+        refuse(
+            f"no pins can be derived from this manifest (the record of {_listed(odd)} does not list its files as this "
+            f"command records them: {type(e).__name__}: {e}). Correct that record in {MANIFEST_NAME} on the Hub, or "
+            "back the source up again, which writes it anew."
+        )
+        return
 
-    committed = None
+    committed, absent = None, False
     try:
         committed = source_backup.load_backup_pins(pins_path)
     except FileNotFoundError:
-        state = "do not exist yet"
+        state, absent = "do not exist yet", True
     except ValueError as e:
         state = f"cannot be read ({e})"
+    except OSError as e:
+        # A path below a file, a file this account may not open: there is nothing to compare, and under
+        # update_pins nothing is written over what could not be read. Said here, in the words of the other
+        # refusals, where the error itself would end a run that had pushed everything in a traceback.
+        refuse(f"the file cannot be read ({type(e).__name__}: {e}).")
+        return
     else:
         differences = pins_differences(committed, pins)
         state = f"are STALE: {'; '.join(differences)}" if differences else None
@@ -1625,7 +1845,7 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
             "then committed."
         )
     # After the line that says how to refresh, and before anything is written: what a refresh would cost.
-    _warn_of_hand_supplied_files(pins, committed)
+    _warn_of_hand_supplied_files(pins, committed, pins_path)
     if not update:
         return
 
@@ -1638,8 +1858,10 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
         )
         return
     # The packaged file is the one every default build reads at importer construction:
-    # pins for another repo, or without a source the registry names, would stop them all.
-    # A pins file named explicitly is the caller's own, whatever it holds.
+    # pins for another repo, or without a source the registry names, would stop them all,
+    # and pins that keep a source and none of its files would send its builds to the
+    # publishers for everything. A pins file named explicitly is the caller's own,
+    # whatever it holds.
     if not explicit and committed is not None:
         if pins["repo_id"] != committed["repo_id"]:
             refuse(
@@ -1655,11 +1877,38 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
                 "a file of their own."
             )
             return
+        emptied = [name for name, entries in committed["sources"].items() if entries and not pins["sources"][name]]
+        if emptied:
+            refuse(
+                f"they are the pins every build reads, and the manifest no longer records a file for {len(emptied)} "
+                f"source(s) they describe ({_listed(emptied)}): a default build of those would download everything "
+                "from the publishers, and raw_files_from=backup_only would refuse them. Give pins_path to write these "
+                "pins to a file of their own."
+            )
+            return
 
     text = source_backup.render_backup_pins(pins)
     if pins_path.is_file() and pins_path.read_bytes() == text.encode("utf-8"):
         logger.info(f"The backup pins ({pins_path}) already say exactly this: nothing written.")
         return
+    if absent:
+        logger.info(
+            f"The backup pins ({pins_path}) do not exist yet: this run writes them new, and there are no earlier pins "
+            "to hold them against."
+        )
+    elif committed is None:
+        logger.warning(
+            f"The backup pins ({pins_path}) {state}: this run replaces them as a whole, and what that changes for a "
+            "build could not be worked out."
+        )
+    else:
+        changes = pins_changes(committed, pins, collected=collected)
+        if changes:
+            logger.warning(
+                f"This run replaces the backup pins ({pins_path}), and what a build reads through them changes. "
+                "Against the pins that were there:\n" + "\n".join(changes) + "\nA build accepts a file by these pins "
+                "alone: read these lines against what was meant to change before the file is committed."
+            )
     pins_path.parent.mkdir(parents=True, exist_ok=True)
     _write_text(pins_path, text)
     count = sum(len(entries) for entries in pins["sources"].values())
@@ -1717,6 +1966,13 @@ def backup_sources(cfg, *, api=None) -> dict:
                 shard_max_bytes=cfg.shard_max_bytes,
                 name_timeout=cfg.check_timeout,
             )
+            if not files:
+                # The dry run's own check, in its words. Synced, the empty list would delete the source's folder
+                # on the Hub and record the source without a file, and pins derived from that would name none.
+                raise RuntimeError(
+                    "no file to back up: its importer names no file to copy under this configuration, and a source "
+                    "synced without one would lose every file the Hub holds for it."
+                )
             for backup_file in files:
                 backup_file.size = backup_file.local_path.stat().st_size
                 backup_file.sha256 = hashes.sha256(backup_file.local_path)
@@ -1727,7 +1983,7 @@ def backup_sources(cfg, *, api=None) -> dict:
             record = source_record(entry, importer, files, retrieved=today, note=notes.get(name))
             earlier = previous.get(name) or {}
             same_files = [(item["path"], item["sha256"]) for item in record["files"]] == [
-                (item.get("path"), item.get("sha256")) for item in earlier.get("files") or []
+                (item.get("path"), item.get("sha256")) for item in _recorded_files(earlier)
             ]
             if same_files and earlier.get("retrieved"):
                 record["retrieved"] = earlier["retrieved"]
@@ -1761,7 +2017,9 @@ def backup_sources(cfg, *, api=None) -> dict:
     if cfg.push_to_hub:
         revision = api.repo_info(cfg.repo_id, repo_type="dataset", token=token).sha
         logger.info(f"https://huggingface.co/datasets/{cfg.repo_id} is at commit {revision}.")
-        refresh_pins(api, cfg, manifest, manifest_bytes, revision=revision, failures=failures, token=token)
+        refresh_pins(
+            api, cfg, manifest, manifest_bytes, revision=revision, failures=failures, token=token, collected=set(records)
+        )
     if failures:
         raise RuntimeError(
             f"{len(failures)} source(s) could not be backed up; the others were:\n  - "
