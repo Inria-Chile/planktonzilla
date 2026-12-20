@@ -266,13 +266,17 @@ export HF_TOKEN=hf_...
 ```
 
 `HF_TOKEN` takes precedence over a saved login, so a stale `HF_TOKEN` in the environment hides a
-good login. A fine-grained token must itself be allowed to read gated repos. `pz_planktonzilla`
-reads the backup with the token it pushes with (`hf_token`, which defaults to `HF_TOKEN`).
+good login. A fine-grained token must itself be allowed to read gated repos. `pz_planktonzilla`, and
+the deprecated `pz_generate_planktonzilla`, read the backup with the token they push with
+(`hf_token`, which defaults to `HF_TOKEN`).
 
 Give the token through `HF_TOKEN` or the saved login, not as `hf_token=hf_...` on the command line.
 Hydra writes a run's command line to its output directory (`.hydra/overrides.yaml`, `hydra.yaml` and
 `config.yaml`), and a token typed there is saved with it, in clear. A token from the environment is
-not: the saved configuration holds the reference `${oc.env:HF_TOKEN, null}`, never its value.
+not: Hydra's saved configuration holds the reference `${oc.env:HF_TOKEN, null}`, never its value.
+`pz_import_dataset` (like `pz_train`) also prints its configuration, resolved, and saves it to
+`<output_dir>/config_tree.log`. That tree shows no token, wherever it came from: a key that is
+`token` or ends in `_token` reads `<set, not shown>` when it is set and `null` when it is not.
 
 Without access, the default build still runs. Each file is downloaded from its publisher, and the
 log says why (one line, wrapped here):
@@ -287,9 +291,19 @@ instead. Set raw_files_from=origin to skip the backup.
 ```
 
 That warning appears once per quarter of an hour, not once per file: a refusal is remembered for
-15 minutes, and a Hub that did not answer for 5. In between, the files go to their publishers with
-the same message at `INFO` level. A build that started without access therefore takes its remaining
-files from the backup once that account is granted access, 15 minutes later at most.
+15 minutes, and a Hub that did not answer for 5. In between, the files go to their publishers with a
+form of that message at `INFO` level that leaves out the hint to set `raw_files_from=origin` and says
+instead that the Hub was not asked again (`… The Hub was not asked again: that answer is <age> old
+and is trusted for another <time>. Taking it from its publisher instead.`). A build that started
+without access therefore takes its remaining files from the backup once that account is granted
+access, 15 minutes later at most.
+
+A token is cleaned before the backup is asked with it, as the Hub client cleans one it finds
+itself: line ends are removed, and blanks around it, so a `HF_TOKEN` read from a file that ends in a
+newline works. A token that still cannot be sent as an HTTP header is a refusal like the one above,
+remembered as long, and its warning says `the token in use cannot be sent as an HTTP header: check
+HF_TOKEN, or hf_token, for stray characters`. No message of the backup route quotes the token
+itself.
 
 The four Tara Pacific sources are where the fallback is expensive: without the backup they are
 fetched from EcoTaxa with one request per vignette, 2.35 million in all (see
@@ -313,7 +327,13 @@ of `sykezooscan2024` and `daplankton`.
 The key lives in two places:
 
 - **Per source**, as `raw_files_from` in the import config (`configs/dataset_import/default.yaml`
-  sets `backup` for every source), which the command line spells `dataset_import.raw_files_from`.
+  sets `backup` for every source). It is spelled `dataset_import.raw_files_from` on the command line
+  of `pz_import_dataset`, and inside `import_overrides` or a registry entry's `extra_overrides`. Not
+  on the command line of `pz_planktonzilla` (or of the deprecated `pz_generate_planktonzilla`):
+  there Hydra refuses `dataset_import.raw_files_from=<route>`, and the run refuses the
+  `+dataset_import.raw_files_from=<route>` that Hydra then suggests, as it refuses any
+  `+dataset_import.<key>=…`, before anything is built, with an error that names the two spellings a
+  run reads.
 - **On the command line of a build**, as a bare `raw_files_from` (default `null`: each source's own
   setting). This is the spelling the log messages use (`Set raw_files_from=origin to skip the
   backup`), and it wins over the per-source setting:
@@ -362,6 +382,10 @@ from.
   the first 16 characters of its sha256 (for example
   `<data_dir>/isiisnetdatasetimporter_raw_download/backup/<16 hex>/isiisnet/<file>`). The
   `global_uvp5` objects table is the exception: it is kept under `<data_dir>/global_uvp5_aux/backup/`.
+  To keep the copies on another disk, make `…/backup/` (or a directory above it) a link or a mount
+  point. A `<16 hex>` directory that is itself a symbolic link is never emptied: a pinned copy found
+  through it is reused, but when its file has to be fetched (absent, or not the pinned file), the
+  link is removed, with a warning, and the file is fetched into a directory of its own.
 - **Reuse.** A copy on disk that matches its pin is used without any request to the Hub (the log
   says `Reusing the verified backup copy at <path>.`). It is hashed in full before every reuse, so a
   truncated or altered copy is fetched again and never imported. A publisher download that an earlier
@@ -431,12 +455,18 @@ takes ([`raw_files_from`](#where-the-raw-files-come-from)):
 - **When the backup is out of reach** (no access to the gated repo, the Hub unreachable), the
   default report says so once, in a first line named `backup`:
   `[WARN] backup               https://huggingface.co/datasets/mofomo/raw-plankton-datasets — unavailable - <reason>; a real run takes the files of <N> source(s) from their publisher(s) instead: isiisnet, whoi, …`.
-  It is a warning and blocks nothing, since a real run goes on without the backup. Each source is
+  It is a warning and blocks nothing, since a real run goes on without the backup. On a real run
+  with `check_downloads=all` the line names only the sources that run fetches, and adds
+  `; this run fetches nothing for <N> source(s) whose imagefolder it reuses: …`. Each source is
   then probed where that run would go, its publishers, and a publisher that fails there does block.
-  A source left with nothing a probe can stand for reads
-  `no publisher target to probe; see the backup check`.
+  A source left with nothing a probe can stand for would read
+  `no publisher target to probe; see the backup check`, but no source of the registry is left so: a
+  Tara Pacific source still has its EcoTaxa project endpoints probed, and its shards, whose
+  replacement is one vault request per vignette, get no line of their own (see
+  [The Tara Pacific sources have no archive](#the-tara-pacific-sources-have-no-archive)).
 - **When the backup cannot serve one file** but its publisher can, that file is a warning:
   `<file address> — unavailable - <reason>; a real run takes this file from its publisher instead`.
+  The source's `N target(s) reachable` counts that file once, at its publisher.
 - **With `raw_files_from=backup_only`**, no publisher is probed: a file the backup cannot serve is
   a failure, as it would be for the run.
 
@@ -447,15 +477,17 @@ for a source whose imagefolder is already on disk is reported loudly and lets th
 proceed. What it verifies:
 
 - **Downloads** — for a file in the backup, one metadata request to the Hub, which confirms
-  that the pinned revision holds a file of the pinned size and sha256. For a publisher URL,
-  one `HEAD`, falling back to a one-byte ranged `GET` for the
+  that the pinned revision holds a file of the pinned size, and of the pinned sha256 where the Hub
+  discloses one (a file stored in LFS). The fetch itself checks the sha256 of every file. For a
+  publisher URL, one `HEAD`, falling back to a one-byte ranged `GET` for the
   hosts that refuse `HEAD` (several of these do), reporting status, media type and size.
   Local sources are checked too: the bundled `lensless` zip and any hand-downloaded
   archive are opened, so a *truncated* one is caught here instead of hours later.
   A `403` or a dropped connection is reported as client filtering, with the manual-archive
   fallback spelled out; a `200` that returns HTML is flagged as the login wall it usually is.
-  `sykezooscan2024` and `daplankton` are checked through the Fairdata API **read-only** — the
-  pre-flight never asks the service to package anything.
+  Where a run would go to the publisher (`raw_files_from=origin`, or a backup that cannot serve
+  the package), `sykezooscan2024` and `daplankton` are checked through the Fairdata API
+  **read-only** — the pre-flight never asks the service to package anything.
 - **Sidecars** — inputs a source needs on *every* run outside its archive (FREPJ's three
   md5-pinned geodata tables and its committed site crosswalk), reported as `sidecars:<source>`:
   on disk with their pin, or *would be fetched* — the run obtains them itself (from the backup,
@@ -556,9 +588,11 @@ from itself would only confirm what it already holds.
 
 The repo holds one folder per source, named after its registry `name`; a `README.md` card whose
 table gives every source's provenance, license and citation; and a `manifest.json` listing every
-file with its size, sha256 and origin. `mofomo/raw-plankton-datasets` is public and gated. A repo
-that this command creates is created public (`push_as_private=false`); gating is a setting made on
-the Hub, and the run reports it without changing it.
+file with its size, sha256 and origin. A run merges its sources into the `manifest.json` it finds on
+the Hub, so one that is there and is not a JSON object (not valid JSON, or a hand edit that left
+something else) stops the run before anything is uploaded. `mofomo/raw-plankton-datasets` is public
+and gated. A repo that this command creates is created public (`push_as_private=false`); gating is a
+setting made on the Hub, and the run reports it without changing it.
 
 - **Downloads** are kept byte for byte under the server's file name, resumed where the server
   allows it, and checked against the declared size. A file that a build downloaded *from its
@@ -582,10 +616,14 @@ the Hub, and the run reports it without changing it.
   from EcoTaxa again and no vignette is taken from the imagefolder, so every one is fetched from the
   vault (the dry run says
   `vignettes: every one fetched from the vault (refresh=redownload takes none from the imagefolder)`).
+  The manifests are paged into the build's own `data_dir`: when one comes back other than it was,
+  the imagefolder the build laid out from the old one is removed, with a warning, and the next build
+  lays it out again from the manifests on disk.
 
 Each source is uploaded in commits of its own. A file the Hub already holds with the same content is
 not uploaded again, so a re-run uploads only the files that changed, and a source that fails does
-not stop the others.
+not stop the others. A source whose importer names no file to copy fails (`no file to back up`), and
+its folder on the Hub is left as it is.
 
 **The pins follow a backup run by hand.** A build does not follow the backup repo's branch: it reads
 the files named in the pins (`planktonzilla/dataset_import/raw_backup_pins.json`: the repo, one
@@ -602,25 +640,41 @@ the pins are refreshed and committed.
 - **`update_pins=true` writes them**, derived from the manifest the run uploaded and the commit that
   followed. `pz_backup_sources 'sources=[]' update_pins=true` copies nothing and pins what the Hub
   holds. It still needs write access to the repo, and it commits the card when the one it renders
-  differs from the Hub's. The run ends with
+  differs from the Hub's. Before it writes, it logs at `WARNING`, source by source and file by file,
+  what the new pins change for a build (files that appeared, vanished, or have another size, sha256,
+  route or origin), and for each such source whether this run backed it up itself or took its record
+  from the manifest on the Hub; pins written where there were none are said at `INFO`. The run ends
+  with
   `Wrote the backup pins to <path>: <N> file(s) of <M> source(s) in <repo> at commit <commit>. Commit
   the file for builds to read this state of the backup.` Commit the rewritten file: builds read it
   from the package.
 - **`pins_path`** names the pins file to compare with and to write. The default (`null`) is the
-  packaged file that every default build reads. Give a path for a backup kept in another repo; a
-  build selects that file with `dataset_import.backup_pins=<path>`.
+  packaged file that every default build reads. Give a path for a backup kept in another repo (a
+  path that is a directory is refused before the run starts), and refresh its pins with
+  `repo_id=<repo>` as well: the report prints the command with both. An import selects that file
+  with `pz_import_dataset ... dataset_import.backup_pins=<path>`, and a build with
+  `pz_planktonzilla 'import_overrides=["dataset_import.backup_pins=<path>"]'`, quoted as shown: on a
+  build's own command line Hydra refuses `dataset_import.backup_pins=<path>`, and the run refuses
+  the `+dataset_import.backup_pins=<path>` that Hydra then suggests.
 - **The guards.** Every default build trusts the pins: pins without a source stop its build, and
   pins that name files the commit does not hold send builds back to the publishers. So
-  `update_pins=true` refuses to write in four cases:
+  `update_pins=true` refuses to write:
   - with `dry_run=true` or `push_to_hub=false`: such a run makes no commit to pin;
   - after a run in which a source failed: the repo may hold some of that source's files replaced
     while the manifest keeps its old record;
+  - when no pins can be derived from the manifest (a record that does not list its files as this
+    command writes them, as a hand edit on the Hub can leave it), or the pins file cannot be opened.
+    Pins that open and cannot be parsed are replaced, with a warning that what this changes for a
+    build could not be worked out;
   - when the repo, at the commit to be pinned, is not what the manifest describes. Every file is
     checked against one listing of the repo at that commit (its size, and its sha256 where the Hub
-    discloses one), and the error names the files that disagree;
-  - for the packaged file, when the pins would name another repo or drop a source the committed
-    pins describe: a build of that source would stop when its importer is created. Giving
-    `pins_path` lifts these two refusals, since the file is then your own.
+    discloses one). A file the listing shows without a sha256 (one kept in plain git, outside LFS)
+    is downloaded at that commit and hashed, unless its staged copy vouches for it, and a download
+    that fails refuses the write too. The error names the files that disagree;
+  - for the packaged file, when the pins would name another repo, drop a source the committed pins
+    describe, or keep such a source without any of its files: a build of that source would stop
+    when its importer is created, or download everything from its publishers. Giving `pins_path`
+    lifts these three refusals, since the file is then your own.
 
 **A source backed up from a copy supplied by hand is not served to builds.** When a source's
 importer is given a hand-downloaded archive (`manual_download_local_file_names`), that archive is what
@@ -630,8 +684,9 @@ such a copy has none. Pins derived from that state still name the source, so no 
 but a default build of it downloads from the publisher again and `backup_only` refuses it. Every
 comparison of the pins says so, after the line on how to refresh them:
 `<N> file(s) of the backup are copies supplied by hand (<paths>), not downloads from a publisher. …`,
-with the files the committed pins still serve and a refresh would give up. To have the backup serve
-the source, back it up from its publisher, without `manual_download_local_file_names`.
+with the files that the pins compared (`The pins at <path> serve …`) still serve and a refresh
+would give up. To have the backup serve the source, back it up from its publisher, without
+`manual_download_local_file_names`.
 
 **Do not point an `archive_mirrors` entry at the backup.** A mirror is downloaded anonymously, with
 no token, and a gated repo refuses that request. `planktonset1.0`, the one source whose importer
@@ -997,7 +1052,8 @@ A build does not make those requests itself. It takes both from the backup
 them:
 
 - **The manifests** (7 files, 329 MB) are pinned files like any archive. They are copied into
-  `<data_dir>/tara_pacific_manifests/`.
+  `<data_dir>/tara_pacific_manifests/` before the vignettes are laid out, by `pz_planktonzilla` and
+  by `pz_import_dataset` alike.
 - **The vignettes** are read out of tar shards (10 files, 14.2 GB for the four sources) whose member
   names are the EcoTaxa vault paths. Each shard is downloaded once, verified, and read in one pass
   straight into `<class>/<objid>.jpg`. The shards are kept under the source's
@@ -1012,29 +1068,50 @@ importer walks the read API as described above:
 - **A manifest that is not on disk and that the backup cannot serve** is paged from EcoTaxa.
 - **A shard the backup cannot serve** costs one vault request for every vignette it holds, hundreds
   of thousands of them. The importer is therefore patient first: while the Hub does not answer, it
-  waits 5 minutes and asks again, up to `dataset_import.max_download_retries` (default 5) tries per
-  shard. A refusal (no access to the gated repo) is not waited on. When a shard is given up, one
+  waits 5 minutes and asks again, up to `max_download_retries` (default 5) tries per shard. Each
+  wait is a warning that ends `Set raw_files_from=origin to skip the backup instead of waiting.` At
+  the default that is 20 minutes of waiting for each shard while the Hub stays down, and the shards
+  of a source are asked for one after the other: `tara_pacific_decknet`, with 5 shards, waits 100
+  minutes before the vault takes over. Under `raw_files_from=backup_only` the first shard given up
+  stops the run, after its 20 minutes. Nothing is waited on where waiting cannot help: a refusal (no
+  access to the gated repo, or a token that cannot be sent), or the Hub client's offline mode
+  (`HF_HUB_OFFLINE`), which it reads once, when the run starts. When a shard is given up, one
   warning says how many requests follow and why
   (`«tara_pacific_manta»: N vignette(s) are fetched from the EcoTaxa vault, one request each. The backup could not serve «vignettes-00000-of-00001.tar» (<reason>).`),
   and the vault serves those vignettes.
 - **Under `raw_files_from=backup_only`** neither happens: a manifest or a shard that the backup
   cannot serve is an error that names the file, the reason and the two other values.
 
+`max_download_retries` counts the tries of each file fetched from the backup and of each EcoTaxa
+request (a page of a manifest, a vignette), as well as those patient tries of a shard. It does not
+retry a publisher's archive downloaded through `datasets`. An import sets it with
+`pz_import_dataset ... dataset_import.max_download_retries=<n>`, and a build with
+`pz_planktonzilla 'import_overrides=["dataset_import.max_download_retries=<n>"]'`, quoted as shown.
+
 **If your `data_dir` already holds a Tara Pacific imagefolder that was built from EcoTaxa** (by a
 run that predates the backup, or one that had no access to it), its manifest was paged from EcoTaxa
 by that run. When that manifest is not the file the backup pins, it stays in use all the same: the
 vignettes on disk were placed by it, the imagefolder is counted against it, and the redefiner reads
-its rows. The source is reused as it is, the backup is not asked for a manifest, and every run logs
-one warning per manifest:
+its rows. The source is reused as it is, the backup is not asked for a manifest, and every build of
+it logs one warning per manifest (a second look at the same manifest in that run, which
+`pz_planktonzilla` makes, is one line at `INFO`):
 
 ```
-«tara_pacific_manta»: the EcoTaxa manifest «<data_dir>/tara_pacific_manifests/ecotaxa_project_1344.tsv»
-(1344) is not the file the backup mofomo/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and
-the pin says <m>). It is kept, because the imagefolder «<imagefolder>» was laid out from it: this
-source is imported as that manifest lists it, not as the backup does. To build it from the pinned
-manifest and the backup's shards, delete that imagefolder and re-run (`pz_planktonzilla
-refresh=redownload` does both).
+«tara_pacific_manta»: the EcoTaxa manifest
+«<data_dir>/tara_pacific_manifests/ecotaxa_project_1344.tsv» (1344) is not the file the backup
+mofomo/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and the pin says <m>). It is kept,
+because the imagefolder «<imagefolder>» was laid out from it: this source is imported as that
+manifest lists it, not as the backup does. Nothing needs doing. An account with access to the backup
+can rebuild the source from the pinned manifest and the backup's shards with `pz_planktonzilla
+base=local 'sources=[tara_pacific_manta]' refresh=redownload`. Without that access the same command
+fetches every vignette from the EcoTaxa vault again, one request each, and ends with a manifest
+paged from EcoTaxa, which need not be the pinned file either. Setting raw_files_from=origin ends
+this comparison.
 ```
+
+Under `raw_files_from=backup_only` the sentence on an account without access says instead that the
+command `stops with an error before it replaces this manifest or removes that imagefolder, because
+raw_files_from=backup_only forbids EcoTaxa and its vault`.
 
 Nothing is wrong with such a source, but it holds the objects EcoTaxa listed on the day of that
 earlier run, not the ones every build from the backup holds. To move it to the pinned manifest and
@@ -1044,18 +1121,34 @@ the shards, rebuild it from an account with access to the backup:
 uv run pz_planktonzilla base=local 'sources=[tara_pacific_manta]' refresh=redownload
 ```
 
-This installs the pinned manifests, removes the imagefolder and fills it again from the shards.
-Deleting the imagefolder by hand and re-running without `refresh=` does the same. Without access to
-the backup neither one reaches the pinned state: the manifest is kept, or paged from EcoTaxa again
-under `refresh=redownload`, and every vignette is fetched from the vault.
+This removes the imagefolder, installs the pinned manifests and fills the imagefolder again from the
+shards. The imagefolder goes first, with a warning (`«tara_pacific_manta»: removing the imagefolder
+«<imagefolder>». It was laid out from the EcoTaxa manifest «…» (1344), which a forced download is
+replacing with …`), before the manifest it was laid out from is replaced: a run that stops in
+between leaves no imagefolder to reuse, and the next run lays it out again. Deleting the imagefolder
+by hand and re-running without `refresh=` does the same. Without access to the backup neither one
+reaches the pinned state: the manifest is kept, or paged from EcoTaxa again under
+`refresh=redownload`, and every vignette is fetched from the vault; under
+`raw_files_from=backup_only` both stop with an error instead.
+
+A manifest that is installed where there was none, under an imagefolder that holds vignettes (after
+`<data_dir>/tara_pacific_manifests/` was deleted, or an imagefolder was copied without its
+manifests), is taken to be the one they were laid out from. With a backup in use a warning says so
+(`… The one just installed at «…» is taken to be it. …`), and says to delete the imagefolder and
+re-run where that matters. Nothing is removed.
 
 Practical consequences:
 
 - **`dry_run=true` reports the manifests under `sidecars:`**, and `check_downloads` probes the
   manifests and the shards in the backup. The EcoTaxa project endpoints are probed for a manifest
-  the backup cannot serve, and under `raw_files_from=origin`. A shard the backup cannot serve is a
-  warning ending in
+  the backup cannot serve, and under `raw_files_from=origin`. A shard that the backup, answering,
+  cannot serve (absent at the pinned commit, or not the pinned bytes) is a warning ending in
   `a real run fetches the vignettes it holds from the EcoTaxa vault instead, one request each`.
+  When the backup as a whole is out of reach (no access to the gated repo, the Hub unreachable),
+  no line names the shards: the `backup` line lists the source among those a real run takes from
+  their publishers, and the source's own line counts its EcoTaxa project endpoints and its class map
+  (`[ok  ] download:tara_pacific_bongo 3 target(s) reachable, …`). A real run then fetches every
+  vignette it still lacks from the vault, one request each.
   There is no `.zip` to hand-download if both the backup and EcoTaxa are unreachable.
 - The manifests in `<data_dir>/tara_pacific_manifests/` are **reused**: a manifest that is the pinned
   file is never fetched again, `refresh=redownload` included. Under `raw_files_from=origin` a
@@ -1189,7 +1282,11 @@ uv run pytest --cov=planktonzilla
 uv run pytest tests/test_datasets.py
 ```
 
-All tests mock the network: no run reaches NCBI, Wikidata, WHOI, EcoTaxa or the Hugging Face Hub.
+The tests CI runs mock the network: none reaches NCBI, Wikidata, WHOI, EcoTaxa or the Hugging Face
+Hub, and each one sees a placeholder in place of `HF_TOKEN` (where it is set) and no saved Hub
+login. The two modules CI skips, `tests/test_train.py` and `tests/test_datasets.py`, read the gated
+`project-oceania/lensless` dataset from the real Hub, with your own credentials (`HF_TOKEN` or the
+login `hf auth login` saved).
 
 #### Code Quality
 
@@ -1224,7 +1321,9 @@ backup ([Where the raw files come from](#where-the-raw-files-come-from)), in thi
 
 1. Back it up and refresh the pins in one run, then commit the rewritten
    `planktonzilla/dataset_import/raw_backup_pins.json`:
-   `pz_backup_sources 'sources=[your_source]' update_pins=true`
+   `pz_backup_sources 'sources=[your_source]' update_pins=true`. Before it writes them, the run's
+   `WARNING` of what the new pins change should name only the new source, as `new in the pins,
+   with <N> file(s)`.
 2. Set `backup_source: your_source` in its `configs/dataset_import/<stem>.yaml`. The value is the
    source's registry `name`, which is its folder in the backup repo.
 3. Check the route:

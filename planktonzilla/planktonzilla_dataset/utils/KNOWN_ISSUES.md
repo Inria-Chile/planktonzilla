@@ -1710,6 +1710,37 @@ Consequences, stated plainly:
   refusal is remembered for 15 minutes (5 for a Hub that did not answer), process-wide, so a source
   of nine files costs one refused request and the rest report at `INFO`. A build that started
   without access picks the backup up once access is granted.
+- **The token is cleaned as the Hub client cleans its own, and is not quoted.** `huggingface_hub`
+  removes line ends and the blanks around a token it finds itself (`HF_TOKEN`, the saved login), and
+  sends one it is handed as it came. The backup route hands it the importer's `hf_token`, which
+  defaults to `HF_TOKEN`, so a `HF_TOKEN` read from a file that ends in a newline worked for the
+  client and was, here, a header the HTTP layer refused in an error that quoted it. The route now
+  cleans the token first, and the outage memory takes the two spellings of one token for one
+  account. What the route says of a failure is scrubbed of the tokens in use, of whatever looks like
+  a Hub token or follows `Bearer`, and of the query string of a signed address, and the client's
+  error is chained to it only where it quotes neither. A token that still holds a character no
+  header may (a NUL, a form feed) is a refusal, `the token in use cannot be sent as an HTTP header:
+  check HF_TOKEN, or hf_token, for stray characters`, without the client's words. The configuration
+  tree that `pz_import_dataset` and `pz_train` print and save to `config_tree.log` shows a key that
+  is `token` or ends in `_token` as `<set, not shown>`, or `null`. The limit: the HTTP layer refuses
+  that header inside `httpcore`, whose logger quotes it at `DEBUG` before the route sees the error.
+  No entry point sets that level unless asked to (`hydra.verbose=true` does), and a token typed on a
+  command line is still saved in clear in Hydra's `.hydra/` files.
+- **The deprecated `pz_generate_planktonzilla` reads the backup as `pz_planktonzilla` does.** It
+  hands the run's `hf_token` to every importer it builds, unless a source's overrides name a token
+  of their own, so the account that pushes is the one that reads the gated backup. The token is set
+  on the built importer and never written into an override block, because those are logged. A
+  `raw_files_from` other than `backup`, `backup_only`, `origin` or null is refused before anything
+  is built, with the message `pz_planktonzilla` gives.
+- **`+dataset_import.<key>=…` is refused on the command line of a build.** No build command has a
+  `dataset_import` node: each source's importer is composed from that source's own overrides. Hydra
+  refuses `dataset_import.raw_files_from=origin` on the command line of `pz_planktonzilla` and
+  suggests `+dataset_import.raw_files_from=origin`, which composed without a word and was read by
+  nothing: the run went on along the backup route for a user who believed only the publishers were
+  read. Both build commands now refuse such a node before anything is built, naming its keys (not
+  their values, one of which may be a token) and the two spellings a run reads: the bare
+  `raw_files_from=<route>`, and `dataset_import.<key>=<value>` inside `import_overrides` or inside
+  a registry entry's `extra_overrides`.
 - **A fallback can build something else than the backup would.** What a publisher serves during a
   fallback is compared with the pin, and a difference is a warning, never a refusal: the publisher
   is entitled to a new version, and the user hears of it. NCEI's archive and Fairdata's packages are
@@ -1721,13 +1752,23 @@ Consequences, stated plainly:
   imagefolder is still removed and rebuilt. Moving a build to newer files is a pins refresh, not a
   refresh of the build.
 - **The pre-flight follows the route.** `dry_run=true check_downloads=all` now checks each pinned
-  file in the backup (one metadata request: size and sha256 at the pinned commit) and asks a
+  file in the backup (one metadata request: its size at the pinned commit, and its sha256 where the
+  Hub discloses one, for a file stored in LFS; a fetch checks the sha256 of every file) and asks a
   publisher only where the backup cannot serve. It is no longer the audit of the publishers; that
   is the same command with `raw_files_from=origin`. When the backup as a whole is out of reach the
   report says so once, as a warning named `backup`, and probes the publishers the run would use.
 - **The backup costs the account its download allowance.** A full default build reads about 119 GB
   from the Hub, and an interrupted file is fetched again from the start. When the allowance is used
   up the Hub refuses, and the default mode goes to the publishers like any other refusal.
+- **The copies on disk and the pinned paths are checked, not trusted.** Each file is kept in a
+  directory named after the first 16 characters of its sha256, under `…/backup/`. One that is a
+  symbolic link is never emptied: a pinned copy found through it is reused, but when its file has to
+  be fetched, the link is removed, with a warning, and the file is fetched into a directory of its
+  own, so that emptying a directory for a new download never reaches what a link points at. Copies
+  kept on another disk go through a link or a mount point at `…/backup/` or above. A pinned path is
+  read as the Hub client reads it, segment by segment as Windows would, so pins that name a drive
+  (`c:archive.zip`) are refused when they are read: the client would refuse every download of that
+  file before asking the Hub anything. A colon elsewhere in a name is accepted.
 - **Three things do not come from the backup.** `lensless` is the copy bundled in this repository.
   A hand-downloaded archive shadows the backup as it shadows the URLs. And the `ecotaxa` and `whoi`
   redefiners still request per-image and per-bin metadata from EcoTaxa and from WHOI's IFCB
@@ -1738,13 +1779,53 @@ Consequences, stated plainly:
   vignettes are read out of the backup's tar shards (10 shards, 14.2 GB) in one pass each, instead
   of one EcoTaxa vault request per vignette, 2.35 million of them. A shard is worth waiting for, so
   an unreachable Hub is asked again after its 5-minute cool-down, up to `max_download_retries`
-  tries; a shard that is given up sends its vignettes to the vault after one warning that counts
-  them. And the objects are those of the pinned manifests, not of whatever EcoTaxa lists on the day.
+  tries: at the default, 20 minutes for each shard, and the shards of a source are asked for one
+  after the other (100 minutes for the 5 of `tara_pacific_decknet`). Each wait is a warning that
+  names `raw_files_from=origin` as the way to skip it. A shard that is given up sends its vignettes
+  to the vault after one warning that counts them; under `backup_only` the first one stops the run.
+  And the objects are those of the pinned manifests, not of whatever EcoTaxa lists on the day.
+- **Offline mode and a token that cannot be sent are not waited for.** A shard's patient tries wait
+  for a Hub that did not answer, because a wait can end that. The Hub client reads its offline mode
+  (`HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`) once, when it is imported, so no wait inside the
+  process ends it: that failure is filed as an unreachable Hub flagged lasting, also in the outage
+  memory, and a shard meeting it is given up at once, with a reason that names the variable to
+  unset. A token the HTTP layer will not send is a fault of the credential, and the Hub was asked
+  nothing: it is filed as a refusal, remembered for 15 minutes like one, and not waited on either.
 - **An imagefolder built from an EcoTaxa-paged manifest keeps that manifest.** The vignettes were
   placed by it, completeness is counted against it and the redefiner reads its rows, so replacing it
-  under a built imagefolder would strand objects. It is kept with a warning on every run, and the
-  backup is not asked. The source moves to the pinned manifest and the shards when its imagefolder
-  is deleted, which `refresh=redownload` does.
+  under a built imagefolder would strand objects. It is kept with one warning per manifest in each
+  run, and the backup is not asked. The source moves to the pinned manifest and the shards when its
+  imagefolder is deleted, which `refresh=redownload` does. `pz_backup_sources refresh=redownload`
+  deletes it too, with a warning, when a manifest it pages again is not the one it found: the
+  manifests it pages are the build's own.
+- **A forced download removes the imagefolder before it replaces the manifest.** `pz_planktonzilla
+  refresh=redownload` removes a source's imagefolder at that source's turn, but it settles the
+  manifests of every selected source before the first import. A run that stopped in between left a
+  new manifest under an old imagefolder, which the next run, judging it complete by its count,
+  joined to rows that were not its own, with nothing to show for it. With a backup in use the
+  importer now removes the imagefolder itself, with a warning, just before a manifest it was laid
+  out from is replaced, by the pinned copy or by a manifest EcoTaxa pages again that differs from
+  it: a run that stops in between leaves the old manifest without an imagefolder, which the next run
+  builds. A manifest installed where there was none, under an imagefolder that holds vignettes, is
+  said to be taken for the one they were laid out from, and nothing is removed. Under
+  `raw_files_from=origin` the manifest is paged over the old one as before this change, so an
+  interrupted `refresh=redownload` there can still leave a manifest paged again under the old
+  imagefolder.
+- **The kept-manifest warning is given once per run.** `pz_planktonzilla` settles the manifests
+  before the first import and again at the source's turn, so the seven manifests of the four sources
+  gave fourteen warnings for seven things to say. A manifest that is kept is now a warning the first
+  time an importer says so, and one line at `INFO` after that. The warning is given before the
+  backup is asked anything, so it cannot know whether the account is let in, and it is written for
+  both: it names the command that rebuilds that one source (`pz_planktonzilla base=local
+  'sources=[<source>]' refresh=redownload`), says what the same command does for an account without
+  access (every vignette from the vault again, or, under `backup_only`, an error), and tells nobody
+  to delete an imagefolder.
+- **`pz_import_dataset` obtains the Tara Pacific manifests itself.** Only `pz_planktonzilla` fetched
+  them, before the first import, and `pz_import_dataset` runs the import alone: on a fresh
+  `data_dir` it failed with a `FileNotFoundError` for a manifest nothing had asked for. The import
+  now obtains them before it lays out the vignettes. With a backup in use it settles every manifest
+  against its pin, once per importer, by the rule above. Without one it pages only a manifest that
+  is missing, so an import with its manifests on disk asks and writes what it always did.
 - **`planktonset1.0` has three routes** (backup, `archive_mirrors`, NCEI), and an `archive_mirrors`
   entry can no longer point at the backup: see the 2026-12-20 update of KI-30.
 - **What the backup tool must never do: copy the backup from itself.** On the default route an
@@ -1759,10 +1840,26 @@ Consequences, stated plainly:
   source, `pz_backup_sources` says whether the committed pins still describe the repo, and
   `update_pins=true` rewrites them from the manifest it uploaded and the commit that followed. It
   refuses on a dry run or with `push_to_hub=false` (no commit to pin), after a failed source (the
-  commit may hold that source's files replaced while the manifest keeps its old record), when the
-  repo's tree at that commit is not what the manifest describes, and, for the packaged file, when
-  the pins would name another repo or drop a source they describe (`pins_path` lifts the last two).
-  Pins without a source stop its import at construction, so these are refusals and not warnings.
+  commit may hold that source's files replaced while the manifest keeps its old record), when no
+  pins can be derived from the manifest (a record that does not list its files) or the pins file
+  cannot be opened, when the repo's tree at that commit is not what the manifest describes, and,
+  for the packaged file, when the pins would name another repo, drop a source they describe or keep
+  one without any of its files (`pins_path` lifts the last three). The tree is checked from one
+  listing of the commit; a file the listing gives no sha256 for (one kept in plain git, outside LFS)
+  is downloaded at that commit and hashed unless the staged copy vouches for it, and a download that
+  fails refuses the write too. Pins without a source stop its import at construction, so these are
+  refusals and not warnings. What the new pins change for a build is something else: the Hub is not
+  the publishers, and whether to commit is the reader's call. So it is said before the write, at
+  `WARNING`, source by source and file by file, with the sources this run backed up itself told
+  from those whose record it took from the Hub.
+- **The backup tool stops before it uploads what it cannot vouch for.** A run merges its sources
+  into the `manifest.json` the Hub holds, read at the head commit, so one that is there and is not
+  a JSON object stops the run: read as an empty one, it would upload a manifest of this run's
+  sources alone. A source whose importer names no file to copy fails (`no file to back up`):
+  synced, the empty list would delete its folder on the Hub. A `pins_path` that is a directory is
+  refused before the run starts. And the refresh command the report prints names `repo_id=<repo>`
+  for a repo other than `mofomo/raw-plankton-datasets`, since pins refreshed against the default
+  repo would describe another backup.
 - **A copy supplied by hand is preserved, not served.** A source backed up while a hand-downloaded
   archive shadows its download is recorded with that archive, by the route `manual`. A build finds
   a file of the backup by the address its publisher serves it at, and such a copy has none: pins

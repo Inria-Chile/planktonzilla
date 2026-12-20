@@ -136,9 +136,14 @@ update_pins: false
 # shipped with the package (planktonzilla/dataset_import/raw_backup_pins.json), which
 # every default build reads: writing it is refused when the pins would name another
 # repo_id, no longer hold a source it describes, or hold one without any of its files. A
-# path names a pins file of your own, e.g. for a backup kept in another repo (a build
-# selects it with dataset_import.backup_pins), and lifts these refusals. It must name a
-# file: a directory is refused before the run starts.
+# path names a pins file of your own, e.g. for a backup kept in another repo, and lifts
+# these refusals. It must name a file: a directory is refused before the run starts. An
+# import selects that file with
+#   pz_import_dataset ... dataset_import.backup_pins=<path>
+# and a build, quoted as shown, with
+#   pz_planktonzilla 'import_overrides=["dataset_import.backup_pins=<path>"]'
+# (on a build's own command line, dataset_import.backup_pins=<path> is refused by Hydra,
+# and the +dataset_import.backup_pins=<path> it suggests is refused by the run).
 pins_path: null
 
 # =================================================================== notes ===
