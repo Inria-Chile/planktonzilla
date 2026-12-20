@@ -260,6 +260,8 @@ def test_planktonset1_under_backup_only_refuses_an_archive_the_pins_do_not_hold(
         importer._download_and_extract()
 
     assert "«planktonset1.0»" in str(refused.value)
+    assert "Set raw_files_from=backup to" in str(refused.value), "the way out"
+    assert "raw_files_from=origin to skip the backup" in str(refused.value)
     assert web.requests == [] and hub.calls == []
 
 
@@ -402,6 +404,30 @@ def test_planktonset1_under_backup_only_lists_and_probes_the_backup_alone(tmp_pa
 
     assert (result.kind, result.location, result.ok) == ("backup", importer.backup.url(entry), False)
     assert probes.asked == []
+
+
+def test_under_backup_only_the_preflight_of_an_archive_the_pins_do_not_hold_probes_neither_the_mirror_nor_ncei(
+    tmp_path, hub, monkeypatch
+):
+    # The run refuses the archive whatever a mirror answers: a pre-flight that found the mirror reachable would be
+    # promising a run that stops before its first download. The mirror is not even listed: it is no route of this run.
+    hub.add("planktonset1.0/some-other-file.txt", b"not the archive")
+    importer = compose_importer(
+        "planktonset1", tmp_path / "data", MIRROR, pins=hub.write_pins(tmp_path / "pins"), raw_files_from="backup_only"
+    )
+    ncei = compose_importer("planktonset1", tmp_path, raw_files_from="origin").download_uris
+    probes = Probes().install(monkeypatch)
+
+    assert importer.download_targets() == [("url", ncei)]
+    assert importer.probe_downloads() == [
+        di.ProbeResult(
+            kind="url",
+            location=ncei,
+            ok=False,
+            detail="not in the backup pins; raw_files_from=backup_only forbids taking it from the publisher",
+        )
+    ]
+    assert probes.asked == [] and hub.calls == []
 
 
 def test_planktonset1_under_origin_lists_the_mirror_and_ncei_as_it_always_did(tmp_path, hub):
@@ -635,6 +661,8 @@ def test_a_fairdata_source_whose_package_is_not_pinned(tmp_path, hub, monkeypatc
         with pytest.raises(RuntimeError, match="is not in the backup pins") as refused:
             importer._download_and_extract()
         assert f"{importer.fairdata_pid}.zip" in str(refused.value) and "«sykezooscan2024»" in str(refused.value)
+        assert "Set raw_files_from=backup to" in str(refused.value), "the way out"
+        assert "raw_files_from=origin to skip the backup" in str(refused.value)
         assert etsin.resolved == []
         assert (probe.kind, probe.ok) == ("fairdata", False) and probes.asked == []
         assert _said(log, logging.INFO, "not in the backup pins") == [], "an error, and said once: by the error"

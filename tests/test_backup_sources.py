@@ -39,6 +39,7 @@ import logging
 import lzma
 import os
 import re
+import subprocess
 import sys
 import tarfile
 import tomllib
@@ -491,6 +492,42 @@ def test_a_run_asked_for_another_route_than_the_publishers_is_refused_up_front(t
     with pytest.raises(ValueError, match=rf"raw_files_from='{route}' cannot be honoured.*never copied from itself"):
         bs.backup_sources(_cfg(tmp_path, ["zoolake"], raw_files_from=route, push_to_hub=True), api=api)
     assert api.mock_calls == [] and not (tmp_path / "staging").exists()
+
+
+def test_the_tools_config_has_no_importer_node_of_its_own(tmp_path):
+    # What the refusal below rests on: a `dataset_import` node on this command is always one somebody typed.
+    assert "dataset_import" not in _compose("backup_sources", [f"data_dir={tmp_path}"])
+
+
+# Made up for the test, in the shape of a Hub token: nobody's.
+MADE_UP_TOKEN = "hf_madeUpForThisTestAndNobodys0123"
+
+
+@pytest.mark.parametrize("key, typed", [("raw_files_from", "origin"), ("hf_token", MADE_UP_TOKEN)], ids=["a route", "a token"])
+def test_an_importer_setting_typed_on_the_tools_own_line_is_refused_before_anything_is_built(tmp_path, monkeypatch, key, typed):
+    # `dataset_import.raw_files_from=origin` is refused by Hydra, which suggests the `+`. With it the line
+    # composes into a node the tool never reads: each importer is composed from its own source's block, and
+    # the setting would be dropped without a word.
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}", f"+dataset_import.{key}={typed}"])
+    assert list(cfg.dataset_import) == [key] and cfg.push_to_hub is True
+    monkeypatch.setattr(bs.mk, "instantiate_selected", lambda *args: pytest.fail("no importer may be built"))
+    api = recording_api()
+
+    with pytest.raises(ValueError) as refusal:
+        bs.backup_sources(cfg, api=api)
+
+    assert str(refusal.value) == (
+        f"The configuration of this run holds a `dataset_import` node (dataset_import.{key}), which pz_backup_sources "
+        "does not read: it composes every source's importer from that source's own overrides, so a setting typed as "
+        "+dataset_import.<key>=<value> on its command line changes nothing. There is no route to choose: the importers "
+        "always take their raw files from the publishers (raw_files_from=origin), whatever the configuration says. Any "
+        "other setting of the importers goes, spelled dataset_import.<key>=<value>, inside import_overrides=[...] (for "
+        "every source) or inside the extra_overrides of a registry entry (for that source). The account the run reads "
+        "and writes the Hub with is its hf_token: HF_TOKEN unless the command line sets it, else the login "
+        "`hf auth login` saved."
+    )
+    assert MADE_UP_TOKEN not in str(refusal.value), "a setting is named by its key: its value may be a token"
+    assert api.mock_calls == [] and not (tmp_path / "raw_backup").exists()
 
 
 @pytest.mark.parametrize("route", [None, "origin"])
@@ -1034,17 +1071,37 @@ def _importers_that_read_the_backup(tmp_path):
         "a backup sidecar": FakeImporter(
             tmp_path, targets=[("url", "https://example.org/data.zip")], sidecars=[copy_in_backup]
         ),
+        # An importer whose download_targets() does not list its sidecars, as one that overrides it without
+        # super() does (Lensless; the Fairdata base on its PID branch): only sidecar_targets() gives it away.
+        "a backup sidecar only": FakeImporter(
+            tmp_path,
+            targets=[("url", "https://example.org/data.zip")],
+            sidecars=[copy_in_backup],
+            download_targets=lambda: [("url", "https://example.org/data.zip")],
+        ),
     }
 
 
-@pytest.mark.parametrize("case", ["a backup in use", "a backup target", "a backup sidecar"])
+# What gives each importer away, in the words of the refusal.
+_READS_THE_BACKUP_BY = {
+    "a backup in use": f"it reads {_pinned_backup().description}",
+    "a backup target": "download_targets() lists 1 file(s) of the backup",
+    "a backup sidecar": "sidecar_targets() lists 1 file(s) of the backup",
+    "a backup sidecar only": "sidecar_targets() lists 1 file(s) of the backup",
+}
+
+
+@pytest.mark.parametrize("case", ["a backup in use", "a backup target", "a backup sidecar", "a backup sidecar only"])
 def test_a_source_whose_importer_reads_the_backup_is_refused_not_staged_without_those_files(tmp_path, monkeypatch, case):
     importer = _importers_that_read_the_backup(tmp_path)[case]
     monkeypatch.setattr(bs, "obtain_url", lambda *a, **k: pytest.fail("nothing may be fetched for a refused source"))
     monkeypatch.setattr(bs, "probe_url", lambda *a, **k: pytest.fail("nothing may be probed for a refused source"))
 
-    with pytest.raises(RuntimeError, match=r"«zoolake».*takes its files from the Hub backup.*never copied from itself"):
+    with pytest.raises(
+        RuntimeError, match=r"«zoolake».*takes its files from the Hub backup.*never copied from itself"
+    ) as refused:
         bs.collect_source({"name": "zoolake"}, importer, tmp_path / "staging" / "zoolake", timeout=5)
+    assert _READS_THE_BACKUP_BY[case] in str(refused.value)
     assert not (tmp_path / "staging").exists()
 
     # The dry run's probe refuses it the same way, and so the dry run as a whole.
@@ -1527,8 +1584,11 @@ def test_a_run_that_cannot_read_the_manifest_stops_before_it_replaces_it(tmp_pat
             b"\xff\xfe{\x00}\x00",
             "it is not valid JSON ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte)",
         ),
+        # A hand edit: merged into, a list ends the run in a traceback, and null is read as no source at all.
+        (b'{"sources": [{"whoi": {"files": []}}]}', 'its "sources" is not a JSON object of one record per source'),
+        (b'{"sources": null}', 'its "sources" is not a JSON object of one record per source'),
     ],
-    ids=["cut short", "not an object", "not UTF-8"],
+    ids=["cut short", "not an object", "not UTF-8", "sources a list", "sources null"],
 )
 def test_a_manifest_that_is_there_and_cannot_be_parsed_stops_the_run_before_it_replaces_it(
     tmp_path, monkeypatch, held, problem
@@ -1847,3 +1907,111 @@ def test_a_dry_run_probes_what_it_would_download_and_touches_nothing(tmp_path, m
     assert "A real run creates it, public" in caplog.text
 
     assert bs.backup_sources(_cfg(tmp_path, ["zoolake", "sykezooscan2024"], dry_run=True), api=api) == {}
+
+
+# --- No test reaches the network -----------------------------------------------------------------
+
+
+def test_a_run_handed_no_hub_client_fails_the_test_instead_of_building_a_real_one(tmp_path, monkeypatch, real_hub_guard):
+    # Left to itself the tool builds HfApi() for cfg.repo_id, with whatever credentials this machine holds, and a
+    # pushing run deletes from that repo whatever it did not stage: conftest.py refuses the client being built.
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a.jpg": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    runs = {
+        "a pushing run": lambda: bs.backup_sources(_cfg(tmp_path, ["zoolake"], push_to_hub=True)),
+        "a dry run": lambda: bs.plan_backup([], _cfg(tmp_path, [], dry_run=True)),
+    }
+
+    for name, run in runs.items():
+        with pytest.raises(pytest.fail.Exception) as refused:
+            run()
+        message = str(refused.value)
+        assert "backup_sources.HfApi() was called" in message and "api=FakeApi(tmp_path)" in message, name
+        assert not isinstance(refused.value, Exception), "no `except Exception` of the tool may take it for a failing Hub"
+    assert len(real_hub_guard) == 2 and not (tmp_path / "staging").exists()
+    real_hub_guard.clear()
+
+
+def test_a_request_sent_through_requests_fails_the_test_and_is_named_without_its_query(no_real_http):
+    with pytest.raises(pytest.fail.Exception) as refused:
+        requests.get("https://publisher.example/data.zip?signature=not-for-any-log", timeout=5)
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert not isinstance(refused.value, Exception)
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+GUARDS_PROBE = """
+import requests
+
+from planktonzilla.planktonzilla_dataset import backup_sources as bs
+
+
+def test_builds_the_tools_hub_client():
+    bs.HfApi()
+
+
+def test_sends_a_request():
+    requests.get("https://publisher.example/data.zip", timeout=5)
+
+
+def test_sends_a_request_and_swallows_the_refusal():
+    try:
+        requests.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+"""
+
+# In a file named as one of the two that read the real Hub on purpose: nothing is refused there. Nothing is sent
+# either: the test only looks at what it was left.
+REAL_HUB_GUARDS_PROBE = """
+import huggingface_hub
+import requests
+
+from planktonzilla.planktonzilla_dataset import backup_sources as bs
+
+
+def test_is_left_the_tools_hub_client_and_the_network():
+    assert bs.HfApi is huggingface_hub.HfApi
+    assert requests.adapters.HTTPAdapter.send.__qualname__ == "HTTPAdapter.send"
+"""
+
+
+def test_the_network_guards_of_conftest_hold_for_every_test_but_those_that_read_the_real_hub(tmp_path):
+    # They are fixtures, so what they do to a test that never asks for them only shows in a run of its own: here, of
+    # files outside this repository's tests. The rule that exempts the files reading the real Hub is the one the
+    # token fixtures of conftest.py go by.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_guards_probe.py").write_text(GUARDS_PROBE, encoding="utf-8")
+    (tmp_path / "test_datasets.py").write_text(REAL_HUB_GUARDS_PROBE, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    environment.update(PYTHONIOENCODING="utf-8", HF_HUB_OFFLINE="1")
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", "-rfE", str(tmp_path)],
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+
+    report = run.stdout + run.stderr
+    verdicts = {
+        (line.split(" ", 1)[0], line.split("::", 1)[1].split(" ", 1)[0])
+        for line in report.splitlines()
+        if line.startswith(("FAILED ", "ERROR ")) and "::" in line
+    }
+    # Each test that reaches out fails where it does so, once; the one that swallows the refusal fails as it ends.
+    assert verdicts == {
+        ("FAILED", "test_builds_the_tools_hub_client"),
+        ("FAILED", "test_sends_a_request"),
+        ("ERROR", "test_sends_a_request_and_swallows_the_refusal"),
+    }, report
+    assert "2 failed, 2 passed, 1 error" in report, report
+    assert "backup_sources.HfApi() was called" in report and "real HTTP request to https://publisher.example/data.zip" in report

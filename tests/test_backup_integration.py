@@ -32,10 +32,10 @@ every pinned file by its size and checksum alone (``FakeHub.of_pins``), which is
 pre-flight asks about. The Hub that the tool writes to is the ``FakeApi`` of
 ``test_backup_sources.py``, EcoTaxa is the ``FakeEcoTaxa`` of
 ``test_tara_pacific_backup.py``, and the publishers' probes are
-``backup_route_helpers.Probes``. No test reaches the network: besides the guard of
-``conftest.py`` on the Hub, any request that would leave through ``requests`` fails the
-test. None depends on the ``HF_TOKEN`` of the environment, which is removed for every
-test here.
+``backup_route_helpers.Probes``. No test reaches the network: the guards of
+``conftest.py`` fail a test that reaches the Hub, builds the tool a real Hub client, or
+sends any request through ``requests``. None depends on the ``HF_TOKEN`` of the
+environment, which is removed for every test here.
 """
 
 import logging
@@ -46,7 +46,7 @@ from types import SimpleNamespace
 
 import hydra
 import pytest
-import requests
+from huggingface_hub import constants as hub_constants
 from humanize import naturalsize
 from hydra.core.global_hydra import GlobalHydra
 
@@ -84,27 +84,6 @@ def no_ambient_token(monkeypatch):
     """No test here may behave differently where ``HF_TOKEN`` is set: the run and importer configs read it."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
-
-
-@pytest.fixture(autouse=True)
-def no_real_http(monkeypatch):
-    """Fail a test that would send a real request through ``requests``.
-
-    The probes of the publishers are doubles here, and so is EcoTaxa. Whatever goes
-    around them (a probe nobody replaced, a download in what should be a dry run) would
-    reach the real host, so the one door every ``requests`` call leaves by is a refusal.
-    The refusal is ``pytest.fail``, which no ``except Exception`` of the code under test
-    swallows; one that was swallowed all the same fails the test when it ends.
-    """
-    sent = []
-
-    def refuse(adapter, request, **kwargs):
-        sent.append(request.url.split("?", 1)[0])
-        pytest.fail(f"This test was about to send a real HTTP request to {sent[-1]}. No test may use the network.")
-
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse)
-    yield sent
-    assert sent == [], "a real HTTP request was attempted, and its refusal swallowed by the code under test"
 
 
 @pytest.fixture(scope="module")
@@ -376,7 +355,8 @@ def test_under_backup_only_a_refused_backup_blocks_the_run_and_no_publisher_is_a
     blocked = [name for name in SOURCES if _read_by_importers(packaged_pins, name)]
     failed = [check for check in run.checks if not check.ok and check.blocking]
     assert [check.name for check in failed] == [f"download:{name}" for name in blocked] and len(blocked) == 20
-    folder = f"https://huggingface.co/datasets/{packaged_pins['repo_id']}/resolve/{packaged_pins['revision']}"
+    # Built by the client, which follows HF_ENDPOINT.
+    folder = f"{hub_constants.ENDPOINT}/datasets/{packaged_pins['repo_id']}/resolve/{packaged_pins['revision']}"
     for name, check in zip(blocked, failed):
         # Every pinned file of the source failed, the first of them is shown with the reason and its remedy.
         pinned = _read_by_importers(packaged_pins, name)

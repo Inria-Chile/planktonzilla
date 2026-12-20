@@ -33,6 +33,7 @@ import traceback
 from pathlib import Path
 
 import pytest
+from huggingface_hub import constants as hub_constants
 
 import planktonzilla.dataset_import.dataset_importer as di
 from planktonzilla.dataset_import import source_backup
@@ -403,6 +404,9 @@ def test_a_pinned_archive_comes_from_the_backup_and_the_publisher_is_never_asked
     assert os.path.isabs(copy) and Path(copy).read_bytes() == ARCHIVE
     assert importer.extracted_dirs == copy
     assert [(call.filename, call.revision, call.outcome) for call in hub.downloads] == [(entry.path, hub.revision, "written")]
+    # The importer was built with show_progress=False, and its fetch is told so: else the client draws a bar of its
+    # own for every transfer from the Hub, in every cluster log.
+    assert [call.tqdm_class is not None for call in hub.downloads] == [True]
     assert _said(log, logging.WARNING) == []
 
 
@@ -649,6 +653,15 @@ def test_several_urls_with_no_pinned_copy_are_named_in_one_line(tmp_path, hub, m
     assert _said(log, logging.INFO, "not in the backup pins") == [
         f"«tiny»: {first}, {second} are not in the backup pins ({importer.backup.description}): taking them from the publisher."
     ]
+    # Each of the two downloads goes back to its own slot, around the copy from the backup: the blob of each is
+    # named after its URL, so two paths swapped on their way back would reach extract() in the other's place.
+    assert publisher.extract_calls == [
+        [
+            os.path.abspath(publisher.blob(importer.raw_dir, first)),
+            _copy_path(importer, pinned),
+            os.path.abspath(publisher.blob(importer.raw_dir, second)),
+        ]
+    ]
 
 
 def test_backup_only_refuses_a_url_with_no_pinned_copy_before_anything_is_fetched(tmp_path, hub, monkeypatch):
@@ -661,7 +674,9 @@ def test_backup_only_refuses_a_url_with_no_pinned_copy_before_anything_is_fetche
         importer._download_and_extract()
 
     assert unpinned in str(refused.value) and pinned.origin not in str(refused.value)
-    assert "«tiny»" in str(refused.value) and "raw_files_from=backup" in str(refused.value)
+    # The way out, both of them: "raw_files_from=backup" alone is also the start of the words "raw_files_from=backup_only".
+    assert "«tiny»" in str(refused.value) and "Set raw_files_from=backup to" in str(refused.value)
+    assert "raw_files_from=origin to skip the backup" in str(refused.value)
     assert hub.calls == [], "not even the file the backup holds: the import cannot finish"
     assert publisher.download_calls == []
 
@@ -983,7 +998,8 @@ def test_a_pinned_url_is_one_backup_target_and_an_unpinned_one_stays_a_url(tmp_p
 
     importer = _importer(tmp_path, hub, [pinned.origin, unpinned])
 
-    location = f"https://huggingface.co/datasets/{hub.repo_id}/resolve/{hub.revision}/tiny/archive.zip"
+    # Built by the client, which follows HF_ENDPOINT.
+    location = f"{hub_constants.ENDPOINT}/datasets/{hub.repo_id}/resolve/{hub.revision}/tiny/archive.zip"
     assert importer.backup_target(pinned) == ("backup", location)
     assert importer.target_for(pinned.origin) == ("backup", location)
     assert importer.target_for(unpinned) == ("url", unpinned)
@@ -1022,7 +1038,7 @@ def test_a_backup_target_is_asked_about_on_the_hub_and_reported_with_its_pinned_
     probes = Probes().install(monkeypatch)
     importer = _importer(tmp_path, hub, entry.origin)
 
-    [result] = importer.probe_downloads()
+    [result] = importer.probe_downloads(timeout=7)
 
     assert (result.kind, result.location, result.ok, result.size, result.warning) == (
         "backup",
@@ -1033,6 +1049,7 @@ def test_a_backup_target_is_asked_about_on_the_hub_and_reported_with_its_pinned_
     )
     assert "sha256 confirmed by the Hub" in result.detail
     assert [call.function for call in hub.calls] == [METADATA], "one metadata request, and nothing is downloaded"
+    assert [call.timeout for call in hub.calls] == [7], "the pre-flight's timeout is the Hub's too"
     assert probes.asked == [], "the publisher is not asked about a file the run does not take from it"
     assert not importer.raw_dir.exists(), "a pre-flight leaves nothing on disk"
 
@@ -1164,6 +1181,42 @@ def test_under_backup_only_a_url_with_no_pinned_copy_is_failed_without_being_pro
 
     allowed = _importer(tmp_path, hub, [pinned.origin, unpinned]).probe_downloads()
     assert allowed[1] == probes.result("url", unpinned) and probes.asked == [("url", unpinned)]
+
+
+class _LegacyMirrorImporter(PlainImporter):
+    """A subclass that overrides ``download_targets`` without ``super()``: it lists its mirrors whatever the route."""
+
+    SUPPORTS_ARCHIVE_MIRRORS = True
+
+    def download_targets(self):
+        return [("mirror", mirror.url) for mirror in self.archive_mirrors] + [("url", self.download_uris)]
+
+
+def test_under_backup_only_a_mirror_a_subclass_lists_itself_is_failed_without_being_probed(tmp_path, hub, monkeypatch):
+    """As a URL with no pinned copy: the run refuses the file whatever the mirror answers."""
+    hub.add("tiny/archive.zip", ARCHIVE)
+    unpinned = "https://publisher.example/tiny/added-later.tar.gz"
+    mirror = "https://mirror.example/tiny/added-later.tar.gz"
+    probes = Probes().install(monkeypatch)
+    importer = _importer(
+        tmp_path,
+        hub,
+        unpinned,
+        cls=_LegacyMirrorImporter,
+        raw_files_from="backup_only",
+        archive_mirrors=[{"url": mirror, "sha256": "0" * 64, "size": 1}],
+    )
+
+    results = importer.probe_downloads()
+
+    assert [(result.kind, result.location, result.ok) for result in results] == [
+        ("mirror", mirror, False),
+        ("url", unpinned, False),
+    ]
+    assert {result.detail for result in results} == {
+        "not in the backup pins; raw_files_from=backup_only forbids taking it from the publisher"
+    }
+    assert probes.asked == [] and hub.calls == []
 
 
 class _OwnFileImporter(PlainImporter):

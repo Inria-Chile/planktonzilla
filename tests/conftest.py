@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 
 import pytest
+import requests
 from huggingface_hub import constants as hub_constants
 from hydra.core.global_hydra import GlobalHydra
 
 from planktonzilla.dataset_import import source_backup
+from planktonzilla.planktonzilla_dataset import backup_sources
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +39,7 @@ def hydra_conf_path():
 
 @pytest.fixture(autouse=True)
 def real_hub_guard(request, monkeypatch):
-    """Fail any test that reaches the real Hugging Face Hub through ``source_backup``.
+    """Fail any test that reaches the real Hugging Face Hub through ``source_backup``, or builds the tool a client of it.
 
     Every import takes its raw files from the Hub backup unless told otherwise, the repo
     behind it is gated, and a developer's container has ``HF_TOKEN`` set. A test that
@@ -50,8 +52,16 @@ def real_hub_guard(request, monkeypatch):
         ``source_backup.fetch_backup_file`` / ``probe_backup_file``;
       * a test of the publisher route says so (``raw_files_from="origin"``).
 
+    The Hub client of ``pz_backup_sources`` is a refusal too, when it is built: the tool
+    makes its own (``api or HfApi()``) when it is handed none, and that client talks to
+    the repo the config names with whatever credentials it finds, so a run left to it
+    would read the real backup and, pushing, delete from it what the test did not stage.
+    A test of the tool hands it a stand-in (``api=FakeApi(tmp_path)`` of
+    ``test_backup_sources.py``). The files that read the real Hub on purpose
+    (:func:`reads_the_real_hub`) are left that client.
+
     The refusal is ``pytest.fail``, whose exception is not an ``Exception``: the code
-    around these two calls catches ``Exception`` to turn a failing Hub into a fallback to
+    around these calls catches ``Exception`` to turn a failing Hub into a fallback to
     the publisher, and would file an ordinary error as one more reason to fall back. A
     refusal that was swallowed all the same (``except BaseException``, a bare thread)
     fails the test when it ends.
@@ -81,8 +91,21 @@ def real_hub_guard(request, monkeypatch):
 
         return refuse
 
+    def refusing_client(*args, **kwargs):
+        # Nothing of what it was given, which may hold a token.
+        message = (
+            "This test was about to build a client of the real Hugging Face Hub: backup_sources.HfApi() was called, "
+            "because pz_backup_sources was handed no client of its own. No test may use the network. Pass the tool "
+            "a stand-in for the Hub, api=FakeApi(tmp_path) of tests/test_backup_sources.py, wherever it takes one "
+            "(backup_sources(cfg, api=...), plan_backup(importers, cfg, api=...))."
+        )
+        refused.append(message)
+        pytest.fail(message)
+
     for function in ("hf_hub_download", "get_hf_file_metadata"):
         monkeypatch.setattr(source_backup, function, refusing(function))
+    if not reads_the_real_hub(request.node):
+        monkeypatch.setattr(backup_sources, "HfApi", refusing_client)
     failed_before = request.session.testsfailed
     yield refused
     # A test already reported as failed is not failed a second time here.
@@ -219,3 +242,36 @@ def no_saved_hub_login(request, monkeypatch, tmp_path_factory):
     monkeypatch.setattr(hub_constants, "HF_STORED_TOKENS_PATH", str(home / "stored_tokens"), raising=False)
     monkeypatch.delenv("HF_OIDC_RESOURCE", raising=False)
     yield home / "token"
+
+
+@pytest.fixture(autouse=True)
+def no_real_http(request, monkeypatch):
+    """Fail a test that would send a real request through ``requests``.
+
+    The publishers, EcoTaxa and Fairdata are doubles wherever a test needs them, and so
+    are the probes of them. Whatever goes around a double (a probe nobody replaced, a
+    download in what should be a dry run) would reach the real host, so the one door
+    every ``requests`` call leaves by is a refusal, in every test. The Hub's client
+    does not leave by it: :func:`real_hub_guard` stands in its way. The refusal is
+    ``pytest.fail``, which no ``except Exception`` of the code under test swallows; one
+    that was swallowed all the same fails the test when it ends. The files that read the
+    real Hub (:func:`reads_the_real_hub`) are left the network, which they use on purpose.
+
+    Yields the addresses refused so far, without their query (which may be signed): a
+    test of the guard itself trips it on purpose and empties the list.
+    """
+    sent = []
+    if reads_the_real_hub(request.node):
+        yield sent
+        return
+
+    def refuse(adapter, prepared, **kwargs):
+        sent.append(prepared.url.split("?", 1)[0])
+        pytest.fail(f"This test was about to send a real HTTP request to {sent[-1]}. No test may use the network.")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse)
+    failed_before = request.session.testsfailed
+    yield sent
+    # A test already reported as failed is not failed a second time here.
+    if sent and request.session.testsfailed == failed_before:
+        pytest.fail(f"A real HTTP request to {sent[0]} was attempted, and its refusal swallowed by the code under test.")

@@ -175,7 +175,8 @@ def test_a_config_built_by_hand_without_the_key_gets_todays_blocks(tmp_path, mon
         )
         for entry in selected
     ]
-    assert not any("raw_files_from" in override for block in blocks for override in block)
+    # By the key: a value (the data_dir, a temporary directory's path) may hold the words.
+    assert not any(str(override).split("=", 1)[0].endswith("raw_files_from") for block in blocks for override in block)
 
 
 @pytest.mark.parametrize("route", source_backup.RAW_FILES_FROM)

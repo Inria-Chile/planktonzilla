@@ -54,6 +54,7 @@ from planktonzilla.planktonzilla_dataset import backup_sources, make_planktonzil
 from .backup_doubles import (
     DOWNLOAD,
     GATED,
+    OFFLINE,
     UNREACHABLE,
     FakeClock,
     FakeHub,
@@ -2122,6 +2123,51 @@ def test_a_refusal_is_not_waited_for(tmp_path, hub, monkeypatch, log):
     assert f"The backup could not serve «{first.name}», «{last.name}» (" in warning
     assert warning.count(f"the repo {hub.repo_id} is gated") == 1
     assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=0, vault=3, on_disk=0, failed=0, of=3)]
+
+
+def test_offline_mode_is_never_waited_for_and_both_shards_go_to_the_vault(tmp_path, hub, monkeypatch, log):
+    """A Hub client in offline mode asked the Hub nothing, and no wait in this process ends that.
+
+    The client reads ``HF_HUB_OFFLINE`` once, when it is imported. Waited out like an
+    outage, it cost each shard its whole series of cool-downs: twenty minutes a shard,
+    for a setting. The first shard is given up at once, the second by the memory of the
+    first without a request, and the vault is walked as it is for a refusal.
+    """
+    importer, [first, last], ecotaxa = _scenario(tmp_path, hub, monkeypatch, shards=HALVES, vault=VAULT, max_download_retries=3)
+    waits = _patient(importer, monkeypatch)
+    hub.fail(OFFLINE)
+
+    _build(importer)
+
+    assert waits == []
+    assert _fetched(hub) == [first.name] and len(hub.calls) == 1, "the second shard was answered from the memory of the first"
+    assert tree(importer.imagefolder_dir) == IMPORTED
+    assert ecotaxa.vault_requests == ["a/1.jpg", "a/2.jpg", "b/3.jpg"]
+    [warning] = _to_the_vault(log)
+    assert warning.startswith(f"«{SOURCE}»: 3 vignette(s) are fetched from the EcoTaxa vault, one request each.")
+    assert f"The backup could not serve «{first.name}», «{last.name}» (" in warning
+    assert warning.count("the Hub client is in offline mode") == 1 and "unset HF_HUB_OFFLINE" in warning
+    assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=0, vault=3, on_disk=0, failed=0, of=3)]
+
+
+def test_under_backup_only_offline_mode_stops_the_build_at_the_first_shard_without_a_wait(tmp_path, hub, monkeypatch):
+    importer, [first, _], ecotaxa = _scenario(
+        tmp_path, hub, monkeypatch, mode="backup_only", shards=HALVES, vault=VAULT, max_download_retries=3
+    )
+    waits = _patient(importer, monkeypatch)
+    hub.fail(OFFLINE)
+
+    with pytest.raises(RuntimeError) as raised:
+        _build(importer)
+
+    message = str(raised.value)
+    assert f"«{first.path}»" in message and "unset HF_HUB_OFFLINE" in message
+    assert "raw_files_from=backup_only forbids" in message and REMEDY in message
+    assert raised.value.__cause__.lasting is True
+    assert waits == []
+    assert _fetched(hub) == [first.name]
+    assert tree(importer.imagefolder_dir) == {}
+    assert not ecotaxa.asked
 
 
 # --- import_dataset(): all that pz_import_dataset runs ---------------------------------------

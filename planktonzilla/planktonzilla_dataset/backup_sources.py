@@ -1157,8 +1157,10 @@ def read_remote_manifest(api, repo_id: str, *, token) -> dict:
 
     Raises:
         OSError: If the copy the client returned cannot be opened.
-        RuntimeError: If it is not valid JSON, or not a JSON object; the message names
-            the repo, the commit and the copy that was read.
+        RuntimeError: If it is not valid JSON, not a JSON object, or holds a ``sources``
+            that is not one (a hand edit, which the merge would take for no source at
+            all, or fail on after the uploads); the message names the repo, the commit
+            and the copy that was read.
     """
     try:
         head = api.repo_info(repo_id, repo_type="dataset", token=token).sha
@@ -1176,9 +1178,12 @@ def read_remote_manifest(api, repo_id: str, *, token) -> dict:
     except ValueError as e:  # bytes that are not UTF-8 text, or text that is not JSON
         problem, cause = f"it is not valid JSON ({e})", e
     else:
-        if isinstance(manifest, dict):
+        if not isinstance(manifest, dict):
+            problem = "it is valid JSON but not an object"
+        elif "sources" in manifest and not isinstance(manifest["sources"], dict):
+            problem = 'its "sources" is not a JSON object of one record per source'
+        else:
             return manifest
-        problem = "it is valid JSON but not an object"
     raise RuntimeError(
         f"The manifest of {repo_id} at commit {head} cannot be used: {problem}. It was read from {path}. A run merges "
         "its sources into that manifest and uploads the result, so with this one the card and the manifest would lose "
@@ -1501,10 +1506,11 @@ def refuse_unusable_settings(cfg) -> None:
     """Reject, before anything is composed or fetched, the settings this command cannot honour.
 
     Raises:
-        ValueError: For a ``raw_files_from`` other than ``origin``, for
-            ``update_pins`` on a run that makes no commit to pin, and for a
-            ``pins_path`` that names a directory (found out otherwise at the end of
-            the run, after every upload).
+        ValueError: For a ``raw_files_from`` other than ``origin``, for a
+            ``dataset_import`` node on the run (named by its keys, never their values:
+            one may be a token), for ``update_pins`` on a run that makes no commit to
+            pin, and for a ``pins_path`` that names a directory (found out otherwise
+            at the end of the run, after every upload).
     """
     route = cfg.get("raw_files_from")
     if route not in (None, "origin"):
@@ -1512,6 +1518,24 @@ def refuse_unusable_settings(cfg) -> None:
             f"pz_backup_sources copies every source from its publisher: raw_files_from={route!r} cannot be honoured, "
             "because a backup is never copied from itself. Leave it unset (the importers are built with "
             "raw_files_from=origin whatever the configuration says)."
+        )
+    # No such node is in the tool's own config, as in no build command's: one appears when an importer's setting is
+    # typed on the command line (+dataset_import.<key>=<value>, the form Hydra suggests for the plain key). It
+    # composes without a word, and no importer is built from it: each is composed from its own source's block.
+    node = cfg.get("dataset_import")
+    if node is not None:
+        keys = [f"dataset_import.{key}" for key in node] if isinstance(node, DictConfig) else []
+        more = f", +{len(keys) - 3} more" if len(keys) > 3 else ""
+        found = f" ({', '.join(keys[:3])}{more})" if keys else ""
+        raise ValueError(
+            f"The configuration of this run holds a `dataset_import` node{found}, which pz_backup_sources does not "
+            "read: it composes every source's importer from that source's own overrides, so a setting typed as "
+            "+dataset_import.<key>=<value> on its command line changes nothing. There is no route to choose: the "
+            "importers always take their raw files from the publishers (raw_files_from=origin), whatever the "
+            "configuration says. Any other setting of the importers goes, spelled dataset_import.<key>=<value>, inside "
+            "import_overrides=[...] (for every source) or inside the extra_overrides of a registry entry (for that "
+            "source). The account the run reads and writes the Hub with is its hf_token: HF_TOKEN unless the command "
+            "line sets it, else the login `hf auth login` saved."
         )
     if cfg.get("update_pins", False) and cfg.dry_run:
         raise ValueError(
