@@ -17,7 +17,9 @@ They pin:
   (f) the manifest and the card: provenance, license and citation per source, and no
       local path in anything published.
 
-All network and Hub access is faked.
+All network and Hub access is faked. Beside them stand the tests of the network guard
+of ``conftest.py``: the requests it lets go ahead are for this machine alone, a server
+on 127.0.0.1 that a test starts itself or a port where nothing need answer.
 """
 
 import pyrootutils
@@ -29,7 +31,9 @@ root = pyrootutils.setup_root(
     dotenv=True,
 )
 
+import asyncio
 import bz2
+import contextlib
 import datetime
 import gzip
 import hashlib
@@ -42,17 +46,22 @@ import re
 import subprocess
 import sys
 import tarfile
+import threading
 import tomllib
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec
 
+import aiohttp
+import httpx2
 import hydra
 import pytest
 import requests
 from datasets.utils.file_utils import hash_url_to_filename
 from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_url
+from huggingface_hub import constants as hub_constants
 from huggingface_hub.errors import (
     GatedRepoError,
     LocalEntryNotFoundError,
@@ -74,6 +83,11 @@ from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
 from planktonzilla.planktonzilla_dataset.frepj_tables import FREPJ_TABLE_MANIFEST
 
 from .backup_doubles import GATED, MISSING
+
+try:
+    import httpx
+except ImportError:  # Guarded by conftest.py where it is installed; nothing of this project needs it.
+    httpx = None
 
 CONTENT = bytes(range(256)) * 64  # 16 KiB that no compression or framing check mistakes for anything
 
@@ -1946,8 +1960,193 @@ def test_a_request_sent_through_requests_fails_the_test_and_is_named_without_its
     no_real_http.clear()
 
 
+# One GET through each client the guard of conftest.py stands in the way of: the status and the body of the answer.
+# None of them reads the proxy or the credentials of this machine (``trust_env``): a test names its own proxy.
+
+
+def _get_through_requests(url, proxy=None):
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(url, proxies={"http": proxy, "https": proxy} if proxy else None, timeout=5)
+        return response.status_code, response.content
+
+
+def _get_through(client):
+    def get(url, proxy=None):
+        with client.Client(trust_env=False, proxy=proxy) as session:
+            response = session.get(url, timeout=5)
+            return response.status_code, response.content
+
+    return get
+
+
+def _get_asynchronously_through(client):
+    def get(url, proxy=None):
+        async def send():
+            async with client.AsyncClient(trust_env=False, proxy=proxy) as session:
+                response = await session.get(url, timeout=5)
+                return response.status_code, response.content
+
+        return asyncio.run(send())
+
+    return get
+
+
+def _get_through_aiohttp(url, proxy=None):
+    async def send():
+        async with (
+            aiohttp.ClientSession(trust_env=False) as session,
+            session.get(url, proxy=proxy, timeout=aiohttp.ClientTimeout(total=5)) as response,
+        ):
+            return response.status, await response.read()
+
+    return asyncio.run(send())
+
+
+_NO_HTTPX = pytest.mark.skipif(httpx is None, reason="httpx is not installed here, and conftest.py guards it only where it is")
+THE_OTHER_CLIENTS = [
+    pytest.param(_get_through(httpx2), id="httpx2"),
+    pytest.param(_get_asynchronously_through(httpx2), id="httpx2-async"),
+    pytest.param(_get_through(httpx), id="httpx", marks=_NO_HTTPX),
+    pytest.param(_get_asynchronously_through(httpx), id="httpx-async", marks=_NO_HTTPX),
+    pytest.param(_get_through_aiohttp, id="aiohttp"),
+]
+EVERY_CLIENT = [pytest.param(_get_through_requests, id="requests"), *THE_OTHER_CLIENTS]
+
+
+@pytest.mark.parametrize("get", THE_OTHER_CLIENTS)
+def test_a_request_sent_through_httpx2_httpx_or_aiohttp_fails_the_test_and_is_named_without_its_query(no_real_http, get):
+    # httpx2 is what the Hub's client speaks (an HfApi, push_to_hub, load_dataset of a Hub repo), aiohttp what the
+    # importers' DownloadManager does under datasets and fsspec: the same refusal as the one of requests above. Under
+    # the DownloadManager, fsspec drops it on its way back; the probe of the guards below has that case.
+    with pytest.raises(pytest.fail.Exception) as refused:
+        get("https://publisher.example/data.zip?signature=not-for-any-log")
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert not isinstance(refused.value, Exception)
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+def test_a_request_of_the_hubs_own_client_fails_the_test_whichever_http_client_it_speaks(no_real_http, monkeypatch):
+    # The Hub's client speaks httpx2 today, through a client of its own making; the guard stands in httpx2's way. Were
+    # the Hub's client to speak another, its requests would leave unrefused, and this test would say so. Offline mode
+    # would refuse the request itself, before the guard: it is off here whatever the machine running the tests says.
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    with pytest.raises(pytest.fail.Exception) as refused:
+        HfApi(endpoint="https://hub.example", token=False).dataset_info("someorg/somerepo")
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://hub.example/api/datasets/someorg/somerepo. "
+        "No test may use the network."
+    )
+    assert no_real_http == ["https://hub.example/api/datasets/someorg/somerepo"]
+    no_real_http.clear()
+
+
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_is_judged_by_the_host_it_is_for_not_by_a_proxy_on_this_machine_it_would_leave_through(no_real_http, get):
+    # Where HTTPS leaves through a proxy on this machine, every connection goes to a loopback address: a guard that
+    # judged by the connection would let every request out. Nothing listens on port 9 here, so a request let
+    # through fails on its own, and never as a refusal.
+    with pytest.raises(pytest.fail.Exception):
+        get("https://publisher.example/data.zip?signature=not-for-any-log", proxy="http://127.0.0.1:9")
+
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+@pytest.fixture()
+def server_on_this_machine():
+    """A server on 127.0.0.1, in a thread of the test, that answers every GET: yields an address of it, with a query."""
+
+    class Answer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = f"answered here: {self.path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # Not on the test's stderr.
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Answer) as server:
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        yield f"http://127.0.0.1:{server.server_address[1]}/data.zip?signature=local"
+        server.shutdown()
+        serving.join(timeout=10)
+
+
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_to_a_server_on_this_machine_goes_through_and_gets_its_answer(no_real_http, server_on_this_machine, get):
+    # A test may start a server of its own and point a client at it: a Hub client at a stand-in of the Hub, say.
+    assert get(server_on_this_machine) == (200, b"answered here: /data.zip?signature=local")
+    assert no_real_http == []
+
+
+@pytest.mark.parametrize("address", ["http://localhost:9/data.zip", "http://[::1]:9/data.zip"], ids=["localhost", "::1"])
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_for_this_machine_by_its_other_names_goes_ahead_too(no_real_http, get, address):
+    # Whether it gets an answer is no matter here: nothing need listen on port 9, and some machines have no IPv6 at
+    # all. What fails it on its own is an Exception; a refusal is not one, and would fail the test.
+    with contextlib.suppress(Exception):
+        get(address)
+    assert no_real_http == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://someone:not-for-any-log@publisher.example/data.zip?signature=not-for-any-log",
+        "https://not-for-any-log@publisher.example/data.zip?signature=not-for-any-log",
+        "https://publisher.example/data.zip#not-for-any-log",
+    ],
+    ids=["user and password", "user alone", "fragment"],
+)
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_refused_request_is_named_without_the_user_password_or_fragment_of_its_address(no_real_http, get, address):
+    # The refusal is printed, in a CI log among other places: what may be a credential stays out of it, as the query
+    # does. requests and httpx2 keep a user and password in the address the request is for, and a fragment; aiohttp
+    # drops them.
+    with pytest.raises(pytest.fail.Exception) as refused:
+        get(address)
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+@pytest.mark.parametrize(
+    ("address", "named"),
+    [
+        ("http://localhost.publisher.example/data.zip", "http://localhost.publisher.example/data.zip"),
+        ("http://127.0.0.1.publisher.example/data.zip", "http://127.0.0.1.publisher.example/data.zip"),
+        ("http://localhost:9@publisher.example/data.zip", "http://publisher.example/data.zip"),
+    ],
+    ids=["localhost.publisher.example", "127.0.0.1.publisher.example", "localhost:9@publisher.example"],
+)
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_for_a_host_that_only_looks_like_this_machine_is_refused(no_real_http, get, address, named):
+    # Judged by the whole host the request is for: this machine's name at the start of another host's, or before the
+    # «@» of a user and password, does not make it this machine.
+    with pytest.raises(pytest.fail.Exception):
+        get(address)
+
+    assert no_real_http == [named]
+    no_real_http.clear()
+
+
 GUARDS_PROBE = """
+import datasets
+import httpx2
 import requests
+from datasets.download import DownloadConfig, DownloadManager
 
 from planktonzilla.planktonzilla_dataset import backup_sources as bs
 
@@ -1965,11 +2164,63 @@ def test_sends_a_request_and_swallows_the_refusal():
         requests.get("https://publisher.example/data.zip", timeout=5)
     except BaseException:
         pass
+
+
+def test_sends_a_request_through_httpx2():
+    httpx2.get("https://publisher.example/data.zip", timeout=5)
+
+
+def test_sends_a_request_through_httpx2_and_swallows_the_refusal():
+    try:
+        httpx2.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+
+
+class Unprintable(Exception):
+    def __str__(self):
+        raise RuntimeError("this exception cannot be printed")
+
+
+def test_swallows_the_refusal_then_fails_with_an_exception_that_cannot_be_printed():
+    try:
+        requests.get("https://publisher.example/unprintable.zip", timeout=5)
+    except BaseException:
+        pass
+    raise Unprintable()
+
+
+def test_swallows_a_refusal_then_fails_on_one_whose_address_begins_as_the_first_does():
+    try:
+        requests.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+    requests.get("https://publisher.example/data.zip.sha256", timeout=5)
+
+
+def download_manager(tmp_path, monkeypatch):
+    # The importers' own: datasets, then fsspec, then aiohttp, in an event loop of fsspec. This run sets HF_HUB_OFFLINE,
+    # and datasets would refuse the download itself, before any request.
+    monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", False)
+    return DownloadManager(download_config=DownloadConfig(cache_dir=str(tmp_path)))
+
+
+def test_downloads_through_the_importers_download_manager(tmp_path, monkeypatch):
+    download_manager(tmp_path, monkeypatch).download("https://publisher.example/archive.zip?signature=not-for-any-log")
+
+
+def test_downloads_through_the_importers_download_manager_and_swallows_what_came_of_the_refusal(tmp_path, monkeypatch):
+    try:
+        download_manager(tmp_path, monkeypatch).download("https://publisher.example/archive.zip?signature=not-for-any-log")
+    except Exception:
+        pass
 """
 
 # In a file named as one of the two that read the real Hub on purpose: nothing is refused there. Nothing is sent
 # either: the test only looks at what it was left.
 REAL_HUB_GUARDS_PROBE = """
+import aiohttp
+import httpx2
 import huggingface_hub
 import requests
 
@@ -1979,6 +2230,9 @@ from planktonzilla.planktonzilla_dataset import backup_sources as bs
 def test_is_left_the_tools_hub_client_and_the_network():
     assert bs.HfApi is huggingface_hub.HfApi
     assert requests.adapters.HTTPAdapter.send.__qualname__ == "HTTPAdapter.send"
+    assert httpx2.HTTPTransport.handle_request.__qualname__ == "HTTPTransport.handle_request"
+    assert httpx2.AsyncHTTPTransport.handle_async_request.__qualname__ == "AsyncHTTPTransport.handle_async_request"
+    assert aiohttp.BaseConnector.connect.__qualname__ == "BaseConnector.connect"
 """
 
 
@@ -2007,11 +2261,100 @@ def test_the_network_guards_of_conftest_hold_for_every_test_but_those_that_read_
         for line in report.splitlines()
         if line.startswith(("FAILED ", "ERROR ")) and "::" in line
     }
-    # Each test that reaches out fails where it does so, once; the one that swallows the refusal fails as it ends.
+    # Each test that reaches out fails where it does so, once, whichever client it sends through; one that swallows the
+    # refusal fails as it ends. Under the importers' DownloadManager, fsspec drops the refusal: the test fails on what
+    # the code made of the None it was handed instead, or as it ends where that was swallowed.
     assert verdicts == {
         ("FAILED", "test_builds_the_tools_hub_client"),
         ("FAILED", "test_sends_a_request"),
         ("ERROR", "test_sends_a_request_and_swallows_the_refusal"),
+        ("FAILED", "test_sends_a_request_through_httpx2"),
+        ("ERROR", "test_sends_a_request_through_httpx2_and_swallows_the_refusal"),
+        ("FAILED", "test_swallows_the_refusal_then_fails_with_an_exception_that_cannot_be_printed"),
+        ("FAILED", "test_swallows_a_refusal_then_fails_on_one_whose_address_begins_as_the_first_does"),
+        ("FAILED", "test_downloads_through_the_importers_download_manager"),
+        ("ERROR", "test_downloads_through_the_importers_download_manager_and_swallows_what_came_of_the_refusal"),
     }, report
-    assert "2 failed, 2 passed, 1 error" in report, report
+    assert "6 failed, 4 passed, 3 errors" in report, report
     assert "backup_sources.HfApi() was called" in report and "real HTTP request to https://publisher.example/data.zip" in report
+    # The refusal fsspec dropped is in the report all the same, as it would have read, and so is each one a test
+    # swallowed before it failed on something that does not name it: an exception that cannot be printed, which names
+    # nothing, or the refusal of an address that only begins as the swallowed one does. Three times, since no report
+    # repeats a refusal its failure names already. The exception that cannot be printed does not end the run either:
+    # every test above has a verdict.
+    assert report.count("Refused by no_real_http") == 3, report
+    for address in ("https://publisher.example/archive.zip", "https://publisher.example/unprintable.zip"):
+        assert f"This test was about to send a real HTTP request to {address}. No test may use the network." in report, report
+    assert "<exception str() failed>" in report and "INTERNALERROR" not in report, report
+
+
+# A request through each client, for an address that holds a user, a password and a signed query, and a refusal that
+# no test catches. The address is put together from pieces: a traceback quotes the lines of the test that failed.
+PRINTED_REFUSALS_PROBE = """
+import asyncio
+
+import aiohttp
+import httpx2
+import requests
+
+USER, PASSWORD, SIGNATURE = "made" + "-up-user", "made" + "-up-password", "made" + "-up-signature"
+ADDRESS = f"https://{USER}:{PASSWORD}@publisher.example/data.zip?signature={SIGNATURE}"
+
+
+def test_sends_a_request_through_requests():
+    requests.get(ADDRESS, timeout=5)
+
+
+def test_sends_a_request_through_httpx2():
+    httpx2.get(ADDRESS, timeout=5)
+
+
+def test_sends_a_request_through_httpx2_asynchronously():
+    async def send():
+        async with httpx2.AsyncClient() as client:
+            await client.get(ADDRESS, timeout=5)
+
+    asyncio.run(send())
+
+
+def test_sends_a_request_through_aiohttp():
+    async def send():
+        async with aiohttp.ClientSession() as session, session.get(ADDRESS) as response:
+            await response.read()
+
+    asyncio.run(send())
+"""
+
+
+def test_the_report_of_a_refused_request_holds_no_user_password_or_query_of_its_address(tmp_path):
+    # With the traceback of a test that failed, pytest prints the arguments of the frame that raised: the URL of the
+    # request, were that frame handed it. The run is as CI's: -v, and pytest's own way of printing tracebacks.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_printed_refusals_probe.py").write_text(PRINTED_REFUSALS_PROBE, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    environment.update(PYTHONIOENCODING="utf-8", HF_HUB_OFFLINE="1")
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-v", "-rfE", str(tmp_path)],
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+
+    report = run.stdout + run.stderr
+    failed = {line.split("::", 1)[1].split(" ", 1)[0] for line in report.splitlines() if line.startswith("FAILED ")}
+    assert failed == {
+        "test_sends_a_request_through_requests",
+        "test_sends_a_request_through_httpx2",
+        "test_sends_a_request_through_httpx2_asynchronously",
+        "test_sends_a_request_through_aiohttp",
+    }, report
+    assert "4 failed" in report, report
+    named = (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert report.count(named) >= 4, report
+    for piece in ("made" + "-up-user", "made" + "-up-password", "made" + "-up-signature"):
+        assert piece not in report, report

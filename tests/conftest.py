@@ -5,7 +5,10 @@
 import itertools
 import os
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
+import aiohttp
+import httpx2
 import pytest
 import requests
 from huggingface_hub import constants as hub_constants
@@ -13,6 +16,11 @@ from hydra.core.global_hydra import GlobalHydra
 
 from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import backup_sources
+
+try:
+    import httpx
+except ImportError:  # Brought by some dependencies, not by this project, which speaks none of it: guarded where it is.
+    httpx = None
 
 try:
     from huggingface_hub.utils import _detect_agent as hub_agent_detection
@@ -270,34 +278,189 @@ def no_agent_list_lookup(monkeypatch):
         monkeypatch.setattr(hub_agent_detection, "_registry", {"standardEnvVars": [], "harnesses": {}})
 
 
+# The hosts a test may still send a request to: this machine, where a test runs a server of its own.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# The clients that leave by an ``HTTPTransport``: httpx2, which ``huggingface_hub`` speaks, and httpx where it is installed.
+HTTPX_CLIENTS = tuple(client for client in (httpx2, httpx) if client is not None)
+# Where :func:`no_real_http` keeps the addresses it refused a test, for that test's report.
+REFUSED_ADDRESSES = pytest.StashKey[list]()
+
+
+def address_of(url) -> str:
+    """How :func:`no_real_http` names a request for ``url``.
+
+    Its query, which may be signed, and its fragment are left out, and so are a user and
+    password before its host.
+    """
+    parts = urlsplit(str(url))
+    # Before the last «@» of the authority stand a user and its password; the host and the port follow it.
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
+def refusal(address: str) -> str:
+    """What :func:`no_real_http` says of a request it refused, for ``address`` as :func:`address_of` gives it."""
+    return f"This test was about to send a real HTTP request to {address}. No test may use the network."
+
+
+def swallowed(address: str) -> str:
+    """What :func:`no_real_http` says, as a test ends, of a refusal the code under test swallowed."""
+    return f"A real HTTP request to {address} was attempted, and its refusal swallowed by the code under test."
+
+
 @pytest.fixture(autouse=True)
 def no_real_http(request, monkeypatch):
-    """Fail a test that would send a real request through ``requests``.
+    """Fail a test that would send a real HTTP request, through any of the clients this project's code leaves by.
 
-    The publishers, EcoTaxa and Fairdata are doubles wherever a test needs them, and so
-    are the probes of them. Whatever goes around a double (a probe nobody replaced, a
-    download in what should be a dry run) would reach the real host, so the one door
-    every ``requests`` call leaves by is a refusal, in every test. The Hub's client
-    does not leave by it: :func:`real_hub_guard` stands in its way. The refusal is
-    ``pytest.fail``, which no ``except Exception`` of the code under test swallows; one
-    that was swallowed all the same fails the test when it ends. The files that read the
-    real Hub (:func:`reads_the_real_hub`) are left the network, which they use on purpose.
+    The publishers, EcoTaxa, Fairdata and the Hub are doubles wherever a test needs them,
+    and so are the probes of them. Whatever goes around a double (a probe nobody replaced,
+    a download in what should be a dry run, a client of the Hub nobody handed in) would
+    reach the real host, so the door each client leaves by is a refusal while a test runs:
 
-    Yields the addresses refused so far, without their query (which may be signed): a
-    test of the guard itself trips it on purpose and empties the list.
+      * ``requests`` (the probes, the backup tool's downloads, EcoTaxa's client,
+        Fairdata's resolver): ``HTTPAdapter.send``;
+      * ``httpx2``, which ``huggingface_hub`` speaks (an ``HfApi``, ``push_to_hub``,
+        ``load_dataset`` or ``DatasetCard.load`` of a Hub repo), and ``httpx`` where it is
+        installed: ``HTTPTransport.handle_request`` and
+        ``AsyncHTTPTransport.handle_async_request``. A transport a test hands its client
+        (``MockTransport``) is none of these, and answers as the test scripted it;
+      * ``aiohttp``, under the importers' ``DownloadManager`` (``datasets``, then
+        ``fsspec``): ``BaseConnector.connect``, whose refusal ``fsspec`` drops (see
+        below).
+
+    Nothing of this project's own code speaks ``urllib`` or opens a socket itself; a
+    library that does is not stopped here: ``open_clip``, for weights it has no Hub copy
+    of, or ``ftplib``, which ``scripts/mirror_planktonset1.py`` speaks (its tests replace
+    ``ftplib.FTP``).
+
+    "While a test runs" is from this fixture's setup to its teardown: the test itself,
+    and the fixtures of function scope it uses (all but a few of pytest and of this file,
+    set up before this one, that send nothing). A fixture of module or session scope is
+    set up before them, even for a test that asks for this one by name, and torn down
+    after them, and the top-level code of a test file runs as the file is collected,
+    before any test: none of these is stopped, here or by :func:`real_hub_guard` (a
+    fixture of function scope too), so none of them may send a request.
+
+    Each door is judged by the address the request is FOR, never by the connection it
+    would open: where HTTPS leaves through a proxy on this machine, as it does in some
+    containers, every connection goes to a loopback address, and a guard that let those
+    through would let everything out. A request for this machine itself goes ahead,
+    whichever client sends it: a test may start a server there and point a client at it.
+    It is told by its whole host, as the client reads it, which must be one of
+    :data:`LOOPBACK_HOSTS` (``127.0.0.1``, ``::1``, ``localhost``): a host whose name
+    only begins with one of those, ``localhost.publisher.example`` say, is refused.
+
+    :func:`real_hub_guard` stands in front of this one for ``source_backup`` and
+    ``pz_backup_sources``: it refuses their way to the Hub before any request is made,
+    with a message that names the double to use instead. A client of the Hub built
+    anywhere else is stopped here, at its first request.
+
+    The refusal is ``pytest.fail``, whose exception is not an ``Exception``: it fails the
+    test where the request was sent, with a message that names the address. The frame
+    that raises it is handed that address alone: pytest prints, with the traceback of a
+    test that fails, the arguments of the frame that raised, and the request's own URL
+    may hold a user and password or a signed query. Under the importers'
+    ``DownloadManager`` it does not get that far. ``fsspec`` sends the request in an
+    event loop of its own, catches what it raises with ``except Exception``, drops what
+    goes through that, and hands its caller ``None`` for an answer: the code under test
+    is given an ordinary error in place of the refusal (an ``AttributeError``, a
+    ``TypeError``), which an ``except Exception`` does swallow. The address is named all
+    the same: a test that fails has the refusals its failure does not name added to its
+    report (:func:`pytest_runtest_makereport`), and one that would pass fails when it
+    ends. The files that read the real Hub (:func:`reads_the_real_hub`) are left the
+    network, which they use on purpose.
+
+    Yields the addresses refused so far, as :func:`address_of` names them (without a user
+    and password, a query, which may be signed, or a fragment): a test of the guard itself
+    trips it on purpose and empties the list.
     """
     sent = []
+    request.node.stash[REFUSED_ADDRESSES] = sent
     if reads_the_real_hub(request.node):
         yield sent
         return
 
-    def refuse(adapter, prepared, **kwargs):
-        sent.append(prepared.url.split("?", 1)[0])
-        pytest.fail(f"This test was about to send a real HTTP request to {sent[-1]}. No test may use the network.")
+    def fail_for(address):
+        # The frame whose arguments pytest prints with the traceback: the address as address_of names it, and no URL.
+        sent.append(address)
+        pytest.fail(refusal(address))
 
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse)
+    def refuse(url, host):
+        # ``host`` as read from ``url`` (by the client, or by ``urlsplit`` for requests, which reads it the same way):
+        # lowercased, an IPv6 address without its brackets.
+        if host not in LOOPBACK_HOSTS:
+            fail_for(address_of(url))
+
+    def through_requests(send):
+        def guarded_send(adapter, prepared, **kwargs):
+            refuse(prepared.url, urlsplit(prepared.url).hostname)
+            return send(adapter, prepared, **kwargs)
+
+        return guarded_send
+
+    def through_transport(handle_request):
+        def guarded_handle_request(transport, http_request):
+            refuse(http_request.url, http_request.url.host)
+            return handle_request(transport, http_request)
+
+        return guarded_handle_request
+
+    def through_async_transport(handle_async_request):
+        async def guarded_handle_async_request(transport, http_request):
+            refuse(http_request.url, http_request.url.host)
+            return await handle_async_request(transport, http_request)
+
+        return guarded_handle_async_request
+
+    def through_aiohttp(connect):
+        async def guarded_connect(connector, client_request, *args, **kwargs):
+            refuse(client_request.url, client_request.url.host)
+            return await connect(connector, client_request, *args, **kwargs)
+
+        return guarded_connect
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", through_requests(requests.adapters.HTTPAdapter.send))
+    for client in HTTPX_CLIENTS:
+        transport, async_transport = client.HTTPTransport, client.AsyncHTTPTransport
+        monkeypatch.setattr(transport, "handle_request", through_transport(transport.handle_request))
+        monkeypatch.setattr(
+            async_transport, "handle_async_request", through_async_transport(async_transport.handle_async_request)
+        )
+    monkeypatch.setattr(aiohttp.BaseConnector, "connect", through_aiohttp(aiohttp.BaseConnector.connect))
     failed_before = request.session.testsfailed
     yield sent
     # A test already reported as failed is not failed a second time here.
     if sent and request.session.testsfailed == failed_before:
-        pytest.fail(f"A real HTTP request to {sent[0]} was attempted, and its refusal swallowed by the code under test.")
+        pytest.fail(swallowed(sent[0]))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Add to the report of a test that failed every refusal of :func:`no_real_http` that its failure does not name.
+
+    A refusal that reached the test is its failure, and names the address itself. One
+    that ``fsspec`` dropped (under the importers' ``DownloadManager``) did not: the test
+    fails, if it does, on what the code under test made of the ``None`` it was handed
+    instead, with a traceback that says nothing of the network. Its report then holds the
+    refusals as they would have read, right after the traceback.
+
+    A hook that raised would end the whole run, every test after this one untried: the
+    failure is read only where there is a refusal to look for in it, and an exception
+    that cannot be printed (pytest reports it as ``<exception str() failed>``) names none.
+    """
+    report = yield
+    refused = item.stash.get(REFUSED_ADDRESSES, [])
+    if not (report.failed and refused):
+        return report
+    try:
+        failure = str(call.excinfo.value) if call.excinfo is not None else ""
+    except Exception:
+        failure = ""
+
+    def named(address):
+        # In one of the two sentences of no_real_http, whole: an address that only begins another one is not named by it.
+        return refusal(address) in failure or swallowed(address) in failure
+
+    unnamed = [address for address in refused if not named(address)]
+    if unnamed:
+        report.sections.insert(0, ("Refused by no_real_http", "\n".join(refusal(address) for address in unnamed)))
+    return report
