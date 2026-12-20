@@ -1126,9 +1126,13 @@ def hand_over_run_token(importer, token, overrides) -> None:
     The one rule of both build commands, applied wherever one of them builds an
     importer: the account that pushes is also the one that reads the gated backup,
     whatever ``HF_TOKEN`` holds. The token is set as an ATTRIBUTE of the built importer
-    and never appended to ``overrides``, because the blocks are logged. A run without a
-    token hands nothing over, and the importer keeps what its own config resolved.
+    and never appended to ``overrides``, because the blocks are logged. It is handed over
+    cleaned, as the Hub client cleans one it finds itself
+    (:func:`~planktonzilla.dataset_import.source_backup.clean_token`). A run without a
+    token, or with one that cleans to nothing, hands nothing over, and the importer keeps
+    what its own config resolved.
     """
+    token = source_backup.clean_token(token)
     # Only an importer that HAS the field, holding a token or nothing: the pre-flight
     # and both commands are also driven with stand-ins that have none (a mock's every
     # attribute "exists" and is no token field), and those are left as they are.
@@ -1338,10 +1342,13 @@ def main(cfg: DictConfig) -> None:
     # null, nothing is forwarded and every block is the frozen 4-element one. The run's
     # token, when it has one, goes BESIDE the block and never in it (the blocks are
     # logged): the account that pushes is then also the one that reads the gated backup.
+    # It is cleaned first, as the Hub client cleans one it finds itself, and the cleaned
+    # one is what the importers are given and what the push sends.
     forwarded = {}
     if raw_files_from is not None:
         forwarded["import_overrides"] = [f"dataset_import.raw_files_from={raw_files_from}"]
-    token = cfg.get("hf_token")
+    given_token = cfg.get("hf_token")
+    token = source_backup.clean_token(given_token)
     if token:
         forwarded["hf_token"] = token
 
@@ -1372,7 +1379,8 @@ def main(cfg: DictConfig) -> None:
 
     if cfg.get("push_to_hub", False):
         logger.info(f"Pushing consolidated Planktonzilla dataset to HuggingFace Hub as «{cfg.repo_id}».")
-        ds.push_to_hub(cfg.repo_id, private=cfg.get("push_as_private", True), token=cfg.get("hf_token", None))
+        with source_backup.credentials_kept_out(f"Pushing to «{cfg.repo_id}»", (given_token, token)):
+            ds.push_to_hub(cfg.repo_id, private=cfg.get("push_as_private", True), token=token)
     else:
         logger.warning("Skipping pushing dataset to HuggingFace Hub, set push_to_hub=True to change this.")
 

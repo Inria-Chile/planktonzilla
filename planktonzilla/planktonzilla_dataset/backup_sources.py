@@ -1451,7 +1451,9 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
     itself, unless a complete copy is already on disk.
     """
     api = api or HfApi()
-    token = cfg.get("hf_token")
+    # Cleaned as the client cleans a token it finds itself (``source_backup.clean_token``), and not quoted.
+    given = cfg.get("hf_token")
+    token = source_backup.clean_token(given)
     try:
         info = api.repo_info(cfg.repo_id, repo_type="dataset", token=token)
         visibility = "private" if getattr(info, "private", False) else "public"
@@ -1461,7 +1463,7 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
         wanted = "private" if cfg.push_as_private else "public"
         logger.info(f"Target {cfg.repo_id}: does not exist, or this token cannot see it. A real run creates it, {wanted}.")
     except Exception as e:  # a dry run reports, it does not stop on the Hub being unreachable
-        logger.warning(f"Target {cfg.repo_id}: could not be checked ({type(e).__name__}: {e}).")
+        logger.warning(f"Target {cfg.repo_id}: could not be checked ({source_backup.hub_error_text(e, (given, token))}).")
 
     problems, total = [], 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(importers)))) as executor:
@@ -1956,7 +1958,10 @@ def backup_sources(cfg, *, api=None) -> dict:
     order = [entry["name"] for entry in cfg.datasets]
     notes = _notes(cfg)
     api = api or HfApi()
-    token = cfg.get("hf_token")
+    # Cleaned as the client cleans a token it finds itself (``source_backup.clean_token``): every Hub call
+    # below is sent the cleaned one, and no failure reported here quotes either spelling.
+    given = cfg.get("hf_token")
+    token = source_backup.clean_token(given)
 
     if cfg.dry_run:
         problems = plan_backup(importers, cfg, api=api)
@@ -2022,8 +2027,10 @@ def backup_sources(cfg, *, api=None) -> dict:
             if cfg.push_to_hub and cfg.delete_after_upload:
                 shutil.rmtree(staging_root / name, ignore_errors=True)
         except Exception as e:  # one source's failure must not cost the others their backup
-            logger.error(f"«{name}» could not be backed up: {type(e).__name__}: {e}")
-            failures[name] = f"{type(e).__name__}: {e}"
+            # On one line, without a credential or the query string of an address (a publisher's may hold one).
+            reason = source_backup.hub_error_text(e, (given, token))
+            logger.error(f"«{name}» could not be backed up: {reason}")
+            failures[name] = reason
             outcomes[name] = "FAILED"
 
     manifest = merge_manifest(existing, records, repo_id=cfg.repo_id, updated=today, order=order)
@@ -2058,8 +2065,14 @@ def backup_sources(cfg, *, api=None) -> dict:
     config_name="backup_sources.yaml",
 )
 def main(cfg: DictConfig) -> None:
-    """Hydra ``pz_backup_sources`` entry point; see the module docstring."""
-    backup_sources(cfg)
+    """Hydra ``pz_backup_sources`` entry point; see the module docstring.
+
+    An error of the run that quotes a credential (one of the tool's own Hub calls, say)
+    ends it as an error that says what failed without it (``source_backup.credentials_kept_out``).
+    """
+    given = cfg.get("hf_token")
+    with source_backup.credentials_kept_out("Backing up the raw sources", (given, source_backup.clean_token(given))):
+        backup_sources(cfg)
 
 
 if __name__ == "__main__":

@@ -202,7 +202,10 @@ def load_base(location) -> Dataset:
 
     if kind == "hub":
         logger.info(f"Loading base dataset from the HuggingFace Hub: {target}.")
-        return load_dataset(target, split="train")
+        # Read with the client's own token, not the run's. An error that quotes a credential all the same
+        # (the client's, or whatever looks like one) is replaced, so that no traceback of the run prints it.
+        with source_backup.credentials_kept_out(f"Loading the base «{target}» from the Hub"):
+            return load_dataset(target, split="train")
 
     logger.info(f"Loading base dataset from disk: {target}.")
     ds = load_from_disk(str(target))
@@ -412,31 +415,51 @@ def tag_hub_release(repo_id: str, version: str, *, token, message=None, overwrit
     Runs only after a successful push, so the tag always points at data that exists.
     ``revision`` names the branch to tag — pass the same value as ``push_revision`` so a
     schema-change run tags the branch it actually wrote, not the repo default.
+
+    ``token`` is taken as the run read it, and cleaned here before it is sent
+    (:func:`~planktonzilla.dataset_import.source_backup.clean_token`): both spellings are
+    then known, and neither is quoted by what a failure says.
     """
+    given, token = token, source_backup.clean_token(token)
+    tokens = (given, token)
     api = HfApi(token=token)
     tag_message = message or f"planktonzilla dataset version {version}"
 
     if overwrite:
-        try:
-            api.delete_tag(repo_id, tag=version, repo_type="dataset")
-            logger.warning(f"Deleted the existing Hub tag «{version}» before re-tagging (version_overwrite=true).")
-        except RevisionNotFoundError:
-            # No such tag yet, which is the normal case for a first release — there is
-            # nothing to move aside, so fall through to create_tag below. Only this one
-            # exception means "absent"; anything else is a real failure and propagates.
-            logger.info(f"No existing Hub tag «{version}» to replace; creating it.")
+        # The handler sits inside the guard, so that "no such tag" is recognised first, whatever its words say.
+        # They can look like a credential with no token in them: the 404 quotes the address, and a repo named
+        # like a Hub token would have the guard replace the one error that means "absent", failing the run
+        # right after its push. Any other error of the delete is judged by the guard.
+        with source_backup.credentials_kept_out(f"Deleting the Hub tag «{version}» of «{repo_id}»", tokens):
+            try:
+                api.delete_tag(repo_id, tag=version, repo_type="dataset")
+                logger.warning(f"Deleted the existing Hub tag «{version}» before re-tagging (version_overwrite=true).")
+            except RevisionNotFoundError:
+                # No such tag yet, which is the normal case for a first release — there is
+                # nothing to move aside, so fall through to create_tag below. Only this one
+                # exception means "absent"; anything else is a real failure and propagates.
+                logger.info(f"No existing Hub tag «{version}» to replace; creating it.")
 
+    failure = original = None
     try:
         api.create_tag(repo_id, tag=version, tag_message=tag_message, repo_type="dataset", revision=revision)
     except Exception as e:
         # Broad on purpose: the push already happened, so whatever went wrong here the
         # user needs to be told the data IS uploaded but is not tagged — otherwise they
         # would reasonably assume the whole run failed and repeat it.
-        raise RuntimeError(
-            f"The dataset was pushed to «{repo_id}», but tagging it {version!r} failed: {e}. "
+        original = e
+        failure = RuntimeError(
+            f"The dataset was pushed to «{repo_id}», but tagging it {version!r} failed: "
+            f"{source_backup.hub_error_text(e, tokens)}. "
             f"The upload itself succeeded — do not re-run the build. The tag may already exist; "
             f"pick a new version, or set version_overwrite=true to move it."
-        ) from e
+        )
+    if failure is not None:
+        # Raised outside the handler, and chained to the client's error only when that quotes no credential:
+        # a traceback prints the whole chain.
+        if source_backup.quotes_a_credential(original, tokens):
+            raise failure from None
+        raise failure from original
 
     logger.info(f"Tagged «{repo_id}» as «{version}» on the HuggingFace Hub.")
 
@@ -647,7 +670,13 @@ def check_base_on_hub(repo_id, *, token, timeout, api=None) -> list:
     "missing OR invisible to this token" and is worded that way. ``GatedRepoError`` —
     which SUBCLASSES it in huggingface_hub 1.x, hence the order of the handlers — is the
     one case where the repo is known to exist and only access is missing.
+
+    ``token`` is cleaned before it is sent, as the client cleans one it finds itself
+    (:func:`~planktonzilla.dataset_import.source_backup.clean_token`), and what a failure
+    says quotes neither spelling of it.
     """
+    given, token = token, source_backup.clean_token(token)
+    tokens = (given, token)
     api = api or HfApi(token=token)
 
     try:
@@ -660,7 +689,7 @@ def check_base_on_hub(repo_id, *, token, timeout, api=None) -> list:
         # Broad on purpose: huggingface_hub 1.x speaks httpx, whose transport errors are
         # neither requests exceptions nor OSError, so nothing narrower catches "the
         # network is down". A pre-flight has to report that, not crash on it.
-        return [Check("base-hub", False, f"«{repo_id}» could not be read: {type(e).__name__}: {e}")]
+        return [Check("base-hub", False, f"«{repo_id}» could not be read: {source_backup.hub_error_text(e, tokens)}")]
 
     detail = f"«{repo_id}» readable"
     if info.sha:
@@ -684,9 +713,14 @@ def check_push_target(cfg, version, *, api=None) -> list:
     in huggingface_hub 1.x, and a parameter that silently bounds nothing would read as a
     guarantee this cannot make. (``dataset_info`` does accept one — see
     :func:`check_base_on_hub`, which passes ``check_timeout``.)
+
+    The run's ``hf_token`` is cleaned before it is sent, and a token of blanks only is no
+    token, as for the push itself.
     """
     repo_id = str(cfg.repo_id)
-    token = cfg.get("hf_token", None)
+    given = cfg.get("hf_token", None)
+    token = source_backup.clean_token(given)
+    tokens = (given, token)
     api = api or HfApi(token=token)
 
     if not token and not get_token():
@@ -710,7 +744,7 @@ def check_push_target(cfg, version, *, api=None) -> list:
         )
         checks.append(Check("push-target", False, absent, blocking=False))
     except Exception as e:
-        unconfirmed = f"write access to «{repo_id}» could not be confirmed: {type(e).__name__}: {e}"
+        unconfirmed = f"write access to «{repo_id}» could not be confirmed: {source_backup.hub_error_text(e, tokens)}"
         checks.append(Check("push-target", False, unconfirmed))
 
     push_revision = cfg.get("push_revision", None)
@@ -720,7 +754,7 @@ def check_push_target(cfg, version, *, api=None) -> list:
     try:
         refs = api.list_repo_refs(repo_id, repo_type="dataset")
     except Exception as e:
-        unlisted = f"the refs of «{repo_id}» could not be listed: {type(e).__name__}: {e}"
+        unlisted = f"the refs of «{repo_id}» could not be listed: {source_backup.hub_error_text(e, tokens)}"
         checks.append(Check("hub-refs", False, unlisted, blocking=False))
         return checks
 
@@ -1434,8 +1468,13 @@ def main(cfg: DictConfig) -> None:
     # with nothing published. Whether the token can actually write to repo_id is a
     # network question, answered by the pre-flight (check_downloads religiously checks
     # it) — this guard only refuses the push that cannot possibly succeed.
+    #
+    # The run's token is cleaned as the client cleans one it finds itself, so a token of
+    # blanks only is no token here either; the push sends the cleaned one.
+    given_token = cfg.get("hf_token", None)
+    token = source_backup.clean_token(given_token)
     if cfg.get("push_to_hub", False) and not preflight_will_run:
-        if not cfg.get("hf_token", None) and not get_token():
+        if not token and not get_token():
             raise RuntimeError(
                 "Nothing was built: push_to_hub=true, but no HuggingFace token is available anywhere (hf_token=, "
                 "HF_TOKEN, or `hf auth login`), and the push only happens at the END of the build. Provide a "
@@ -1541,20 +1580,22 @@ def main(cfg: DictConfig) -> None:
         target = f"{cfg.repo_id}@{push_revision}" if push_revision else str(cfg.repo_id)
 
         logger.info(f"Pushing consolidated Planktonzilla dataset to HuggingFace Hub as «{target}».")
-        ds.push_to_hub(
-            cfg.repo_id,
-            private=cfg.get("push_as_private", True),
-            token=cfg.get("hf_token", None),
-            **revision_kwargs,
-        )
+        with source_backup.credentials_kept_out(f"Pushing to «{target}»", (given_token, token)):
+            ds.push_to_hub(
+                cfg.repo_id,
+                private=cfg.get("push_as_private", True),
+                token=token,
+                **revision_kwargs,
+            )
 
         # Tagged only after a successful push, so the tag always points at real data —
-        # and at the revision this run actually wrote, not the repo default.
+        # and at the revision this run actually wrote, not the repo default. Handed the
+        # token as the run read it: it cleans it, and so knows both spellings.
         if version is not None:
             tag_hub_release(
                 cfg.repo_id,
                 version,
-                token=cfg.get("hf_token", None),
+                token=given_token,
                 message=cfg.get("version_message"),
                 overwrite=cfg.get("version_overwrite", False),
                 revision=push_revision,

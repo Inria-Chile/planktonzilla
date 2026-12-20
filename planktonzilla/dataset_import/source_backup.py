@@ -42,6 +42,7 @@ Nothing in this module writes to the Hub, and it deliberately imports nothing fr
 ``dataset_importer``, which imports it.
 """
 
+import contextlib
 import errno
 import hashlib
 import importlib.metadata
@@ -475,6 +476,75 @@ def clean_token(token: Optional[str]) -> Optional[str]:
     return token or None
 
 
+# What is said, in place of the client's words, of a token the HTTP layer refused to put in a header.
+UNSENDABLE_TOKEN = "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters"
+
+
+def hub_error_text(error: BaseException, tokens: tuple = ()) -> str:
+    """An exception from a Hub call as one line that is safe to print: ``<class>: <what it says>``.
+
+    For the messages that put a caught error in their own words (a pre-flight check, a
+    push that is tried again, a source that could not be backed up). What the error
+    says is scrubbed as :func:`_scrubbed` scrubs it, before its line ends are folded,
+    and it is not cut: the messages this text goes into never cut the error.
+
+    An error that is, or was raised from, a header the HTTP layer refused says only
+    :data:`UNSENDABLE_TOKEN`, after its class. Such an error quotes the header as a
+    bytes literal, and a token that holds a character no header may (a form feed, say)
+    is spelled there with an escape that cuts it in two: no pattern can tell where the
+    rest of it ends.
+
+    ``tokens`` are the tokens in use, as given and as cleaned; None among them is no token.
+    """
+    name = type(error).__name__
+    if any(_could_not_build_the_request(link) for link in _links(error)):
+        return f"{name}: {UNSENDABLE_TOKEN}"
+    text = _plain(error, limit=None, tokens=tokens)
+    return f"{name}: {text}" if text else name
+
+
+def quotes_a_credential(error: BaseException, tokens: tuple = ()) -> bool:
+    """True when ``error``, or anything it was raised from, quotes a credential, in its message or in a note.
+
+    A credential is one of ``tokens`` (the ones in use, as given and as cleaned), the run
+    that follows «Bearer», whatever looks like a Hub token, or a header the HTTP layer
+    refused, whose value is the token. The whole chain is read because a traceback
+    prints it, each link in its own words.
+
+    An address, signed or not, is no credential here: an error that quotes only the
+    query string of a URL is left to propagate as it always did.
+    """
+    for link in _links(error):
+        if _could_not_build_the_request(link):
+            return True
+        if any(_without_credentials(text, tokens) != text for text in (str(link), *getattr(link, "__notes__", ()))):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def credentials_kept_out(what: str, tokens: tuple = ()):
+    """Run a Hub call whose error must carry no credential into a log or a traceback.
+
+    An error that quotes none (:func:`quotes_a_credential`) propagates as it is, the very
+    same object, so a caller that tells one error from another still can. One that does
+    is replaced by a ``RuntimeError`` that says ``<what> failed:`` and then what the error
+    said, without the credential (:func:`hub_error_text`). It is raised ``from None``, so
+    that neither the original nor anything it was raised from is printed with it. Only an
+    ``Exception`` is looked at: an interrupt is never replaced.
+
+    Args:
+        what: What the call does, as the start of a sentence (``Pushing to «org/name»``).
+        tokens: The tokens in use, as given and as cleaned; None among them is no token.
+    """
+    try:
+        yield
+    except Exception as e:
+        if not quotes_a_credential(e, tokens):
+            raise
+        raise RuntimeError(f"{what} failed: {hub_error_text(e, tokens)}") from None
+
+
 # --- Outages, and the memory of them ------------------------------------------------------
 
 
@@ -600,28 +670,72 @@ def _scrubbed(text: str, tokens: tuple = ()) -> str:
     A credential is quoted more rarely, and in full: the HTTP layer that refuses a header
     says which, value and all. So what follows «Bearer» goes, and whatever looks like a
     Hub token (see ``_BEARER`` and ``_HUB_TOKEN``). ``tokens`` are the ones in use, for a
-    caller that knows them: each goes wherever it stands, whatever it looks like.
+    caller that knows them: each goes wherever it stands, whatever it looks like, and so do
+    the escaped spellings a ``repr`` gives of it (see ``_token_spellings``).
     """
     # The tokens in use first, while they are whole: no pattern below may take a piece of one and leave the rest.
+    text = _without_tokens(text, tokens)
+    text = _URL_QUERY.sub("?…", _URL_TAIL.sub("(…)", text))
+    return _without_credential_patterns(text)
+
+
+def _token_spellings(token: str) -> list[str]:
+    """``token`` and the escaped spellings a ``repr`` gives of it, longest first.
+
+    An error that quotes a value it refused quotes it as Python spells it: the HTTP layer
+    quotes a header as a bytes literal, in which a form feed is ``\\x0c`` and a letter
+    outside ASCII is the escapes of its UTF-8 bytes.
+    """
+    spellings = {token, repr(token)[1:-1], repr(token.encode("utf-8", "backslashreplace"))[2:-1]}
+    return sorted(spellings, key=len, reverse=True)
+
+
+def _without_tokens(text: str, tokens: tuple = ()) -> str:
+    """``text`` without any of ``tokens``, in any of their spellings (see ``_token_spellings``)."""
     for token in tokens:
         if isinstance(token, str) and len(token) >= _SHORTEST_TOKEN_SCRUBBED:
-            text = text.replace(token, "…")
-    text = _URL_QUERY.sub("?…", _URL_TAIL.sub("(…)", text))
+            for spelling in _token_spellings(token):
+                text = text.replace(spelling, "…")
+    return text
+
+
+def _without_credential_patterns(text: str) -> str:
+    """``text`` without what follows «Bearer» and without what looks like a Hub token."""
     return _HUB_TOKEN.sub("…", _BEARER.sub(r"\1 …", text))
 
 
-def _plain(text, limit: int = 240, tokens: tuple = ()) -> str:
-    """``text`` (or an exception's) as one short line that is safe to print."""
+def _without_credentials(text: str, tokens: tuple = ()) -> str:
+    """``text`` without any credential: the ``tokens`` in use, and what the two patterns find. Addresses stay."""
+    return _without_credential_patterns(_without_tokens(text, tokens))
+
+
+def _plain(text, limit: Optional[int] = 240, tokens: tuple = ()) -> str:
+    """``text`` (or an exception's) as one line that is safe to print, cut after ``limit`` characters (None: never)."""
     # Scrubbed as it came, before its line ends are folded and before it is cut: a token that was given with a
     # line end in it, or one cut in two, would no longer be recognised, and part of it printed.
     text = " ".join(_scrubbed(str(text), tokens).split())
-    return text if len(text) <= limit else text[:limit] + "…"
+    return text if limit is None or len(text) <= limit else text[:limit] + "…"
 
 
 def _one_line(error: BaseException, tokens: tuple = ()) -> str:
     """An exception as one short line that is safe to print: its class, and what it says."""
     text = _plain(error, tokens=tokens)
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _links(error: Optional[BaseException]) -> Iterator[BaseException]:
+    """``error`` and every exception it was raised from, each once: what a traceback prints of it.
+
+    The causes, the contexts and, for a group, the exceptions it holds.
+    """
+    seen, pending = set(), [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending += [current.__cause__, current.__context__, *getattr(current, "exceptions", ())]
 
 
 def _quotes_a_signed_address(error: BaseException, tokens: tuple = ()) -> bool:
@@ -635,16 +749,11 @@ def _quotes_a_signed_address(error: BaseException, tokens: tuple = ()) -> bool:
     it: the question asked is whether scrubbing changes the text, and ``_scrubbed``
     removes what follows «Bearer», what looks like a Hub token and the ``tokens`` in use.
     """
-    seen, pending = set(), [error]
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        if any(_scrubbed(text, tokens) != text for text in (str(current), *getattr(current, "__notes__", ()))):
-            return True
-        pending += [current.__cause__, current.__context__, *getattr(current, "exceptions", ())]
-    return False
+    return any(
+        _scrubbed(text, tokens) != text
+        for current in _links(error)
+        for text in (str(current), *getattr(current, "__notes__", ()))
+    )
 
 
 def _status_code(error: BaseException) -> Optional[int]:
@@ -771,10 +880,7 @@ def _classify(
     ):
         # A fault of the credential, not of the Hub, which was asked nothing: asking again would build the
         # same header. The client's words are not quoted here, since what they quote is the header.
-        return _Failure(
-            ACCESS,
-            "the token in use cannot be sent as an HTTP header: check HF_TOKEN, or hf_token, for stray characters",
-        )
+        return _Failure(ACCESS, UNSENDABLE_TOKEN)
     if isinstance(error, hub_errors.OfflineModeIsEnabled) or (
         isinstance(error, hub_errors.LocalEntryNotFoundError) and isinstance(cause, hub_errors.OfflineModeIsEnabled)
     ):

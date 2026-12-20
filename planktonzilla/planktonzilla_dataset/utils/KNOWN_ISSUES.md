@@ -1720,12 +1720,18 @@ Consequences, stated plainly:
   a Hub token or follows `Bearer`, and of the query string of a signed address, and the client's
   error is chained to it only where it quotes neither. A token that still holds a character no
   header may (a NUL, a form feed) is a refusal, `the token in use cannot be sent as an HTTP header:
-  check HF_TOKEN, or hf_token, for stray characters`, without the client's words. The configuration
-  tree that `pz_import_dataset` and `pz_train` print and save to `config_tree.log` shows a key that
-  is `token` or ends in `_token` as `<set, not shown>`, or `null`. The limit: the HTTP layer refuses
-  that header inside `httpcore`, whose logger quotes it at `DEBUG` before the route sees the error.
-  No entry point sets that level unless asked to (`hydra.verbose=true` does), and a token typed on a
-  command line is still saved in clear in Hydra's `.hydra/` files.
+  check HF_TOKEN, or hf_token, for stray characters`, without the client's words. The same fault
+  predated the route wherever a run hands its token to the client, and those places now clean and
+  scrub it the same way: the build's push, its version tag and the pre-flight's checks of `base`
+  and of the push target, the pushes of `pz_generate_planktonzilla`, `pz_update_planktonzilla` and
+  an importer, `pz_backup_sources`, and the FREPJ publishing helper. An error of theirs that would
+  end the run quoting a credential is replaced by one that says what failed without it, and whose
+  traceback prints nothing of the original. The configuration tree that `pz_import_dataset` and
+  `pz_train` print and save to `config_tree.log` shows a key that is `token` or ends in `_token` as
+  `<set, not shown>`, or `null`. The limit: the HTTP layer refuses that header inside `httpcore2`,
+  the HTTP core of the pinned `huggingface_hub`, whose logger quotes it at `DEBUG` before any of
+  this code sees the error. No entry point sets that level unless asked to (`hydra.verbose=true`
+  does), and a token typed on a command line is still saved in clear in Hydra's `.hydra/` files.
 - **The deprecated `pz_generate_planktonzilla` reads the backup as `pz_planktonzilla` does.** It
   hands the run's `hf_token` to every importer it builds, unless a source's overrides name a token
   of their own, so the account that pushes is the one that reads the gated backup. The token is set
@@ -1885,7 +1891,9 @@ released models are not touched.
 
 *Verified 2026-12-20 against the real backup at the pinned commit, which was the head of the repo's
 `main` that day, with a granted account's token and `push_to_hub=false`. Each check ran on this
-change as it then stood, before its review fixes, unless it says it ran on the final code:*
+change as it then stood, before its review fixes, unless it names `28a2bda`, the code after them.
+The later change to how the token is cleaned and kept out of messages (in the consequences above)
+was checked only against a Hub on 127.0.0.1, with made-up tokens:*
 
 - *Every file the pins list outside the bundled `lensless` copy, 45 files / 118.7 GB, was fetched
   through its importer under `raw_files_from=backup_only` and matched its pinned size and sha256.*
@@ -1906,15 +1914,15 @@ change as it then stood, before its review fixes, unless it says it ran on the f
   column and every image's bytes: 24,342 rows of `lensless` and `zoolake`, and 113,028 once `frepj`
   was added (the default-route side of that one assembled the imagefolders of the run below). With
   `tara_pacific_manta` as well, the default route saved 248,904 rows, took every raw file it
-  downloaded from the backup, and built four imagefolders identical to their references; on the
-  final code, after the review fixes, it saved the same rows again, to the same sha256.*
-- *On the final code, `pz_import_dataset` built `tara_pacific_manta` on an empty `data_dir`, its
+  downloaded from the backup, and built four imagefolders identical to their references; on
+  `28a2bda`, it saved the same rows again, to the same sha256.*
+- *On `28a2bda`, `pz_import_dataset` built `tara_pacific_manta` on an empty `data_dir`, its
   manifests and its vignette shard taken from the backup (135,876 images, identical to the
   reference), and built `zoolake` under `backup_only` with a trailing newline in `HF_TOKEN`. No log
   and no saved config tree held the token; the tree shows `hf_token: <set, not shown>`. With
   `HF_HUB_OFFLINE=1`, `backup_only` stopped after 10 s, without waiting, and said that the client
   was in offline mode.*
-- *On the final code, the pre-flight (`dry_run=true check_downloads=all`) sent 45 requests, all to
+- *On `28a2bda`, the pre-flight (`dry_run=true check_downloads=all`) sent 45 requests, all to
   the backup at the pinned commit, and reported no blocking failure, with or without a trailing
   newline in `HF_TOKEN`. With `raw_files_from=origin` nothing was asked of the Hub, and its report
   was, line for line, that of the code before this change, but for NCEI, which answered one run and

@@ -268,7 +268,8 @@ export HF_TOKEN=hf_...
 `HF_TOKEN` takes precedence over a saved login, so a stale `HF_TOKEN` in the environment hides a
 good login. A fine-grained token must itself be allowed to read gated repos. `pz_planktonzilla`, and
 the deprecated `pz_generate_planktonzilla`, read the backup with the token they push with
-(`hf_token`, which defaults to `HF_TOKEN`).
+(`hf_token`, which defaults to `HF_TOKEN`), cleaned the same way for the push as for the backup
+(see below).
 
 Give the token through `HF_TOKEN` or the saved login, not as `hf_token=hf_...` on the command line.
 Hydra writes a run's command line to its output directory (`.hydra/overrides.yaml`, `hydra.yaml` and
@@ -304,6 +305,22 @@ newline works. A token that still cannot be sent as an HTTP header is a refusal 
 remembered as long, and its warning says `the token in use cannot be sent as an HTTP header: check
 HF_TOKEN, or hf_token, for stray characters`. No message of the backup route quotes the token
 itself.
+
+The same holds wherever a run hands its token to the Hub client: the push of `pz_planktonzilla`
+and its version tag, the pre-flight's checks of `base` and of the push target, the pushes of the
+deprecated `pz_generate_planktonzilla` and `pz_update_planktonzilla`, an importer's own push
+(`pz_import_dataset ... dataset_import.push_to_hub=true`), `pz_backup_sources`, and the FREPJ
+publishing helper (`python -m planktonzilla.planktonzilla_dataset.frepj_publish`). Each cleans the
+token before it sends it, and a token of blanks only is no token. A message that reports a failed
+Hub call (a pre-flight check, a push attempt about to be tried again, a source that could not be
+backed up) gives the client's words without the token, without what follows `Bearer` or looks like
+a Hub token, and without the query string of an address; for a token the HTTP layer refused it
+gives the words above instead. An error that would end the run quoting a credential is replaced
+by one that says what failed, in the client's words without the credential (`Pushing to «<repo>»
+failed: ...`). Where the run raises an error of its own over the client's (a version tag that
+failed, a push that ran out of attempts), that error is chained to the client's only when the
+client's quotes no credential. In both cases a traceback prints nothing of a client's error that
+quotes one.
 
 The four Tara Pacific sources are where the fallback is expensive: without the backup they are
 fetched from EcoTaxa with one request per vignette, 2.35 million in all (see

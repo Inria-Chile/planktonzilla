@@ -1576,10 +1576,11 @@ class DatasetImporter:
 
         Raises:
             ValueError: If ``push_to_hub`` is True but ``hf_token`` or
-                ``hf_dataset_name`` is missing.
+                ``hf_dataset_name`` is missing. A token that cleans to nothing (blanks and
+                line ends only, see ``source_backup.clean_token``) is a missing one.
         """
         if self.push_to_hub:
-            if not self.hf_token:
+            if not source_backup.clean_token(self.hf_token):
                 raise ValueError("push_to_hub=True but hf_token is not set.")
             if not self.hf_dataset_name:
                 raise ValueError("push_to_hub=True but hgfc_dataset_name is not set.")
@@ -2743,12 +2744,17 @@ class DatasetImporter:
                 logger.info(
                     f"Pushing «{self.human_readable_name}» to HuggingFace Hub as «{self.hf_org_name}/{self.hf_dataset_name}»."
                 )
+                # Cleaned here, at use, and not when the importer is built: a build sets the run's token on
+                # the importer after it was composed. Neither spelling is quoted by what a failure says.
+                given = self.hf_token
+                token = source_backup.clean_token(given)
+                tokens = (given, token)
                 last_error = None
                 for attempt in range(self.push_to_hub_retries):
                     try:
                         self.hf_dataset.push_to_hub(
                             self.hf_org_name + "/" + self.hf_dataset_name,
-                            token=self.hf_token,
+                            token=token,
                             private=self.hf_private,
                         )
                         last_error = None
@@ -2756,17 +2762,22 @@ class DatasetImporter:
                     except Exception as e:
                         last_error = e
                         logger.warning(
-                            f"Push to hub attempt {attempt + 1}/{self.push_to_hub_retries} failed, retrying. Cause: {e}."
+                            f"Push to hub attempt {attempt + 1}/{self.push_to_hub_retries} failed, retrying. "
+                            f"Cause: {source_backup.hub_error_text(e, tokens)}."
                         )
 
                 # Exhausting every retry used to fall through to update_dataset_metadata()
                 # and return normally, so a push that never succeeded reported success and
                 # the card was refreshed for a dataset that was never uploaded.
                 if last_error is not None:
-                    raise RuntimeError(
+                    failure = RuntimeError(
                         f"Failed to push «{self.hf_dataset_name}» to the HuggingFace Hub after "
-                        f"{self.push_to_hub_retries} attempts. Last error: {last_error}"
-                    ) from last_error
+                        f"{self.push_to_hub_retries} attempts. Last error: {source_backup.hub_error_text(last_error, tokens)}"
+                    )
+                    # Chained to the client's error only when that quotes no credential: a traceback prints both.
+                    if source_backup.quotes_a_credential(last_error, tokens):
+                        raise failure from None
+                    raise failure from last_error
 
                 self.update_dataset_metadata()
             else:
@@ -2941,7 +2952,7 @@ class DatasetImporter:
             data_files=data_files,
             name=self.hf_dataset_name,
             save_infos=True,
-            token=self.hf_token,
+            token=source_backup.clean_token(self.hf_token),
             num_proc=self.num_proc,
         )
 

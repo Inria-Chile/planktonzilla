@@ -34,6 +34,7 @@ import pyrootutils
 from datasets import Dataset, Value, load_dataset
 from omegaconf import DictConfig
 
+from planktonzilla.dataset_import import source_backup
 from planktonzilla.utils.logger import get_pylogger
 
 from .constants import (
@@ -247,7 +248,10 @@ def main(cfg: DictConfig) -> None:
     sync_taxonomy = cfg.get("sync_taxonomy", True)
 
     logger.info(f"Loading dataset {repo_id}.")
-    ds = load_dataset(repo_id, split="train")
+    # Read with the client's own token. An error that quotes a credential all the same is replaced, so that
+    # no traceback of the run prints it.
+    with source_backup.credentials_kept_out(f"Loading «{repo_id}» from the Hub"):
+        ds = load_dataset(repo_id, split="train")
 
     if sync_taxonomy:
         logger.info(f"Re-syncing taxonomy and external IDs on {repo_id} from taxonomy CSV {taxo_csv_path}.")
@@ -273,12 +277,16 @@ def main(cfg: DictConfig) -> None:
         revision_kwargs = {"revision": push_revision} if push_revision else {}
         target = f"{cfg.repo_id}@{push_revision}" if push_revision else str(cfg.repo_id)
         logger.info(f"Pushing updated Planktonzilla dataset to HuggingFace Hub as «{target}».")
-        dataset_final.push_to_hub(
-            cfg.repo_id,
-            private=cfg.get("push_as_private", True),
-            token=cfg.get("hf_token", None),
-            **revision_kwargs,
-        )
+        # The token cleaned as the client cleans one it finds itself, and kept out of what a failure says.
+        given_token = cfg.get("hf_token", None)
+        token = source_backup.clean_token(given_token)
+        with source_backup.credentials_kept_out(f"Pushing to «{target}»", (given_token, token)):
+            dataset_final.push_to_hub(
+                cfg.repo_id,
+                private=cfg.get("push_as_private", True),
+                token=token,
+                **revision_kwargs,
+            )
     else:
         logger.warning("Skipping pushing dataset to HuggingFace Hub, set push_to_hub=True to change this.")
 

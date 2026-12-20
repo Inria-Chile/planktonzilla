@@ -104,18 +104,35 @@ def preflight(repo_id: str) -> None:
 
 
 def _resolve_token(hf_token: str | None = None) -> str:
-    """Return the HF token from the argument or the ``HF_TOKEN`` env var; never printed.
+    """Return the HF token from the argument or the ``HF_TOKEN`` env var, cleaned; never printed.
 
-    Raises ``ValueError`` when neither is set — the token is read from the environment
+    Cleaned as the Hub client cleans a token it finds itself (no line end anywhere, no
+    blanks around it), since it is handed to the client, which sends a token it is given
+    as it came: a ``HF_TOKEN`` read from a file that ends in a newline would be a header
+    the HTTP layer refuses, in an error that quotes it. The argument wins when something
+    is left of it.
+
+    Raises ``ValueError`` when neither gives one — the token is read from the environment
     only, never hardcoded.
     """
-    token = hf_token or os.environ.get("HF_TOKEN")
+    from planktonzilla.dataset_import import source_backup
+
+    token = source_backup.clean_token(hf_token) or source_backup.clean_token(os.environ.get("HF_TOKEN"))
     if not token:
         raise ValueError(
             "HF_TOKEN is not set: export HF_TOKEN (write scope on project-oceania) before publishing. "
             "The token is read from the environment only and is never printed or committed."
         )
     return token
+
+
+def _in_use(hf_token: str | None, token: str) -> tuple:
+    """Every spelling of the token in use, for what a failure says to leave out.
+
+    The caller's argument and ``HF_TOKEN`` as they were read, and the cleaned token that
+    is sent (see :func:`_resolve_token`).
+    """
+    return (hf_token, os.environ.get("HF_TOKEN"), token)
 
 
 def load_built(path: str = DEFAULT_DATASET_PATH):
@@ -130,8 +147,15 @@ def _push_dataset(ds, repo_id: str, token: str, private: bool, retries: int = PU
     """Push ``ds`` to ``repo_id`` with a bounded retry loop (mirrors ``_push_to_hub``).
 
     Re-raises the last exception as ``RuntimeError`` once the retry budget is exhausted so
-    the caller gets a clear pass/fail rather than a silent skip.
+    the caller gets a clear pass/fail rather than a silent skip. The token is cleaned
+    before it is sent, and neither its spelling nor any other credential reaches a
+    warning or the traceback of that error: the last exception is chained to it only
+    when it quotes none.
     """
+    from planktonzilla.dataset_import import source_backup
+
+    given, token = token, source_backup.clean_token(token)
+    tokens = _in_use(given, token)
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
@@ -139,8 +163,14 @@ def _push_dataset(ds, repo_id: str, token: str, private: bool, retries: int = PU
             return
         except Exception as exc:
             last_exc = exc
-            logger.warning(f"Push attempt {attempt + 1}/{retries} to «{repo_id}» failed, retrying. Cause: {exc}.")
-    raise RuntimeError(f"Failed to push «{repo_id}» after {retries} attempts.") from last_exc
+            logger.warning(
+                f"Push attempt {attempt + 1}/{retries} to «{repo_id}» failed, retrying. "
+                f"Cause: {source_backup.hub_error_text(exc, tokens)}."
+            )
+    failure = RuntimeError(f"Failed to push «{repo_id}» after {retries} attempts.")
+    if last_exc is not None and source_backup.quotes_a_credential(last_exc, tokens):
+        raise failure from None
+    raise failure from last_exc
 
 
 def push_private(ds, repo_id: str = TARGET_REPO_ID, token: str | None = None, retries: int = PUSH_RETRIES) -> None:
@@ -155,18 +185,23 @@ def smoke_load(repo_id: str = TARGET_REPO_ID, token: str | None = None) -> bool:
     """Stream one example from ``repo_id`` and assert the expected FREPJ columns are present.
 
     Returns ``True`` on a clean load; raises ``RuntimeError`` when any expected FREPJ column
-    is missing. Runs :func:`preflight` first (belt-and-suspenders even for a read).
+    is missing. Runs :func:`preflight` first (belt-and-suspenders even for a read). The
+    load and the first example are the two steps that ask the Hub with the token, so an
+    error of theirs that quotes a credential is replaced by one that does not.
     """
     preflight(repo_id)
-    token = _resolve_token(token)
+    given, token = token, _resolve_token(token)
     import datasets
 
+    from planktonzilla.dataset_import import source_backup
+
     logger.info(f"Smoke-loading «{repo_id}» (streaming) to verify the FREPJ columns.")
-    stream = datasets.load_dataset(repo_id, split="train", streaming=True, token=token)
-    try:
-        example = next(iter(stream))
-    except StopIteration:
-        raise RuntimeError(f"Smoke-load FAILED: «{repo_id}» train split is empty.") from None
+    nothing = object()
+    with source_backup.credentials_kept_out(f"Smoke-loading «{repo_id}»", _in_use(given, token)):
+        stream = datasets.load_dataset(repo_id, split="train", streaming=True, token=token)
+        example = next(iter(stream), nothing)
+    if example is nothing:
+        raise RuntimeError(f"Smoke-load FAILED: «{repo_id}» train split is empty.")
     missing = [column for column in EXPECTED_FREPJ_COLUMNS if column not in example]
     if missing:
         raise RuntimeError(f"Smoke-load FAILED: «{repo_id}» is missing expected FREPJ columns {missing}.")
@@ -287,13 +322,16 @@ def push_card(repo_id: str = TARGET_REPO_ID, token: str | None = None) -> None:
     The card already on the Hub is read first so its ``configs`` / ``dataset_info``
     metadata (written by ``push_to_hub``) is carried over rather than dropped.
     """
+    from planktonzilla.dataset_import import source_backup
+
     preflight(repo_id)
-    token = _resolve_token(token)
-    existing = _existing_card_metadata(repo_id, token)
-    card = build_card(existing)
-    kept = sorted(set(existing) - set(_OWNED_CARD_METADATA))
-    logger.info(f"Pushing the FREPJ dataset card to «{repo_id}» (carrying over existing metadata keys {kept}).")
-    card.push_to_hub(repo_id, repo_type="dataset", token=token)
+    given, token = token, _resolve_token(token)
+    with source_backup.credentials_kept_out(f"Pushing the dataset card of «{repo_id}»", _in_use(given, token)):
+        existing = _existing_card_metadata(repo_id, token)
+        card = build_card(existing)
+        kept = sorted(set(existing) - set(_OWNED_CARD_METADATA))
+        logger.info(f"Pushing the FREPJ dataset card to «{repo_id}» (carrying over existing metadata keys {kept}).")
+        card.push_to_hub(repo_id, repo_type="dataset", token=token)
 
 
 def make_public(repo_id: str = TARGET_REPO_ID, token: str | None = None, confirm_public: bool = False) -> None:
@@ -309,11 +347,14 @@ def make_public(repo_id: str = TARGET_REPO_ID, token: str | None = None, confirm
             "developer-confirmed action (pass --confirm-public on the CLI).".format(repo_id)
         )
     preflight(repo_id)
-    token = _resolve_token(token)
+    given, token = token, _resolve_token(token)
     from huggingface_hub import HfApi
 
+    from planktonzilla.dataset_import import source_backup
+
     logger.info(f"Flipping «{repo_id}» PUBLIC (developer-confirmed).")
-    HfApi().update_repo_settings(repo_id=repo_id, repo_type="dataset", private=False, token=token)
+    with source_backup.credentials_kept_out(f"Making «{repo_id}» public", _in_use(given, token)):
+        HfApi().update_repo_settings(repo_id=repo_id, repo_type="dataset", private=False, token=token)
     logger.info(f"«{repo_id}» is now PUBLIC.")
 
 
@@ -324,11 +365,16 @@ def tag_release(repo_id: str = TARGET_REPO_ID, tag: str = DEFAULT_TAG, token: st
     commit silently would make an existing version name point at different data.
     """
     preflight(repo_id)
-    token = _resolve_token(token)
+    given, token = token, _resolve_token(token)
     from huggingface_hub import HfApi
 
+    from planktonzilla.dataset_import import source_backup
+
     logger.info(f"Tagging the current revision of «{repo_id}» as «{tag}».")
-    HfApi().create_tag(repo_id, tag=tag, tag_message=f"FREPJ-only {INTERMEDIATE_NOTE}: {tag}", repo_type="dataset", token=token)
+    with source_backup.credentials_kept_out(f"Tagging «{repo_id}» as «{tag}»", _in_use(given, token)):
+        HfApi().create_tag(
+            repo_id, tag=tag, tag_message=f"FREPJ-only {INTERMEDIATE_NOTE}: {tag}", repo_type="dataset", token=token
+        )
 
 
 def _exit_now_after_smoke() -> None:
