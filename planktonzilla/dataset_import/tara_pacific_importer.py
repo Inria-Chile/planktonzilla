@@ -34,13 +34,47 @@ Class dirs are named from the COMMITTED ``tara_pacific_classes.tsv`` map keyed b
 manifest's ``classif_id``, never from the live ``display_name`` — see
 :mod:`planktonzilla.dataset_import.tara_pacific_layout` for why (EcoTaxa renames taxa in
 place, and a renamed class dir would silently repoint every ``Raw_Labels`` join key).
+
+The backup route
+----------------
+One request per vignette is what EcoTaxa allows an anonymous client, not what a build
+wants: 2.35 million of them across the four sources, hours of walking a service that is
+somebody else's, and a manifest that is paged from a LIVE annotation database, so two
+builds a month apart need not import the same objects. ``pz_backup_sources`` therefore
+keeps both in the raw-source backup — each manifest as it was paged, and the vault's
+files, unmodified, packed into tar shards — and with a backup in use
+(``raw_files_from`` other than ``origin``) the importer reads them from there:
+
+  * a manifest is a PINNED raw file like any archive: a missing one comes from the
+    backup, and one on disk that is the pinned file is kept. It is also the companion
+    of the imagefolder laid out from it, since it decides which objects exist, their
+    class dir and, through the redefiner, every row's metadata. So a manifest on disk
+    that is NOT the pinned file (an earlier run paged it from EcoTaxa) is replaced by
+    the backup's copy only while the imagefolder holds no vignette, or on a forced
+    download, which in ``pz_planktonzilla`` removes the imagefolder as well. Under an
+    imagefolder that was built from it, it is kept and said to be another file: the
+    pinned manifest under images laid out by another one would describe an imagefolder
+    that is not on disk;
+  * the vignettes are read out of the shards, one pass over each, straight into
+    ``<class dir>/<objid>.jpg``. A shard is data from the network: its member names are
+    only ever looked up, never used as paths;
+  * EcoTaxa stays the fallback for whatever the backup cannot serve (a manifest, a whole
+    shard, a single vignette), reached exactly as it is without a backup. Under
+    ``raw_files_from=backup_only`` there is no fallback and that is an error instead.
 """
 
+import csv
+import os
+import shutil
+import tarfile
+from contextlib import closing
 from pathlib import Path
+from typing import Optional
 
 import requests
+from tqdm import tqdm
 
-from planktonzilla.dataset_import import ecotaxa_client, tara_pacific_layout
+from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import DatasetImporter, is_dir_empty
 from planktonzilla.utils.logger import get_pylogger
 
@@ -64,6 +98,60 @@ def manifest_paths(manifests_dir: str | Path, project_ids) -> list[Path]:
     return [manifests_dir / manifest_name(project_id) for project_id in project_ids]
 
 
+# The most of one shard member that is held in memory while it is copied out. A vignette
+# is a few kilobytes, so nearly every one is a single read; the bound is there for the
+# member that is not what a vignette should be.
+COPY_BUFFER_BYTES = 1024 * 1024
+
+
+def _part_path(destination: Path) -> Path:
+    """Where a file is written until it is complete, before it is renamed to ``destination``.
+
+    The name ``ecotaxa_client._fetch_one_image`` uses, for its reasons: a killed run
+    leaves a partial file rather than a truncated one under the real name, and the dot
+    keeps a leftover out of the imagefolder loader's sight.
+    """
+    return destination.parent / f".{destination.name}.part"
+
+
+def _copy_atomically(source: Path, destination: Path) -> None:
+    """Copy ``source`` to ``destination`` so that it holds the whole file or what it held before."""
+    partial = _part_path(destination)
+    try:
+        shutil.copyfile(source, partial)
+        os.replace(partial, destination)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _write_member(stream, size: int, destination: Path) -> None:
+    """Copy one shard member of ``size`` bytes from ``stream`` to ``destination``, atomically.
+
+    The count is checked because ``destination.exists()`` is all a later run asks before
+    it takes a vignette for complete: a member that ran short of the size its header
+    announces must not be left under that name. ``tarfile`` reports a shard that ends in
+    the middle of a member, and a stream that simply stops is reported here the same
+    way, so that both are one case to the caller: a shard that could not be read.
+
+    Raises:
+        tarfile.ReadError: If the member ends before ``size`` bytes. Nothing is kept of it.
+    """
+    partial = _part_path(destination)
+    try:
+        written = 0
+        with open(partial, "wb") as handle:
+            while chunk := stream.read(COPY_BUFFER_BYTES):
+                handle.write(chunk)
+                written += len(chunk)
+        if written != size:
+            raise tarfile.ReadError(f"a member of {size} bytes ended after {written}")
+        os.replace(partial, destination)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
 class TaraPacificDatasetImporter(DatasetImporter):
     """Base importer for one Tara Pacific source, assembled from public EcoTaxa projects.
 
@@ -74,6 +162,11 @@ class TaraPacificDatasetImporter(DatasetImporter):
 
     ``ecotaxa_projects`` defaults to the project ids recorded in
     :data:`tara_pacific_layout.SOURCES`; a config (or a test) may override it.
+
+    With a backup in use (``self.backup``, see the base class) the manifests and the
+    vignettes are read from the source's folder of the raw-source backup, and EcoTaxa
+    is asked only for what the backup cannot serve. Without one, every method here does
+    what it did before there was a backup.
     """
 
     #: Key into :data:`tara_pacific_layout.SOURCES`; set by every concrete subclass.
@@ -97,13 +190,34 @@ class TaraPacificDatasetImporter(DatasetImporter):
     # --- Sidecars: the per-object manifests, needed on EVERY run ----------------------
 
     def sidecar_targets(self) -> list[tuple[str, str]]:
-        """The EcoTaxa project endpoints (fetched) and the committed class map (bundled)."""
-        return [("url", ecotaxa_client.project_url(project_id)) for project_id in self.projects] + [
-            ("bundled", str(self.CLASSES_TSV))
-        ]
+        """The manifests (fetched) and the committed class map (bundled).
+
+        A manifest is listed by the route :meth:`ensure_sidecars` takes for it: its pinned
+        copy in the backup when a backup is in use and holds one, its EcoTaxa project
+        endpoint otherwise. Beside a pinned copy the endpoint is not listed: it is that
+        copy's fallback (:meth:`backup_fallback_targets`), probed only when the backup
+        cannot serve the manifest.
+        """
+        manifests = []
+        for project_id in self.projects:
+            entry = self._pinned_manifest(project_id)
+            manifests.append(("url", ecotaxa_client.project_url(project_id)) if entry is None else self.backup_target(entry))
+        return [*manifests, ("bundled", str(self.CLASSES_TSV))]
 
     def missing_sidecars(self) -> list[Path]:
-        """Manifests not on disk — what a run would fetch from EcoTaxa."""
+        """Manifests not on disk — what a run has to fetch, whichever route serves them.
+
+        A manifest that is on disk but is not the file the backup pins is NOT listed.
+        Under an imagefolder that was built from it a run keeps it and fetches nothing
+        (:meth:`_manifest_from_backup`). Where no vignette is on disk yet the run does
+        replace it, when the backup can serve the pinned one; but that run builds the
+        whole source, and the pre-flight probes every target of a source that is going
+        to be built, this manifest's among them. And it is the manifest a run goes on
+        with while the backup is out of reach, which is the lasting state of anyone
+        without access to it. Listed, it would make every one of their runs a fetcher of
+        this source: the pre-flight would probe EcoTaxa for a file the run does not
+        need, and an EcoTaxa outage would stop a build that asks EcoTaxa nothing.
+        """
         return [path for path in manifest_paths(self.manifests_dir, self.projects) if not path.exists()]
 
     def ensure_sidecars(self) -> dict[str, Path]:
@@ -115,10 +229,16 @@ class TaraPacificDatasetImporter(DatasetImporter):
         ``force_download`` is set, which is what ``pz_planktonzilla refresh=redownload``
         passes down.
 
+        With a backup in use a manifest is first settled against its pin
+        (:meth:`_manifest_from_backup`): a missing one comes from the backup, and one on
+        disk is kept unless nothing was built from it yet or ``force_download`` is set.
+        EcoTaxa is paged, by the rule above, only for one the backup cannot settle.
+
         Raises:
             FileNotFoundError: If the committed class map is missing.
             RuntimeError: If a manifest cannot be fetched, naming every project, its URL
-                and its destination.
+                and its destination; under ``raw_files_from=backup_only``, if the backup
+                cannot serve one, naming the file, the reason and the remedy.
         """
         classes_tsv = Path(self.CLASSES_TSV)
         if not classes_tsv.exists():
@@ -130,6 +250,9 @@ class TaraPacificDatasetImporter(DatasetImporter):
         sidecars: dict[str, Path] = {classes_tsv.name: classes_tsv}
         with requests.Session() as session:
             for project_id, path in zip(self.projects, manifest_paths(self.manifests_dir, self.projects)):
+                if self._manifest_from_backup(project_id, path):
+                    sidecars[path.name] = path
+                    continue
                 if path.exists() and not self.force_download:
                     logger.info(f"Reusing EcoTaxa manifest «{path}» ({project_id}).")
                     sidecars[path.name] = path
@@ -156,6 +279,134 @@ class TaraPacificDatasetImporter(DatasetImporter):
                 sidecars[path.name] = path
         return sidecars
 
+    def _pinned_manifest(self, project_id: int) -> Optional[source_backup.BackupEntry]:
+        """The backup's copy of one project's manifest; None when the pins hold none, or no backup is in use."""
+        return None if self.backup is None else self.backup.named(manifest_name(project_id))
+
+    def _holds_vignettes(self) -> bool:
+        """Whether the imagefolder holds a vignette at all, that is, whether a manifest on disk was built from.
+
+        Asked of the files rather than of the directory: a first build that was
+        interrupted before its first vignette leaves the class directories behind,
+        empty, and nothing was laid out from its manifest yet. The walk stops at the
+        first vignette, so it is only as long as the directory tree where there is none.
+        """
+        suffix = tara_pacific_layout.IMAGE_SUFFIX
+        return self.imagefolder_dir.is_dir() and any(self.imagefolder_dir.rglob(f"*{suffix}"))
+
+    def _manifest_from_backup(self, project_id: int, path: Path) -> bool:
+        """Settle one project's manifest against its pin; False when EcoTaxa has to be asked as without a backup.
+
+        The manifest is a pinned raw file, and it is the companion of the imagefolder
+        that was laid out from it. Both decide what becomes of the file at ``path``:
+
+          * it is kept when it IS the pinned file, whatever ``force_download`` says:
+            paging it again, or fetching it again, could only bring the bytes that are
+            already there;
+          * when it is another manifest (one an earlier run paged from EcoTaxa) and the
+            imagefolder holds vignettes, it is kept as well, with a warning. Those
+            vignettes were placed by it, the imagefolder is judged complete by its count
+            and the redefiner reads every row's metadata from it: the pinned manifest in
+            its place would leave objects under the class dir it no longer gives them,
+            and others without the metadata it no longer lists, with nothing to show
+            for it. ``force_download`` replaces it all the same. That is what
+            ``refresh=redownload`` passes down, and ``pz_planktonzilla`` then removes
+            the imagefolder before it builds, so the two change together;
+          * otherwise (absent, or another manifest that nothing was built from yet) the
+            backup's copy is installed, so that the build imports the objects the shards
+            were packed for, with the metadata every other build reads;
+          * when the backup cannot serve that copy, a manifest on disk is kept, and said
+            not to be the pinned one, because the vignettes it names beyond the shards
+            will each cost a request to the vault. Only an absent one, or
+            ``force_download``, is left for EcoTaxa (False).
+
+        False as well without a backup in use and for a project the pins do not hold.
+
+        Raises:
+            RuntimeError: Under ``raw_files_from=backup_only``, for a manifest the pins
+                do not hold, and for one the backup is asked for and cannot serve.
+        """
+        if self.backup is None:
+            return False
+        backup_only = self.raw_files_from == "backup_only"
+        remedy = (
+            "Set raw_files_from=backup to let EcoTaxa serve what the backup cannot, or raw_files_from=origin to skip "
+            "the backup."
+        )
+        entry = self._pinned_manifest(project_id)
+        if entry is None:
+            if backup_only:
+                raise RuntimeError(
+                    f"«{self.SOURCE_NAME}»: the manifest of EcoTaxa project {project_id} ({manifest_name(project_id)}) is "
+                    f"not in the backup pins ({self.backup.description}), and raw_files_from=backup_only forbids paging "
+                    f"it from EcoTaxa. {remedy}"
+                )
+            return False
+
+        # The size settles nearly every manifest that is not the pinned one; only one of
+        # the pinned size is read through, to be hashed.
+        problem = source_backup.pin_problem(path, entry) if path.is_file() else "it is not on disk"
+        if problem is None:
+            self._explain_refresh()
+            logger.info(f"Reusing EcoTaxa manifest «{path}» ({project_id}): it is the file the backup pins.")
+            return True
+
+        if path.is_file() and not self.force_download and self._holds_vignettes():
+            # Before the backup is asked for anything: this answer does not depend on
+            # what it can serve, so a run that reuses its imagefolder stays offline.
+            logger.warning(
+                f"«{self.SOURCE_NAME}»: the EcoTaxa manifest «{path}» ({project_id}) is not the file the backup "
+                f"{self.backup.description} pins ({problem}). It is kept, because the imagefolder «{self.imagefolder_dir}» "
+                "was laid out from it: this source is imported as that manifest lists it, not as the backup does. To "
+                "build it from the pinned manifest and the backup's shards, delete that imagefolder and re-run "
+                "(`pz_planktonzilla refresh=redownload` does both)."
+            )
+            return True
+
+        copy = self.fetch_from_backup(entry)
+        if copy is not None:
+            try:
+                # The pin says WHICH bytes these are, not that this code can read them:
+                # a manifest written with another field list must not replace one that
+                # works, nor be found unreadable hours later, in the middle of a build.
+                ecotaxa_client.read_manifest(copy)
+            except (ValueError, csv.Error) as e:
+                unreadable = (
+                    f"«{entry.path}» of the backup {self.backup.description} is not a manifest this importer can read "
+                    f"({type(e).__name__}: {e})."
+                )
+                if backup_only:
+                    raise RuntimeError(
+                        f"«{self.SOURCE_NAME}»: {unreadable} raw_files_from=backup_only forbids paging it from EcoTaxa. "
+                        f"{remedy}"
+                    ) from e
+                logger.warning(f"{unreadable} It is not installed as the manifest of project {project_id}.")
+                copy = None
+        if copy is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            replaced = path.is_file()
+            _copy_atomically(Path(copy), path)
+            if replaced:
+                logger.info(
+                    f"Replaced the EcoTaxa manifest «{path}» ({project_id}) with the copy the backup "
+                    f"{self.backup.description} pins: the one on disk was not that file ({problem})."
+                )
+            else:
+                logger.info(
+                    f"Took the EcoTaxa manifest of project {project_id} from the backup {self.backup.description} "
+                    f"into «{path}»."
+                )
+            return True
+
+        if path.is_file() and not self.force_download:
+            logger.warning(
+                f"«{self.SOURCE_NAME}»: the backup could not serve the manifest of EcoTaxa project {project_id}, so the "
+                f"one at «{path}» is kept although it is not the file the backup pins ({problem}). The vignettes it "
+                "names that the backup's shards do not hold are fetched from the EcoTaxa vault, one request each."
+            )
+            return True
+        return False
+
     def sidecar_instructions(self) -> str:
         """What a human needs in order to unblock a failed manifest fetch."""
         lines = [
@@ -170,6 +421,50 @@ class TaraPacificDatasetImporter(DatasetImporter):
         )
         return "\n".join(lines)
 
+    # --- The vignette shards of the backup, as the pre-flight sees them ---------------
+
+    def _shards(self) -> list[source_backup.BackupEntry]:
+        """The tar shards that hold this source's vignettes, in name order; none without a backup in use.
+
+        The packer cuts the sorted vault paths into consecutive shards and numbers them in
+        their names, so name order is the order they were written in. Nothing depends on
+        it but the log, which then reads the same on every run.
+        """
+        if self.backup is None:
+            return []
+        return sorted(self.backup.for_route(source_backup.SHARD_ROUTE), key=lambda entry: entry.name)
+
+    def download_targets(self) -> list[tuple[str, str]]:
+        """The vignette shards of the backup, then the sidecars.
+
+        Without a backup in use there is no archive of any kind and the list is the
+        sidecars alone, as it always was: the vault is walked one vignette at a time,
+        which no single target stands for. With one, the shards ARE what the run
+        downloads (gigabytes of them), so they are listed like any other source's
+        archives: probed, and counted towards the disk estimate.
+        """
+        return [self.backup_target(entry) for entry in self._shards()] + super().download_targets()
+
+    def backup_fallback_targets(self, entry: source_backup.BackupEntry) -> list[tuple[str, str]]:
+        """A manifest falls back to its EcoTaxa project, which one probe can stand for; a shard to nothing a probe can.
+
+        The fallback of a shard is the vault walk: one request for each vignette it
+        holds. Probing one of them would say nothing about the next 300,000, so there is
+        no target, and :meth:`backup_fallback_note` says what the run does.
+        """
+        if entry.route == source_backup.SHARD_ROUTE:
+            return []
+        for project_id in self.projects:
+            if entry.name == manifest_name(project_id):
+                return [("url", ecotaxa_client.project_url(project_id))]
+        return super().backup_fallback_targets(entry)
+
+    def backup_fallback_note(self, entry: source_backup.BackupEntry) -> Optional[str]:
+        """What a run does about a shard the backup cannot serve: the vault, vignette by vignette."""
+        if entry.route == source_backup.SHARD_ROUTE:
+            return "a real run fetches the vignettes it holds from the EcoTaxa vault instead, one request each"
+        return super().backup_fallback_note(entry)
+
     # --- Lifecycle --------------------------------------------------------------------
 
     def _download_and_extract(self):
@@ -179,13 +474,24 @@ class TaraPacificDatasetImporter(DatasetImporter):
         answer for an archive-backed source and the wrong one here. ``extracted_dirs`` is
         pointed at the manifests directory so the base class's "extraction failed" guard
         sees a real path, and so a reader of a log can tell what stood in for the archive.
+
+        The shards of the backup are not fetched here either. ``_prepare_imagefolder``
+        asks for each one only while a vignette is still wanted, so a build that resumes
+        with everything on disk downloads none of them.
         """
         self.manifests_dir.mkdir(parents=True, exist_ok=True)
         self.extracted_dirs = str(self.manifests_dir)
-        logger.info(
-            f"«{self.SOURCE_NAME}» has no archive: its images come one per object from the EcoTaxa vault, "
-            f"driven by the manifests in «{self.manifests_dir}»."
-        )
+        if self.backup is None:
+            logger.info(
+                f"«{self.SOURCE_NAME}» has no archive: its images come one per object from the EcoTaxa vault, "
+                f"driven by the manifests in «{self.manifests_dir}»."
+            )
+        else:
+            logger.info(
+                f"«{self.SOURCE_NAME}» has no archive to extract: its images are read out of the {len(self._shards())} "
+                f"tar shard(s) of the backup {self.backup.description}, driven by the manifests in "
+                f"«{self.manifests_dir}»."
+            )
 
     def load_manifest(self) -> list[dict]:
         """Every object of this source, in project order then object-id order.
@@ -262,9 +568,16 @@ class TaraPacificDatasetImporter(DatasetImporter):
         guessed at — an object with no ``Raw_Labels`` row would land in the consolidated
         dataset with a null taxonomy.
 
+        Without a backup in use every vignette is one request to the EcoTaxa vault. With
+        one they are read out of the backup's tar shards, and the vault serves only what
+        the shards could not (:meth:`_fetch_with_backup`).
+
         Raises:
             RuntimeError: If more than ``ecotaxa_max_missing_images`` vignettes could not
                 be fetched after their retries. The remedy is to re-run: the fetch resumes.
+                Under ``raw_files_from=backup_only``, if a shard cannot be had from the
+                backup, or more vignettes than that are in none of them; a re-run does
+                not help there, and the message names what does.
         """
         rows = self.load_manifest()
         logger.info(f"«{self.SOURCE_NAME}» manifest: {len(rows)} object(s) across project(s) {list(self.projects)}.")
@@ -277,7 +590,10 @@ class TaraPacificDatasetImporter(DatasetImporter):
                 f"({shown}). The committed spelling is kept, so no Raw_Labels join key moves."
             )
 
-        jobs, skipped_unknown, skipped_no_image = [], 0, 0
+        # (img_file_name, destination) of every object that is imported: the vault path
+        # says where its vignette comes from, on either route, and the destination is
+        # built from the committed class map and the object id alone.
+        vignettes, skipped_unknown, skipped_no_image = [], 0, 0
         for row in rows:
             class_dir = self.class_map.get(row["classif_id"])
             if class_dir is None:
@@ -288,7 +604,7 @@ class TaraPacificDatasetImporter(DatasetImporter):
                 skipped_no_image += 1
                 continue
             destination = self.imagefolder_dir / class_dir / tara_pacific_layout.image_file_name(row["objid"])
-            jobs.append((ecotaxa_client.vault_url(file_name), destination))
+            vignettes.append((file_name, destination))
 
         if skipped_unknown:
             shown = ", ".join(f"{taxon} («{name}»)" for taxon, name in sorted(unknown.items())[:5])
@@ -306,8 +622,49 @@ class TaraPacificDatasetImporter(DatasetImporter):
         for class_dir in sorted(set(self.class_map.values())):
             (self.imagefolder_dir / class_dir).mkdir(parents=True, exist_ok=True)
 
+        if self.backup is None:
+            fetched, skipped, failures = self._fetch_from_vault(vignettes)
+            logger.info(
+                f"«{self.SOURCE_NAME}»: {fetched} vignette(s) fetched, {skipped} already on disk, "
+                f"{len(failures)} failed, of {len(vignettes)} in «{self.imagefolder_dir}»."
+            )
+        else:
+            failures = self._fetch_with_backup(vignettes)
+
+        for class_dir in sorted(set(self.class_map.values())):
+            path = self.imagefolder_dir / class_dir
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+
+        if len(failures) > self.ecotaxa_max_missing_images:
+            head = "\n".join(f"  - {failure}" for failure in failures[:5])
+            if self.raw_files_from == "backup_only":
+                # No "re-run to resume" here: the shards are pinned, so the next run reads
+                # the same members and misses the same vignettes.
+                raise RuntimeError(
+                    f"«{self.SOURCE_NAME}»: {len(failures)} vignette(s) named by the manifest are not in the backup's "
+                    f"shards ({self.backup.description}), above the tolerated {self.ecotaxa_max_missing_images}. First "
+                    f"ones:\n{head}\n"
+                    "raw_files_from=backup_only forbids fetching them anywhere else. Set raw_files_from=backup to let "
+                    "the EcoTaxa vault serve them, or raise dataset_import.ecotaxa_max_missing_images to accept a "
+                    "persistent remainder."
+                )
+            raise RuntimeError(
+                f"«{self.SOURCE_NAME}»: {len(failures)} vignette(s) could not be fetched, above the tolerated "
+                f"{self.ecotaxa_max_missing_images}. First failures:\n{head}\n"
+                "Re-run to resume — every vignette already on disk is skipped. Raise "
+                "dataset_import.ecotaxa_max_missing_images to accept a persistent remainder."
+            )
+
+    def _fetch_from_vault(self, vignettes) -> tuple[int, int, list[str]]:
+        """Fetch ``(img_file_name, destination)`` pairs from the EcoTaxa vault, one request each.
+
+        Returns ``ecotaxa_client.download_vault_images``'s own answer: how many were
+        fetched, how many it found on disk, and the failures.
+        """
+        jobs = [(ecotaxa_client.vault_url(file_name), destination) for file_name, destination in vignettes]
         with requests.Session() as session:
-            fetched, skipped, failures = ecotaxa_client.download_vault_images(
+            return ecotaxa_client.download_vault_images(
                 jobs,
                 session=session,
                 user_agent=self.http_user_agent,
@@ -320,24 +677,159 @@ class TaraPacificDatasetImporter(DatasetImporter):
                 desc=f"{self.SOURCE_NAME} vignettes",
             )
 
-        logger.info(
-            f"«{self.SOURCE_NAME}»: {fetched} vignette(s) fetched, {skipped} already on disk, "
-            f"{len(failures)} failed, of {len(jobs)} in «{self.imagefolder_dir}»."
-        )
+    def _fetch_with_backup(self, vignettes) -> list[str]:
+        """Take every vignette that is not on disk from the backup's shards, and the rest from the vault.
 
-        for class_dir in sorted(set(self.class_map.values())):
-            path = self.imagefolder_dir / class_dir
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
+        A vignette is found in a shard under ``source_backup.shard_member_name`` of its
+        vault path, the one definition the packer shares, so the wanted ones are indexed
+        by that name and each shard is read once, front to back, with a dictionary lookup
+        per member. Several objects may share one vault file: the index holds a list.
 
-        if len(failures) > self.ecotaxa_max_missing_images:
-            head = "\n".join(f"  - {failure}" for failure in failures[:5])
-            raise RuntimeError(
-                f"«{self.SOURCE_NAME}»: {len(failures)} vignette(s) could not be fetched, above the tolerated "
-                f"{self.ecotaxa_max_missing_images}. First failures:\n{head}\n"
-                "Re-run to resume — every vignette already on disk is skipped. Raise "
-                "dataset_import.ecotaxa_max_missing_images to accept a persistent remainder."
+        What the shards leave over goes to the vault exactly as it does without a backup,
+        after ONE warning that says how many requests that is and why. There are three
+        ways to be left over: the shard that holds the vignette could not be had, the
+        manifest is not the pinned one and names an object the backup never held, or the
+        vault path is one no shard member can be named after. Under
+        ``raw_files_from=backup_only`` nothing goes to the vault and the leftovers are
+        this method's failures.
+
+        Returns:
+            The failures, for ``ecotaxa_max_missing_images`` to judge.
+
+        Raises:
+            RuntimeError: Under ``raw_files_from=backup_only``, when the backup cannot
+                serve a shard that is still needed (from :meth:`_unpack_shards`).
+        """
+        wanted: dict[str, list[tuple[str, Path]]] = {}
+        leftover, on_disk = [], 0
+        for vignette in vignettes:
+            file_name, destination = vignette
+            # The one look at the disk each vignette gets: 1.58 million of them for the
+            # largest source, so nothing below asks about a destination again.
+            if destination.exists():
+                on_disk += 1
+                continue
+            try:
+                member = source_backup.shard_member_name(file_name)
+            except ValueError:
+                # The packer refuses such a path too, so no shard holds it.
+                leftover.append(vignette)
+                continue
+            wanted.setdefault(member, []).append(vignette)
+
+        from_backup, given_up = self._unpack_shards(wanted) if wanted else (0, [])
+        leftover += [vignette for sharing in wanted.values() for vignette in sharing]
+
+        from_vault, failures = 0, []
+        if leftover and self.raw_files_from == "backup_only":
+            failures = [f"{file_name} (object {destination.stem})" for file_name, destination in leftover]
+        elif leftover:
+            if given_up:
+                # One reason, said once, is the usual case: a repo this account is not
+                # let into refuses every shard in the same long sentence.
+                shards_by_reason: dict[str, list[str]] = {}
+                for name, reason in given_up:
+                    shards_by_reason.setdefault(reason, []).append(f"«{name}»")
+                why = "The backup could not serve " + "; ".join(
+                    f"{', '.join(names)} ({reason})" for reason, names in shards_by_reason.items()
+                )
+            else:
+                why = f"They are in none of the shards of the backup {self.backup.description}"
+            logger.warning(
+                f"«{self.SOURCE_NAME}»: {len(leftover)} vignette(s) are fetched from the EcoTaxa vault, one request "
+                f"each. {why}."
             )
+            from_vault, already, failures = self._fetch_from_vault(leftover)
+            on_disk += already
+
+        logger.info(
+            f"«{self.SOURCE_NAME}»: {from_backup} vignette(s) from the backup, {from_vault} from the EcoTaxa vault, "
+            f"{on_disk} already on disk, {len(failures)} failed, of {len(vignettes)} in «{self.imagefolder_dir}»."
+        )
+        return failures
+
+    def _unpack_shards(self, wanted: dict) -> tuple[int, list[tuple[str, str]]]:
+        """Write the ``wanted`` vignettes out of the shards, removing from ``wanted`` each one that was written.
+
+        Each shard is asked for only while something is still wanted, and is given up on
+        its own: the next one is asked for whatever became of this one, since an outage
+        that cost one shard may be over by the next. The fetch is PATIENT, because the
+        other way to obtain what a shard holds is one request per vignette, 300,000 and
+        more of them.
+
+        Returns:
+            ``(vignettes written, [(shard name, why the backup could not serve it)])``.
+
+        Raises:
+            RuntimeError: Under ``raw_files_from=backup_only``, for a shard the backup
+                cannot serve or that is no tar: one error that names the file, the
+                reason and the remedy, not 300,000 vignettes reported as failed.
+        """
+        from_backup, given_up = 0, []
+        with tqdm(
+            total=sum(len(sharing) for sharing in wanted.values()),
+            desc=f"{self.SOURCE_NAME} vignettes (backup)",
+            unit="img",
+            leave=False,
+            disable=not self.show_progress,
+        ) as progress:
+            for shard in self._shards():
+                if not wanted:
+                    break
+                path, error = self._try_backup(shard, patient=True)
+                if path is None:
+                    given_up.append((shard.name, error.reason))
+                    continue
+                written, problem = self._unpack_shard(path, wanted, progress)
+                from_backup += written
+                if problem is None:
+                    continue
+                if self.raw_files_from == "backup_only":
+                    raise RuntimeError(
+                        f"«{self.SOURCE_NAME}»: «{shard.path}» of the backup {self.backup.description} {problem}. "
+                        "raw_files_from=backup_only forbids fetching its vignettes from the EcoTaxa vault. Set "
+                        "raw_files_from=backup to let the vault serve what the backup cannot, or raw_files_from=origin "
+                        "to skip the backup."
+                    )
+                given_up.append((shard.name, problem))
+        return from_backup, given_up
+
+    def _unpack_shard(self, path, wanted: dict, progress) -> tuple[int, Optional[str]]:
+        """One pass over the shard at ``path``: write each wanted member to its destination(s).
+
+        A member's name is looked up in ``wanted`` and is never anything else: every
+        path written to comes from the manifest and the committed class map. Members
+        nobody wants are skipped unread; they are the vignettes of objects whose taxon is
+        not imported, and of the ones already on disk. The pass stops as soon as nothing
+        is wanted any more.
+
+        Returns:
+            ``(vignettes written, why the shard could not be read to its end)``, the
+            second None for a shard that was read as far as it was needed. A file that
+            is no tar, or stops short of one or of a member, is reported that way
+            rather than raised: its bytes are the pinned ones, so reading it again
+            would end the same, and whatever it held is still obtainable from the vault.
+            The pass ends there; what it wrote before stays written.
+        """
+        written = 0
+        try:
+            with closing(source_backup.iter_shard_files(path)) as members:
+                for name, size, stream in members:
+                    sharing = wanted.get(name)
+                    if sharing is None:
+                        continue
+                    first, *others = [destination for _, destination in sharing]
+                    _write_member(stream, size, first)
+                    for other in others:
+                        _copy_atomically(first, other)
+                    del wanted[name]
+                    written += len(sharing)
+                    progress.update(len(sharing))
+                    if not wanted:
+                        break
+        except tarfile.TarError as e:
+            return written, f"could not be read as a tar shard ({type(e).__name__}: {e})"
+        return written, None
 
 
 class TaraPacificBongoDatasetImporter(TaraPacificDatasetImporter):

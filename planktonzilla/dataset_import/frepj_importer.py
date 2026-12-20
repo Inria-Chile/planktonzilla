@@ -23,8 +23,17 @@ crosswalk on EVERY run, imagefolder reused or not. The importer — which owns t
 download config, the project User-Agent and ``data_dir`` — fetches the tables into
 ``<data_dir>/frepj_tables`` and hands them to ``FrepjRedefiner`` through
 ``attach_sidecars``; the redefiner itself never downloads.
+
+The tables are raw files of the source like its archive, and take the same route: with a
+backup in use (``raw_files_from``) a missing table comes from its pinned copy in the
+raw-source backup, and figshare serves only what the backup cannot. Whichever route
+supplied it, a table is accepted on one condition, its md5 in
+``frepj_tables.FREPJ_TABLE_MANIFEST``. The archive itself needs nothing here: it is a
+plain ``download_uris`` file, which the base class takes from the backup.
 """
 
+import os
+import shutil
 from pathlib import Path
 
 from datasets.download import DownloadConfig
@@ -75,8 +84,14 @@ class FREPJDatasetImporter(DatasetImporter):
         self.sidecar_dir = self.data_dir / frepj_tables.TABLES_DIRNAME
 
     def sidecar_targets(self) -> list[tuple[str, str]]:
-        """The three md5-pinned tables (fetched) and the committed crosswalk (bundled)."""
-        return [*(("url", entry["url"]) for entry in self.SIDECAR_MANIFEST), ("bundled", str(self.CROSSWALK_PATH))]
+        """The three md5-pinned tables (fetched) and the committed crosswalk (bundled).
+
+        A table is listed by the route :meth:`ensure_sidecars` takes for it: its pinned
+        copy in the backup when a backup is in use and holds one, its figshare URL
+        otherwise. The URL is then that copy's fallback, which the base class derives
+        from the pin itself (``backup_fallback_targets``).
+        """
+        return [*(self.target_for(entry["url"]) for entry in self.SIDECAR_MANIFEST), ("bundled", str(self.CROSSWALK_PATH))]
 
     def missing_sidecars(self) -> list[Path]:
         """Tables absent from ``sidecar_dir`` or failing their md5 pin — what a run would fetch."""
@@ -89,7 +104,9 @@ class FREPJDatasetImporter(DatasetImporter):
         """Fetch the missing tables md5-verified into ``sidecar_dir``; return every sidecar path.
 
         The committed crosswalk is checked first: it is not downloadable, so its absence is
-        a broken checkout and no fetch can repair it. A fetch failure (dead host, md5
+        a broken checkout and no fetch can repair it. With a backup in use the missing
+        tables are taken from it first (:meth:`_tables_from_backup`), and figshare is asked
+        only for what is still missing after that. A fetch failure there (dead host, md5
         mismatch, unwritable directory) is re-raised with the exact remedy — every URL, its
         md5 and destination — the way a missing manual archive is reported.
         """
@@ -100,6 +117,15 @@ class FREPJDatasetImporter(DatasetImporter):
                 f"package: restore it with `git checkout -- {crosswalk}` or regenerate it with "
                 "`python -m planktonzilla.planktonzilla_dataset.frepj_crosswalk`."
             )
+        if self.backup is not None:
+            self._tables_from_backup()
+            if self.raw_files_from == "backup_only":
+                # Every table is on disk and verified, or the call above raised. The paths
+                # are named here rather than by ensure_frepj_tables, which downloads what
+                # it finds missing: this mode promises that no request reaches figshare,
+                # and the way to keep that promise is not to reach the code that makes one.
+                tables = {entry["name"]: self.sidecar_dir / entry["name"] for entry in self.SIDECAR_MANIFEST}
+                return {**tables, frepj_tables.CROSSWALK_SIDECAR_KEY: crosswalk}
         try:
             tables = frepj_tables.ensure_frepj_tables(
                 self.sidecar_dir, self.SIDECAR_MANIFEST, download_config=self._sidecar_download_config()
@@ -110,6 +136,88 @@ class FREPJDatasetImporter(DatasetImporter):
                 + frepj_tables.sidecar_instructions(self.sidecar_dir, self.SIDECAR_MANIFEST, source=self.hf_dataset_name)
             ) from e
         return {**tables, frepj_tables.CROSSWALK_SIDECAR_KEY: crosswalk}
+
+    def _tables_from_backup(self) -> None:
+        """Take each missing table from its pinned copy in the backup, into ``sidecar_dir``.
+
+        Only the tables ``frepj_tables.missing_frepj_tables`` reports are asked for: one
+        that is on disk with its md5 is the file already, so nothing is fetched and nothing
+        is rewritten, and a run whose tables are all there asks the Hub nothing at all.
+
+        A table the backup cannot serve is left missing, for figshare: the pins do not
+        hold it, the Hub refuses or cannot be reached (``fetch_from_backup`` has said so,
+        and one refusal answers for the tables after it without another request), or the
+        copy it serves is not the file the md5 pins. Under ``raw_files_from=backup_only``
+        each of these is an error instead, naming the table, the reason and the remedy.
+        A full disk or an unwritable directory is neither: it is raised as it is, since
+        figshare could not write there either.
+        """
+        backup_only = self.raw_files_from == "backup_only"
+        remedy = (
+            "Set raw_files_from=backup to let the publisher serve what the backup cannot, or raw_files_from=origin to "
+            "skip the backup."
+        )
+        missing = frepj_tables.missing_frepj_tables(self.sidecar_dir, self.SIDECAR_MANIFEST)
+        unpinned = [table for table in missing if self.backup_entry_for(table["url"]) is None]
+        if unpinned and backup_only:
+            # Before anything is fetched, as the base class refuses an unpinned archive:
+            # no request can change this answer, so none is spent on the other tables.
+            listed = ", ".join(f"«{table['name']}» ({table['url']})" for table in unpinned)
+            raise RuntimeError(
+                f"«{self.backup.source}»: {listed} {'is' if len(unpinned) == 1 else 'are'} not in the backup pins "
+                f"({self.backup.description}), and raw_files_from=backup_only forbids taking "
+                f"{'it' if len(unpinned) == 1 else 'them'} from the publisher. {remedy}"
+            )
+
+        for table in missing:
+            name = table["name"]
+            entry = self.backup_entry_for(table["url"])
+            if entry is None:
+                continue
+            copy = self.fetch_from_backup(entry)
+            if copy is None:
+                continue
+            if self._install_table(copy, table):
+                logger.info(f"Took «{name}» from the backup {self.backup.description}; md5 {table['md5']} verified.")
+                continue
+            # The copy is the file the backup pins (fetch_from_backup checked its sha256)
+            # and still not the one the md5 names: the two pins describe different files.
+            # The md5 decides, as it does for a figshare download: it is what the parsers
+            # of these tables were written against.
+            problem = (
+                f"The backup copy of «{entry.path}» ({self.backup.description}) is not the file «{name}» is pinned to "
+                f"(md5 {table['md5']}): the backup pins and the table manifest disagree."
+            )
+            if backup_only:
+                raise RuntimeError(
+                    f"«{self.backup.source}»: {problem} raw_files_from=backup_only forbids taking it from its publisher. "
+                    f"{remedy}"
+                )
+            logger.warning(f"{problem} Taking it from its publisher instead.")
+
+    def _install_table(self, copy: Path, table: dict) -> bool:
+        """Put the backup's ``copy`` of ``table`` under its name in ``sidecar_dir``, if it passes the md5 gate.
+
+        The copy is staged beside its destination, checked there and only then renamed
+        over it, so the pinned name holds verified bytes or what it held before: never
+        half a file after an interrupted copy, and never, even for an instant, bytes that
+        failed their pin. A staged copy that fails is removed; False says so.
+
+        The gate is ``frepj_tables.missing_frepj_tables`` itself, asked about the staged
+        file: the same verdict every later run and the pre-flight reach about the table,
+        so a copy accepted here cannot be reported missing by them.
+        """
+        target = self.sidecar_dir / table["name"]
+        staged = target.with_name(f"{target.name}.part")
+        self.sidecar_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copyfile(copy, staged)
+            verified = not frepj_tables.missing_frepj_tables(self.sidecar_dir, [{**table, "name": staged.name}])
+            if verified:
+                os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+        return verified
 
     def _sidecar_download_config(self) -> DownloadConfig:
         """The importer's download config for the tables, so probe and fetch cannot disagree.

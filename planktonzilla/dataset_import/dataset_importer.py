@@ -1684,9 +1684,12 @@ class DatasetImporter:
         Same shape as :meth:`download_targets`, which appends them — and
         :meth:`probe_downloads` guarantees them even under a subclass that overrides
         ``download_targets`` without ``super()`` — so the pre-flight probes them like any
-        other download. Exactly two kinds are valid here: ``url`` for one
-        :meth:`ensure_sidecars` fetches, ``bundled`` for one that ships with the package.
-        ``[]`` for an archive-only source.
+        other download. Three kinds are valid here: ``url`` for one
+        :meth:`ensure_sidecars` fetches from its publisher, ``backup`` for one it takes
+        from the raw-source backup, and ``bundled`` for one that ships with the package.
+        A ``backup`` target is built with :meth:`target_for` or :meth:`backup_target`,
+        which is how the pre-flight learns what the file falls back to
+        (:meth:`backup_fallback_targets`). ``[]`` for an archive-only source.
         """
         return []
 

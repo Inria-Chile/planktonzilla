@@ -226,12 +226,25 @@ def test_every_registry_config_names_its_backup_and_every_publisher_url_is_pinne
         assert entry.route == "download"
         assert importer.target_for(url) == ("backup", importer.backup.url(entry))
 
+    # FREPJ's md5-pinned tables are publisher URLs as well, outside ``download_uris``: its sidecars.
+    tables = [table["url"] for table in importer.SIDECAR_MANIFEST] if isinstance(importer, FREPJDatasetImporter) else []
+    for url in tables:
+        entry = importer.backup.for_origin(url)
+        assert entry is not None, f"{url} has no pinned copy"
+        assert entry.route == "sidecar"
+        assert importer.target_for(url) == ("backup", importer.backup.url(entry))
+
     if urls:
-        expected = [importer.target_for(url) for url in urls]
+        expected = [importer.target_for(url) for url in [*urls, *tables]]
         assert [target for target in importer.download_targets() if target[0] == "backup"] == expected
-        assert not [target for target in importer.download_targets() if target[0] in ("url", "mirror")] or isinstance(
-            importer, FREPJDatasetImporter
-        ), "FREPJ's three tables are its own to route; every other URL is pinned"
+
+    # True of all twenty-one, whatever a source's files are (archives, tables, a package, manifests, shards):
+    # each is a copy in the backup or ships with this repository, and none is left to a publisher.
+    assert {kind for kind, _ in importer.download_targets()} <= {"backup", "bundled"}
+    # And the converse: a pinned copy of a publisher's URL that the importer does not list is the pin of a
+    # file the build no longer asks for, or of a URL the importer has since changed.
+    held = [importer.backup_target(entry) for entry in importer.backup.entries if entry.route in source_backup.URL_ROUTES]
+    assert set(held) <= set(importer.download_targets())
 
     if isinstance(importer, di.FairdataPackagedDatasetImporter):
         [package] = importer.backup.for_route("fairdata")
@@ -258,27 +271,61 @@ def test_under_origin_a_registry_config_has_no_backup_and_names_no_backup_target
         assert importer.target_for(url) == ("url", url)
 
 
+class _OwnSidecars(PlainImporter):
+    """A source with no archive whose inputs are sidecars it fetches itself, as Tara Pacific's are."""
+
+    SIDECARS = (("url", "https://publisher.example/api/objects"), ("bundled", "/package/classes.tsv"))
+
+    def sidecar_targets(self):
+        return list(self.SIDECARS)
+
+
+@pytest.mark.parametrize("mode", ["backup", "backup_only", "origin"])
+def test_the_sidecars_a_subclass_lists_are_its_own_to_route(mode, tmp_path, hub):
+    """The base class lists a subclass's sidecar targets as they are declared, whatever route is in use.
+
+    Only the subclass knows where its ``ensure_sidecars`` takes a file from, so a sidecar
+    is never rewritten into a backup target on its behalf, even when the pins hold a copy
+    of that very URL: the subclass says so itself, with ``target_for`` (FREPJ's tables) or
+    ``backup_target`` (the Tara Pacific manifests).
+    """
+    (_, url), _ = _OwnSidecars.SIDECARS
+    hub.add("tiny/objects.tsv", b"objid\n1\n", origin=url, route="sidecar")
+    importer = _importer(tmp_path, hub, None, cls=_OwnSidecars, raw_files_from=mode)
+
+    assert (importer.backup is None) == (mode == "origin")
+    assert importer.download_targets() == list(_OwnSidecars.SIDECARS)
+
+
 @pytest.mark.parametrize("stem", [stem for _, stem in REGISTRY if stem.startswith("tara_pacific")])
-def test_a_subclass_written_before_the_backup_keeps_its_own_targets(stem, tmp_path):
-    """Tara Pacific overrides ``sidecar_targets`` and has no archive: a backup in use changes nothing it lists."""
+def test_tara_pacific_lists_what_it_takes_from_the_backup_and_ecotaxa_only_under_origin(stem, tmp_path):
+    """No archive and no ``download_uris``: every target is the importer's own (``test_tara_pacific_backup.py``)."""
     with_backup = compose_importer(stem, tmp_path)
     without = compose_importer(stem, tmp_path, raw_files_from="origin")
 
     assert isinstance(with_backup, TaraPacificDatasetImporter)
-    assert with_backup.backup is not None
-    assert with_backup.download_targets() == without.download_targets()
-    assert {kind for kind, _ in with_backup.download_targets()} == {"url", "bundled"}
+    assert not di._as_uri_list(with_backup.download_uris)
+    assert {kind for kind, _ in with_backup.download_targets()} == {"backup", "bundled"}
+    assert {kind for kind, _ in without.download_targets()} == {"url", "bundled"}
+    # The class map ships with the package on either route, and is the last target of both.
+    assert with_backup.download_targets()[-1] == without.download_targets()[-1]
+    assert with_backup.download_targets()[-1][0] == "bundled"
 
 
-def test_frepj_takes_its_archive_through_the_base_class_and_keeps_its_own_sidecars(tmp_path):
+def test_frepj_takes_its_archive_and_its_tables_from_the_backup_and_the_crosswalk_from_the_package(tmp_path):
     with_backup = compose_importer("frepj", tmp_path)
     without = compose_importer("frepj", tmp_path, raw_files_from="origin")
 
     [archive] = di._as_uri_list(with_backup.download_uris)
     assert with_backup.download_targets()[0] == with_backup.target_for(archive)
     assert with_backup.download_targets()[0][0] == "backup"
-    assert with_backup.download_targets()[1:] == without.download_targets()[1:] == with_backup.sidecar_targets()
     assert without.download_targets()[0] == ("url", archive)
+    # The sidecars follow the archive, each listed by the route ``ensure_sidecars`` takes for it.
+    assert with_backup.download_targets()[1:] == with_backup.sidecar_targets()
+    assert without.download_targets()[1:] == without.sidecar_targets()
+    assert [kind for kind, _ in with_backup.sidecar_targets()] == ["backup"] * 3 + ["bundled"]
+    assert [kind for kind, _ in without.sidecar_targets()] == ["url"] * 3 + ["bundled"]
+    assert with_backup.sidecar_targets()[-1] == without.sidecar_targets()[-1]
 
 
 # --- The download: the backup serves -----------------------------------------------------
