@@ -1535,7 +1535,8 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
             manifest, manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(), revision=revision
         )
     except (KeyError, ValueError) as e:
-        return refuse(f"no pins can be derived from this manifest ({e}).")
+        refuse(f"no pins can be derived from this manifest ({e}).")
+        return
 
     committed = None
     try:
@@ -1565,26 +1566,29 @@ def refresh_pins(api, cfg, manifest: dict, manifest_bytes: bytes, *, revision: s
     problems = tree_problems(api, pins, manifest_bytes=manifest_bytes, staging_root=Path(cfg.staging_dir), token=token)
     if problems:
         more = f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""
-        return refuse(
+        refuse(
             f"the repo at commit {revision} is not what the manifest describes: {'; '.join(problems[:3])}{more}. "
             "Run the backup of those sources again, then refresh the pins."
         )
+        return
     # The packaged file is the one every default build reads at importer construction:
     # pins for another repo, or without a source the registry names, would stop them all.
     # A pins file named explicitly is the caller's own, whatever it holds.
     if not explicit and committed is not None:
         if pins["repo_id"] != committed["repo_id"]:
-            return refuse(
+            refuse(
                 f"they are the pins every build reads, and they name {committed['repo_id']}, not {pins['repo_id']}. "
                 "Give pins_path to write the pins of another repo to a file of their own."
             )
+            return
         dropped = [name for name in committed["sources"] if name not in pins["sources"]]
         if dropped:
-            return refuse(
+            refuse(
                 f"they are the pins every build reads, and the manifest no longer holds {len(dropped)} source(s) they "
                 f"describe ({_listed(dropped)}): a build of those would stop. Give pins_path to write these pins to "
                 "a file of their own."
             )
+            return
 
     text = source_backup.render_backup_pins(pins)
     if pins_path.is_file() and pins_path.read_bytes() == text.encode("utf-8"):
