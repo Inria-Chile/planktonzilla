@@ -565,7 +565,8 @@ def test_the_committed_pins_can_be_looked_up_without_ambiguity():
         # A file's download directory is named after the first 16 hex of its sha256 and is emptied
         # before the file is fetched: two files in one directory would remove each other.
         for entry in entries:
-            assert seen.setdefault(entry.sha256[:16], entry.path) == entry.path, "two pinned files share a download directory"
+            first_there = seen.setdefault(entry.sha256[:16], entry.path)
+            assert first_there == entry.path, "two pinned files share a download directory"
 
 
 def test_the_pin_of_the_bundled_archive_describes_the_archive_in_this_repository():

@@ -442,7 +442,8 @@ def test_under_backup_only_a_backup_copy_that_fails_the_md5_gate_is_an_error(tmp
     assert "raw_files_from=backup " in message and "raw_files_from=origin" in message, "the remedy"
     assert figshare.managers == []
     on_disk = _on_disk(importer)
-    assert on_disk.pop("Table_S1.csv") == TABLES["Table_S1.csv"], "the table before it was served"
+    first_table = on_disk.pop("Table_S1.csv")
+    assert first_table == TABLES["Table_S1.csv"], "the table before it was served"
     assert on_disk == ({} if before is None else {"Table_S3.csv": before}), "no failed copy under the name or beside it"
 
 
