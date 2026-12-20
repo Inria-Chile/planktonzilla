@@ -244,13 +244,49 @@ def test_ensure_sidecars_refuses_a_broken_checkout(tmp_path, monkeypatch):
 # --- Lifecycle ------------------------------------------------------------------------
 
 
-def test_download_and_extract_has_nothing_to_fetch(tmp_path):
+def test_download_and_extract_has_nothing_to_fetch(tmp_path, monkeypatch):
     """The base class raises on an empty download_uris; this source must not."""
     importer = _importer(tmp_path)
+    _seed_manifest(importer, [_manifest_row(1, 5, "Harosa", "a/1.jpg")])
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("with its manifests on disk this step asks EcoTaxa nothing")
+
+    monkeypatch.setattr(ecotaxa_client, "fetch_project_manifest", _boom)
+
     importer._download_and_extract()
 
     assert Path(importer.extracted_dirs) == importer.manifests_dir
     assert importer.manifests_dir.is_dir()
+
+
+def test_download_and_extract_obtains_a_manifest_that_is_missing_and_never_one_that_is_there(tmp_path, monkeypatch):
+    """``import_dataset()`` runs this step before it lays out the images, and ``pz_import_dataset`` runs nothing else.
+
+    A manifest that is missing used to end that import in a FileNotFoundError whose
+    remedy (check EcoTaxa, re-run) could not help, since nothing on that path asked
+    EcoTaxa. One that is on disk is left alone, under ``force_download`` too: the
+    pipeline has settled it already, and this entry point never re-paged one.
+    """
+    importer = _importer(tmp_path, projects=(1344, 1345), cls=TaraPacificMantaDatasetImporter)
+    _seed_manifest(importer, [_manifest_row(1, 5, "Harosa", "a/1.jpg")], project_id=1344)
+    calls = []
+
+    def _fake(project_id, **kwargs):
+        calls.append(project_id)
+        return [_manifest_row(project_id * 10, 5, "Harosa", f"a/{project_id}.jpg")]
+
+    monkeypatch.setattr(ecotaxa_client, "fetch_project_manifest", _fake)
+
+    importer._download_and_extract()
+
+    assert calls == [1345]
+    assert [row["objid"] for row in importer.load_manifest()] == [1, 13450]
+
+    importer.force_download = True
+    importer._download_and_extract()
+
+    assert calls == [1345]
 
 
 def test_load_manifest_reports_the_remedy_when_one_is_absent(tmp_path):

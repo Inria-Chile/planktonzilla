@@ -17,16 +17,19 @@ only anonymous route to the images is the pair of public read endpoints wrapped 
 
 So the lifecycle is re-seated rather than re-implemented:
 
-  * ``_download_and_extract`` has NOTHING to fetch and says so instead of raising on an
-    empty ``download_uris``;
+  * ``_download_and_extract`` has no archive to fetch and says so instead of raising on an
+    empty ``download_uris``. What it does obtain is the manifests, where no step before it
+    has (``pz_import_dataset`` runs no other);
   * the per-object MANIFEST is a SIDECAR — the base class's name for a build-time input
     outside the archive lifecycle that every run needs, imagefolder reused or not. It is
     exactly that: ``_prepare_imagefolder`` reads it to lay out the images, and
     :class:`~planktonzilla.planktonzilla_dataset.generate_planktonzilla.TaraPacificRedefiner`
     reads it again, on every run, for each object's coordinates, date and depth. Fetching
-    it through ``ensure_sidecars`` also means the pre-flight probes EcoTaxa
-    (``pz_planktonzilla dry_run=true`` reports it under ``sidecars:``) instead of
-    discovering a dead host hours in;
+    it through ``ensure_sidecars`` also means the pre-flight probes it where the run would
+    take it from (``pz_planktonzilla dry_run=true`` reports it under ``sidecars:``) instead
+    of discovering a dead host hours in: by default the backup's pinned copy, and its
+    EcoTaxa project only for a manifest the backup does not pin, as the fallback of one
+    it cannot serve, or under ``raw_files_from=origin`` (see the backup route below);
   * ``_prepare_imagefolder`` fetches one vignette per object into
     ``<class dir>/<objid>.jpg``, resumably.
 
@@ -51,10 +54,9 @@ files, unmodified, packed into tar shards — and with a backup in use
     class dir and, through the redefiner, every row's metadata. So a manifest on disk
     that is NOT the pinned file (an earlier run paged it from EcoTaxa) is replaced by
     the backup's copy only while the imagefolder holds no vignette, or on a forced
-    download, which in ``pz_planktonzilla`` removes the imagefolder as well. Under an
-    imagefolder that was built from it, it is kept and said to be another file: the
-    pinned manifest under images laid out by another one would describe an imagefolder
-    that is not on disk;
+    download, which removes that imagefolder first. Under an imagefolder that was
+    built from it, it is kept and said to be another file: the pinned manifest under
+    images laid out by another one would describe an imagefolder that is not on disk;
   * the vignettes are read out of the shards, one pass over each, straight into
     ``<class dir>/<objid>.jpg``. A shard is data from the network: its member names are
     only ever looked up, never used as paths;
@@ -180,6 +182,12 @@ class TaraPacificDatasetImporter(DatasetImporter):
         if not self.SOURCE_NAME:
             raise ValueError(f"{type(self).__name__} must set SOURCE_NAME; it names the source in tara_pacific_layout.")
         self.manifests_dir = self.data_dir / MANIFESTS_DIRNAME
+        # What this importer has done and said about its manifests already. One process
+        # settles them more than once on one importer, by design: `pz_planktonzilla` calls
+        # ensure_sidecars for every source before the first import and again at the
+        # source's turn, and import_dataset() obtains them for `pz_import_dataset`.
+        self._sidecars_ensured = False
+        self._manifest_warnings = set()
         # `or` (not `is None`): an empty list is the same "nothing configured" as an unset
         # field, and importing a source with no project would silently produce nothing.
         self.projects = tuple(
@@ -232,7 +240,9 @@ class TaraPacificDatasetImporter(DatasetImporter):
         With a backup in use a manifest is first settled against its pin
         (:meth:`_manifest_from_backup`): a missing one comes from the backup, and one on
         disk is kept unless nothing was built from it yet or ``force_download`` is set.
-        EcoTaxa is paged, by the rule above, only for one the backup cannot settle.
+        EcoTaxa is paged, by the rule above, only for one the backup cannot settle, and
+        what it serves is installed with the same care for the imagefolder
+        (:meth:`_install_paged_manifest`).
 
         Raises:
             FileNotFoundError: If the committed class map is missing.
@@ -275,9 +285,98 @@ class TaraPacificDatasetImporter(DatasetImporter):
                         f"«{self.SOURCE_NAME}» could not obtain the EcoTaxa manifest of project {project_id}: "
                         f"{type(e).__name__}: {e}\n" + self.sidecar_instructions()
                     ) from e
-                ecotaxa_client.write_manifest(rows, path)
+                if self.backup is None:
+                    ecotaxa_client.write_manifest(rows, path)
+                else:
+                    self._install_paged_manifest(project_id, rows, path)
                 sidecars[path.name] = path
+        self._sidecars_ensured = True
         return sidecars
+
+    def _install_paged_manifest(self, project_id: int, rows, path: Path) -> None:
+        """Write the manifest EcoTaxa has just paged, with a backup in use, minding the imagefolder.
+
+        Reached when the backup holds no copy of this manifest or could not serve it,
+        and held to the rule the backup's own copy is held to
+        (:meth:`_manifest_from_backup`): no manifest takes its place under vignettes
+        that another one laid out, and none is installed under vignettes without a word.
+
+        Whether the page IS another manifest is only known once it is written. So,
+        over a manifest that an imagefolder was laid out from, it is written beside it
+        and compared: the same bytes change nothing, and other bytes take the manifest's
+        place only after the imagefolder is removed.
+        """
+        held = self._holds_vignettes()
+        if not (held and path.is_file()):
+            ecotaxa_client.write_manifest(rows, path)
+            if held:
+                self._warn_taken_for_the_one_laid_out_from(project_id, path)
+            return
+        staged = ecotaxa_client.write_manifest(rows, _part_path(path))
+        try:
+            same = staged.stat().st_size == path.stat().st_size
+            same = same and source_backup.file_sha256(staged) == source_backup.file_sha256(path)
+            if not same:
+                self._remove_imagefolder_laid_out_from(project_id, path, "the one EcoTaxa serves now")
+                os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    def _remove_imagefolder_laid_out_from(self, project_id: int, path: Path, successor: str) -> None:
+        """Remove the imagefolder that was laid out from the manifest at ``path``, before ``successor`` replaces that manifest.
+
+        Only a forced download replaces a manifest that vignettes were laid out from.
+        ``pz_planktonzilla refresh=redownload`` removes the imagefolder as well, but at
+        the source's turn, and it has replaced the manifests of EVERY selected source
+        before the first import: a run that stopped in between left a new manifest
+        under an old imagefolder. The next run took that imagefolder for complete (it
+        is judged by a count) and joined its vignettes to rows that were not theirs,
+        with nothing to show for it.
+
+        BEFORE, never after: a run that dies between the two then leaves the old
+        manifest without an imagefolder, which the next run simply builds. And not
+        ``ignore_errors``: an imagefolder that cannot be removed must stop the
+        replacement.
+        """
+        logger.warning(
+            f"«{self.SOURCE_NAME}»: removing the imagefolder «{self.imagefolder_dir}». It was laid out from the EcoTaxa "
+            f"manifest «{path}» ({project_id}), which a forced download is replacing with {successor}. It is removed so "
+            "that no later run joins its vignettes to the rows of another manifest; the build lays it out again from "
+            "the new one."
+        )
+        shutil.rmtree(self.imagefolder_dir)
+
+    def _warn_taken_for_the_one_laid_out_from(self, project_id: int, path: Path) -> None:
+        """Say that the manifest just installed at ``path`` stands in for one that vignettes were laid out from.
+
+        The imagefolder holds vignettes and their manifest is gone: the manifests
+        directory was deleted (:meth:`sidecar_instructions` itself says how to force a
+        re-fetch), or an imagefolder was copied here without it. Nothing is removed,
+        because the installed manifest may well be that very file, and the vignettes
+        may be days of a vault walk. But which manifest laid them out is not known
+        any more, and a run that reuses them has to say that it assumes.
+        """
+        logger.warning(
+            f"«{self.SOURCE_NAME}»: the imagefolder «{self.imagefolder_dir}» holds vignettes, and the manifest of EcoTaxa "
+            f"project {project_id} they were laid out from is no longer on disk. The one just installed at «{path}» is "
+            "taken to be it. If the imagefolder was built from another manifest (one EcoTaxa served at another date), "
+            "objects may sit under a class this manifest no longer gives them: where that matters, delete the "
+            "imagefolder and re-run."
+        )
+
+    def _warn_once(self, key: tuple, warning: str, afterwards: str) -> None:
+        """Log ``warning`` the first time this importer has it to say, and ``afterwards`` at INFO from then on.
+
+        For what the manifest rule warns of while it KEEPS a manifest: that is as true,
+        and no newer, the second time one run settles the manifests, and said twice the
+        seven manifests of the four sources are fourteen warnings where a run has seven
+        things to say. ``key`` is the warning and its project.
+        """
+        if key in self._manifest_warnings:
+            logger.info(afterwards)
+            return
+        self._manifest_warnings.add(key)
+        logger.warning(warning)
 
     def _pinned_manifest(self, project_id: int) -> Optional[source_backup.BackupEntry]:
         """The backup's copy of one project's manifest; None when the pins hold none, or no backup is in use."""
@@ -309,16 +408,24 @@ class TaraPacificDatasetImporter(DatasetImporter):
             and the redefiner reads every row's metadata from it: the pinned manifest in
             its place would leave objects under the class dir it no longer gives them,
             and others without the metadata it no longer lists, with nothing to show
-            for it. ``force_download`` replaces it all the same. That is what
-            ``refresh=redownload`` passes down, and ``pz_planktonzilla`` then removes
-            the imagefolder before it builds, so the two change together;
+            for it. ``force_download`` (which ``refresh=redownload`` passes down)
+            replaces it all the same, and the two change together HERE: the
+            imagefolder is removed, with a warning, before the backup's copy takes
+            the manifest's place (:meth:`_remove_imagefolder_laid_out_from`).
+            ``pz_planktonzilla`` would remove it only at the source's turn, after it
+            has settled the manifests of every selected source;
           * otherwise (absent, or another manifest that nothing was built from yet) the
             backup's copy is installed, so that the build imports the objects the shards
-            were packed for, with the metadata every other build reads;
+            were packed for, with the metadata every other build reads. Installed where
+            there was no manifest, under an imagefolder that holds vignettes all the
+            same, it is said to be taken for the one they were laid out from;
           * when the backup cannot serve that copy, a manifest on disk is kept, and said
             not to be the pinned one, because the vignettes it names beyond the shards
             will each cost a request to the vault. Only an absent one, or
             ``force_download``, is left for EcoTaxa (False).
+
+        What is said about a manifest that is KEPT is a warning the first time this
+        importer says it and one line at INFO after that (:meth:`_warn_once`).
 
         False as well without a backup in use and for a project the pins do not hold.
 
@@ -358,13 +465,34 @@ class TaraPacificDatasetImporter(DatasetImporter):
 
         if path.is_file() and not self.force_download and self._holds_vignettes():
             # Before the backup is asked for anything: this answer does not depend on
-            # what it can serve, so a run that reuses its imagefolder stays offline.
-            logger.warning(
+            # what it can serve, so a run that reuses its imagefolder stays offline. For
+            # the same reason the message cannot know whether this account is let into
+            # the gated backup, and is written for both: it tells nobody to delete an
+            # imagefolder, which for an account without access is every vignette to
+            # fetch from the vault again, to end where it started. The command it names
+            # selects this source alone: run as printed without `sources=`, it would
+            # remove and rebuild the imagefolder of every source in the registry.
+            rebuild = f"pz_planktonzilla base=local 'sources=[{self.SOURCE_NAME}]' refresh=redownload"
+            if backup_only:
+                without_access = (
+                    "stops with an error before it replaces this manifest or removes that imagefolder, because "
+                    "raw_files_from=backup_only forbids EcoTaxa and its vault"
+                )
+            else:
+                without_access = (
+                    "fetches every vignette from the EcoTaxa vault again, one request each, and ends with a manifest "
+                    "paged from EcoTaxa, which need not be the pinned file either"
+                )
+            self._warn_once(
+                ("kept under its imagefolder", project_id),
                 f"«{self.SOURCE_NAME}»: the EcoTaxa manifest «{path}» ({project_id}) is not the file the backup "
                 f"{self.backup.description} pins ({problem}). It is kept, because the imagefolder «{self.imagefolder_dir}» "
-                "was laid out from it: this source is imported as that manifest lists it, not as the backup does. To "
-                "build it from the pinned manifest and the backup's shards, delete that imagefolder and re-run "
-                "(`pz_planktonzilla refresh=redownload` does both)."
+                "was laid out from it: this source is imported as that manifest lists it, not as the backup does. "
+                "Nothing needs doing. An account with access to the backup can rebuild the source from the pinned "
+                f"manifest and the backup's shards with `{rebuild}`. Without that access the same command "
+                f"{without_access}. Setting raw_files_from=origin ends this comparison.",
+                f"Reusing EcoTaxa manifest «{path}» ({project_id}): it is not the file the backup pins, and is kept "
+                "under the imagefolder that was laid out from it.",
             )
             return True
 
@@ -390,6 +518,10 @@ class TaraPacificDatasetImporter(DatasetImporter):
         if copy is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             replaced = path.is_file()
+            held = self._holds_vignettes()
+            if replaced and held:
+                # Other bytes for certain: the copy is the pinned file and `problem` is why the one on disk is not.
+                self._remove_imagefolder_laid_out_from(project_id, path, f"the copy the backup {self.backup.description} pins")
             _copy_atomically(Path(copy), path)
             if replaced:
                 logger.info(
@@ -401,13 +533,18 @@ class TaraPacificDatasetImporter(DatasetImporter):
                     f"Took the EcoTaxa manifest of project {project_id} from the backup {self.backup.description} "
                     f"into «{path}»."
                 )
+                if held:
+                    self._warn_taken_for_the_one_laid_out_from(project_id, path)
             return True
 
         if path.is_file() and not self.force_download:
-            logger.warning(
+            self._warn_once(
+                ("kept, the backup not serving", project_id),
                 f"«{self.SOURCE_NAME}»: the backup could not serve the manifest of EcoTaxa project {project_id}, so the "
                 f"one at «{path}» is kept although it is not the file the backup pins ({problem}). The vignettes it "
-                "names that the backup's shards do not hold are fetched from the EcoTaxa vault, one request each."
+                "names that the backup's shards do not hold are fetched from the EcoTaxa vault, one request each.",
+                f"Reusing EcoTaxa manifest «{path}» ({project_id}): it is not the file the backup pins, and is kept "
+                "because the backup could not serve that one.",
             )
             return True
         return False
@@ -483,6 +620,19 @@ class TaraPacificDatasetImporter(DatasetImporter):
         The shards of the backup are not fetched here either. ``_prepare_imagefolder``
         asks for each one only while a vignette is still wanted, so a build that resumes
         with everything on disk downloads none of them.
+
+        What this step does obtain is a manifest the import still lacks. It is the
+        step ``import_dataset()`` runs before ``_prepare_imagefolder`` reads them, and
+        ``pz_import_dataset`` runs nothing but ``import_dataset()``: without this, that
+        entry point failed on a fresh ``data_dir`` for a manifest nothing had asked
+        for. ``pz_planktonzilla`` has called :meth:`ensure_sidecars` on this importer
+        by then, so nothing is done twice:
+
+          * with a backup in use the manifests are settled against their pins once per
+            importer, here unless that has happened;
+          * without one, :meth:`ensure_sidecars` is called only for a manifest that is
+            MISSING. With its manifests on disk such an import asks, writes and logs
+            what it always did, under ``force_download`` too.
         """
         self.manifests_dir.mkdir(parents=True, exist_ok=True)
         self.extracted_dirs = str(self.manifests_dir)
@@ -491,19 +641,27 @@ class TaraPacificDatasetImporter(DatasetImporter):
                 f"«{self.SOURCE_NAME}» has no archive: its images come one per object from the EcoTaxa vault, "
                 f"driven by the manifests in «{self.manifests_dir}»."
             )
+            if self.missing_sidecars():
+                self.ensure_sidecars()
         else:
             logger.info(
                 f"«{self.SOURCE_NAME}» has no archive to extract: its images are read out of the {len(self._shards())} "
                 f"tar shard(s) of the backup {self.backup.description}, driven by the manifests in "
                 f"«{self.manifests_dir}»."
             )
+            if not self._sidecars_ensured:
+                self.ensure_sidecars()
 
     def load_manifest(self) -> list[dict]:
         """Every object of this source, in project order then object-id order.
 
         Raises:
-            FileNotFoundError: If a manifest is absent — ``ensure_sidecars`` obtains them,
-                and it runs before this in both entry points.
+            FileNotFoundError: If a manifest is absent. ``ensure_sidecars`` obtains them:
+                ``pz_planktonzilla`` calls it for every source before anything reads a
+                manifest, and ``import_dataset()`` obtains what is still missing in
+                ``_download_and_extract``, before it lays out the images. So this is
+                the answer to a caller that reads a manifest before either has run
+                (:meth:`imagefolder_is_complete` takes it for "not complete").
         """
         rows: list[dict] = []
         for project_id, path in zip(self.projects, manifest_paths(self.manifests_dir, self.projects)):
@@ -627,19 +785,25 @@ class TaraPacificDatasetImporter(DatasetImporter):
         for class_dir in sorted(set(self.class_map.values())):
             (self.imagefolder_dir / class_dir).mkdir(parents=True, exist_ok=True)
 
-        if self.backup is None:
-            fetched, skipped, failures = self._fetch_from_vault(vignettes)
-            logger.info(
-                f"«{self.SOURCE_NAME}»: {fetched} vignette(s) fetched, {skipped} already on disk, "
-                f"{len(failures)} failed, of {len(vignettes)} in «{self.imagefolder_dir}»."
-            )
-        else:
-            failures = self._fetch_with_backup(vignettes)
-
-        for class_dir in sorted(set(self.class_map.values())):
-            path = self.imagefolder_dir / class_dir
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
+        try:
+            if self.backup is None:
+                fetched, skipped, failures = self._fetch_from_vault(vignettes)
+                logger.info(
+                    f"«{self.SOURCE_NAME}»: {fetched} vignette(s) fetched, {skipped} already on disk, "
+                    f"{len(failures)} failed, of {len(vignettes)} in «{self.imagefolder_dir}»."
+                )
+            else:
+                failures = self._fetch_with_backup(vignettes)
+        finally:
+            # Also when the fetch raises, which under raw_files_from=backup_only it does
+            # by design (a shard the backup cannot serve). Left behind, the empty
+            # directories make the imagefolder look built to whoever asks if it holds
+            # an entry: the plan of the next run no longer counts the source among those
+            # it fetches, and the pre-flight does not probe it.
+            for class_dir in sorted(set(self.class_map.values())):
+                path = self.imagefolder_dir / class_dir
+                if path.is_dir() and not any(path.iterdir()):
+                    path.rmdir()
 
         if len(failures) > self.ecotaxa_max_missing_images:
             head = "\n".join(f"  - {failure}" for failure in failures[:5])

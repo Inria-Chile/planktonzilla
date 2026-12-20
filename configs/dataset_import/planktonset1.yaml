@@ -72,10 +72,13 @@ source_url: "https://www.ncei.noaa.gov/archive/archive-management-system/OAS/bin
 # accession landing page itself advertises.
 manual_download_url: "ftp://ftp-oceans.ncei.noaa.gov/nodc/archive/arc0075/0127422/2.3/"
 manual_download_notes: |
-  The import tries the Hub backup first (a gated repo: it serves the archive only
-  to an account that was granted access), then any public copy pinned in
-  archive_mirrors, then the AMS download endpoint. All of them failing usually means a
-  network problem on this machine (is huggingface.co reachable?); otherwise, retry later.
+  Which routes the import tries depends on raw_files_from. Under raw_files_from=backup
+  (the default) and backup_only it asks the Hub backup first (a gated repo: it serves the
+  archive only to an account that was granted access). Under raw_files_from=origin the
+  backup is not asked. Then, except under backup_only, it tries any public copy pinned in
+  archive_mirrors and, last, the AMS download endpoint. When every route that was tried
+  has failed, the usual cause is a network problem on this machine (can it reach the
+  hosts those routes are served from?); otherwise, retry later.
 
   If none of them comes back, mirror the labeled tree from the static FTP copy once and keep the
   archive — the data is immutable since 2015, so this never has to be repeated:

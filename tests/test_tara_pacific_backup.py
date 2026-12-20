@@ -15,6 +15,11 @@ part that is this importer's own:
     file is replaced by it only while no vignette was laid out from it, or on a forced
     download: under the imagefolder it built it is kept, and said to be another file.
     EcoTaxa is paged only for a manifest the backup cannot serve;
+  * no manifest is ever left under vignettes that another one laid out without a word:
+    an imagefolder is removed before the manifest it was laid out from is replaced, and
+    a manifest installed under vignettes whose own is gone is said to be taken for it;
+  * ``import_dataset()`` obtains the manifests by the same rule, so ``pz_import_dataset``
+    reads the backup as ``pz_planktonzilla`` does;
   * every vignette the shards hold comes from them, written under the name the manifest
     and the committed class map give it, never under anything a shard says;
   * whatever the shards do not yield goes to the vault exactly as it does without a
@@ -30,6 +35,7 @@ on the environment's ``HF_TOKEN``.
 import errno
 import io
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -43,6 +49,7 @@ from humanize import naturalsize
 import planktonzilla.dataset_import.dataset_importer as di
 from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_importer, tara_pacific_layout
 from planktonzilla.dataset_import.tara_pacific_importer import TaraPacificHSNDatasetImporter, manifest_name
+from planktonzilla.planktonzilla_dataset import backup_sources, make_planktonzilla
 
 from .backup_doubles import (
     DOWNLOAD,
@@ -84,6 +91,21 @@ HALVES = ({name: VAULT[name] for name in ("a/1.jpg", "a/2.jpg")}, {name: VAULT[n
 # them: one of another size, and one that only a checksum tells from the pinned file.
 OTHER_ROWS = [*ROWS[:3], _manifest_row(6, 5, "Harosa", "c/6.jpg")]
 SAME_SIZE_ROWS = [*ROWS[:3], _manifest_row(4, 999999, "Brand New Taxon", "b/5.jpg")]
+# OTHER_ROWS as EcoTaxa serves it once the date of object 6 is corrected: a page of the same
+# size as that manifest and other bytes, which again only a checksum tells from it.
+CORRECTED_ROWS = [*OTHER_ROWS[:3], _manifest_row(6, 5, "Harosa", "c/6.jpg", objdate="2016-06-10")]
+
+# The project as EcoTaxa listed it on an earlier day, and the whole imagefolder a build
+# laid out from that manifest. Since then object 2 was reclassified (the pinned manifest
+# has it among the copepods) and object 6 was removed. Judged by the count alone, that
+# imagefolder is complete under the pinned manifest too: four vignettes for three rows.
+EARLIER_ROWS = [ROWS[0], _manifest_row(2, 5, "Harosa", "a/2.jpg"), ROWS[2], _manifest_row(6, 5, "Harosa", "c/6.jpg")]
+EARLIER_IMPORTED = {
+    "Harosa/1.jpg": VAULT["a/1.jpg"],
+    "Harosa/2.jpg": VAULT["a/2.jpg"],
+    "Harosa/3.jpg": VAULT["b/3.jpg"],
+    "Harosa/6.jpg": b"vignette six",
+}
 
 BACKUP_MODES = ["backup", "backup_only"]
 
@@ -303,6 +325,18 @@ def _build(importer) -> None:
     importer._prepare_imagefolder()
 
 
+def _import(importer, monkeypatch) -> None:
+    """``import_dataset()`` itself, all that ``pz_import_dataset`` runs, short of reading the imagefolder into ``datasets``."""
+    monkeypatch.setattr(di, "load_dataset", lambda *args, **kwargs: "the imagefolder, loaded")
+    importer.import_dataset()
+    assert importer.hf_dataset == "the imagefolder, loaded"
+
+
+def _everything_logged(caplog) -> list:
+    """Every record of the run, from every logger and at every level, as ``(logger, level, message)``."""
+    return [(record.name, record.levelno, record.getMessage()) for record in caplog.records]
+
+
 def _copy_path(importer, entry) -> Path:
     """Where the importer keeps its copy of a backup file."""
     return importer.backup_dir / entry.sha256[:16] / entry.path
@@ -446,35 +480,361 @@ def test_a_manifest_an_imagefolder_was_built_from_is_kept_and_nobody_is_asked(mo
         f"«{SOURCE}»: the EcoTaxa manifest «{path}» ({PROJECT}) is not the file the backup {importer.backup.description} "
         f"pins ({_why_not_the_pinned_one(on_disk, old, entry)}"
     )
+    # Its two readers: an account the gated backup lets in, and one it does not. Neither is told to delete anything,
+    # and the second is told what the command would do to it under the mode it runs in.
+    without_access = {
+        "backup": (
+            "fetches every vignette from the EcoTaxa vault again, one request each, and ends with a manifest paged from "
+            "EcoTaxa, which need not be the pinned file either"
+        ),
+        "backup_only": (
+            "stops with an error before it replaces this manifest or removes that imagefolder, because "
+            "raw_files_from=backup_only forbids EcoTaxa and its vault"
+        ),
+    }[mode]
     assert kept.endswith(
         f"). It is kept, because the imagefolder «{importer.imagefolder_dir}» was laid out from it: this source is "
-        "imported as that manifest lists it, not as the backup does. To build it from the pinned manifest and the "
-        "backup's shards, delete that imagefolder and re-run (`pz_planktonzilla refresh=redownload` does both)."
+        "imported as that manifest lists it, not as the backup does. Nothing needs doing. An account with access to "
+        "the backup can rebuild the source from the pinned manifest and the backup's shards with `pz_planktonzilla "
+        f"base=local 'sources=[{SOURCE}]' refresh=redownload`. Without that access the same command {without_access}. "
+        "Setting raw_files_from=origin ends this comparison."
     )
-    # It is said on every run, for as long as it is so, and it stays the only thing that happens.
+    assert "delete" not in kept
+    # The command, copied out of the log as printed, rebuilds this source and no other: without
+    # `sources=` it selects every source of the registry and removes all their imagefolders.
+    [command] = re.findall(r"`(pz_planktonzilla [^`]*)`", kept)
+    assert command == f"pz_planktonzilla base=local 'sources=[{SOURCE}]' refresh=redownload"
+
+    # A run settles the manifests of every source before its first import and again at the
+    # source's turn: the second time the same fact is one line at INFO, and nobody is asked.
+    log.clear()
     importer.ensure_sidecars()
-    assert len(_said(log, logging.WARNING)) == 2
+    assert _said(log, logging.WARNING) == []
+    assert _said(log, logging.INFO) == [_kept_again(path, "is kept under the imagefolder that was laid out from it")]
     assert hub.calls == []
+
+    # The next run is another importer, and says it once as well: for as long as it is so.
+    log.clear()
+    the_next_run = _importer(tmp_path, hub, mode=mode)
+    the_next_run.ensure_sidecars()
+    the_next_run.ensure_sidecars()
+    assert _said(log, logging.WARNING) == [kept]
+    assert hub.calls == []
+    assert not ecotaxa.asked
+    assert tree(importer.manifests_dir) == {path.name: old}
+
+
+def _kept_again(path, why: str, project_id=PROJECT) -> str:
+    """The line that stands for a warning about a kept manifest once the importer has given it."""
+    return f"Reusing EcoTaxa manifest «{path}» ({project_id}): it is not the file the backup pins, and {why}."
 
 
 @pytest.mark.parametrize("mode", BACKUP_MODES)
-def test_a_forced_download_replaces_a_manifest_under_the_imagefolder_built_from_it_too(mode, tmp_path, hub, monkeypatch, log):
-    """``refresh=redownload`` asks for the raw files again; ``pz_planktonzilla`` then removes the imagefolder and rebuilds."""
+def test_a_run_warns_once_for_each_manifest_it_keeps_however_often_it_settles_them(mode, tmp_path, hub, monkeypatch, log):
+    """Two projects, both kept, settled twice as ``pz_planktonzilla`` does: two warnings, not four."""
+    second = 4242
+    _pin_manifest(hub)
+    _pin_manifest(hub, EARLIER_ROWS, project_id=second)
+    FakeEcoTaxa().install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode=mode, projects=(PROJECT, second))
+    paths = [_seed_manifest(importer, OTHER_ROWS, project_id=project_id) for project_id in importer.projects]
+    _lay_out(importer, {"Harosa/1.jpg": VAULT["a/1.jpg"]})
+
+    importer.ensure_sidecars()
+    importer.ensure_sidecars()
+
+    kept = _said(log, logging.WARNING)
+    assert [warning.split(" is not the file the backup ")[0] for warning in kept] == [
+        f"«{SOURCE}»: the EcoTaxa manifest «{path}» ({project_id})" for project_id, path in zip(importer.projects, paths)
+    ]
+    assert _said(log, logging.INFO) == [
+        _kept_again(path, "is kept under the imagefolder that was laid out from it", project_id)
+        for project_id, path in zip(importer.projects, paths)
+    ]
+    assert hub.calls == []
+
+
+# --- The manifests: the imagefolder that was laid out from one that goes --------------------
+#
+# The imagefolder is judged complete by the manifest's count, its class directories are
+# the labels and the redefiner reads every row's metadata from the manifest. So the one
+# state no run may leave behind, or pass over without a word, is a manifest under
+# vignettes that another manifest laid out.
+
+
+def _removed_first(importer, path, successor: str, project_id=PROJECT) -> str:
+    """The warning for an imagefolder that is removed before the manifest it was laid out from is replaced."""
+    return (
+        f"«{SOURCE}»: removing the imagefolder «{importer.imagefolder_dir}». It was laid out from the EcoTaxa manifest "
+        f"«{path}» ({project_id}), which a forced download is replacing with {successor}. It is removed so that no later "
+        "run joins its vignettes to the rows of another manifest; the build lays it out again from the new one."
+    )
+
+
+def _taken_to_be_it(importer, path, project_id=PROJECT) -> str:
+    """The warning for a manifest installed under vignettes whose own manifest is gone."""
+    return (
+        f"«{SOURCE}»: the imagefolder «{importer.imagefolder_dir}» holds vignettes, and the manifest of EcoTaxa project "
+        f"{project_id} they were laid out from is no longer on disk. The one just installed at «{path}» is taken to be it. "
+        "If the imagefolder was built from another manifest (one EcoTaxa served at another date), objects may sit under "
+        "a class this manifest no longer gives them: where that matters, delete the imagefolder and re-run."
+    )
+
+
+REPLACED_BY = [
+    "the backup's copy",
+    "EcoTaxa's page, the backup refusing",
+    "EcoTaxa's page, the backup's copy gone",
+    "EcoTaxa's page, the project not pinned",
+]
+
+
+def _a_forced_download_over_a_built_imagefolder(tmp_path, hub, monkeypatch, route, *, mode="backup", paged=ROWS):
+    """A forced download about to replace, by ``route``, the manifest an imagefolder was laid out from.
+
+    The manifest on disk is ``OTHER_ROWS``; the backup pins ``ROWS`` and EcoTaxa pages ``paged``.
+
+    Returns:
+        ``(importer, the manifest's path, its project, what replaces it as the warning says it, the bytes it ends with)``.
+    """
+    pinned = _pin_manifest(hub)
+    project = PROJECT
+    if route == "EcoTaxa's page, the backup refusing":
+        hub.fail(GATED)
+    elif route == "EcoTaxa's page, the backup's copy gone":
+        hub.remove(pinned.path)
+    elif route == "EcoTaxa's page, the project not pinned":
+        project = 4242
+    FakeEcoTaxa(projects={project: paged}).install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode=mode, projects=(project,), force_download=True)
+    path = _seed_manifest(importer, OTHER_ROWS, project_id=project)
+    _lay_out(importer, {"Harosa/1.jpg": VAULT["a/1.jpg"]})
+    if route == "the backup's copy":
+        return importer, path, project, f"the copy the backup {importer.backup.description} pins", hub.files[pinned.path]
+    return importer, path, project, "the one EcoTaxa serves now", _manifest_bytes(paged)
+
+
+def _watch_the_manifest_change(importer, path, monkeypatch, *, interrupt=False) -> list:
+    """Record, each time a file is renamed onto ``path``, what was there and whether the imagefolder still stood.
+
+    With ``interrupt`` the run dies at that very moment instead: the rename never happens.
+    """
+    replace = os.replace
+    seen = []
+
+    def watching(source, destination, **kwargs):
+        if Path(destination) == path:
+            seen.append((path.read_bytes() if path.exists() else None, importer.imagefolder_dir.exists()))
+            if interrupt:
+                raise KeyboardInterrupt
+        return replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(tara_pacific_importer.os, "replace", watching)
+    return seen
+
+
+@pytest.mark.parametrize("route", REPLACED_BY)
+def test_a_forced_download_removes_the_imagefolder_before_it_replaces_the_manifest_it_was_laid_out_from(
+    route, tmp_path, hub, monkeypatch, log
+):
+    """``refresh=redownload`` replaces the manifests of EVERY selected source before the first import.
+
+    ``pz_planktonzilla`` removes a source's imagefolder only at that source's turn. A run
+    that stopped in between used to leave the new manifest under the old imagefolder,
+    which the next run took for complete. So the imagefolder goes here, with the
+    manifest it was laid out from, and before it.
+    """
+    importer, path, project, successor, final = _a_forced_download_over_a_built_imagefolder(tmp_path, hub, monkeypatch, route)
+    old = path.read_bytes()
+    seen = _watch_the_manifest_change(importer, path, monkeypatch)
+
+    importer.ensure_sidecars()
+
+    # At the moment the new manifest took its place the old one was still there, and the imagefolder already gone.
+    assert seen == [(old, False)]
+    assert tree(importer.manifests_dir) == {path.name: final}
+    assert final != old
+    assert not importer.imagefolder_dir.exists()
+    assert _said(log, logging.WARNING) == [_removed_first(importer, path, successor, project)]
+
+
+@pytest.mark.parametrize("route", REPLACED_BY[1:])
+def test_a_page_of_the_same_size_as_the_manifest_on_disk_and_other_bytes_replaces_it_only_after_its_imagefolder_is_removed(
+    route, tmp_path, hub, monkeypatch, log
+):
+    """The size tells most pages from the manifest on disk, not all of them.
+
+    A corrected date, or an object moved to a taxon whose id has as many digits, keeps
+    it. Taken for the same file, such a page would leave the old manifest and its
+    imagefolder in place without a word, and the build would never take EcoTaxa's rows.
+    """
+    importer, path, project, successor, final = _a_forced_download_over_a_built_imagefolder(
+        tmp_path, hub, monkeypatch, route, paged=CORRECTED_ROWS
+    )
+    old = path.read_bytes()
+    assert len(final) == len(old)
+    assert final != old
+    seen = _watch_the_manifest_change(importer, path, monkeypatch)
+
+    importer.ensure_sidecars()
+
+    assert seen == [(old, False)]
+    assert tree(importer.manifests_dir) == {path.name: final}
+    assert not importer.imagefolder_dir.exists()
+    assert _said(log, logging.WARNING) == [_removed_first(importer, path, successor, project)]
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_under_either_mode_the_backups_copy_replaces_a_manifest_only_after_its_imagefolder_is_removed(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    importer, path, _, successor, final = _a_forced_download_over_a_built_imagefolder(
+        tmp_path, hub, monkeypatch, "the backup's copy", mode=mode
+    )
+
+    importer.ensure_sidecars()
+
+    assert tree(importer.manifests_dir) == {path.name: final}
+    assert not importer.imagefolder_dir.exists()
+    assert _fetched(hub) == [path.name]
+    assert _said(log, logging.WARNING) == [_removed_first(importer, path, successor)]
+    assert len(_said(log, logging.INFO, "Replaced")) == 1
+
+
+@pytest.mark.parametrize("route", ["the backup's copy", "EcoTaxa's page, the backup refusing"])
+def test_a_run_that_dies_between_the_two_leaves_the_old_manifest_without_an_imagefolder(route, tmp_path, hub, monkeypatch):
+    """Never the new manifest under the old imagefolder: what is left is a source the next run simply builds."""
+    importer, path, _, _, _ = _a_forced_download_over_a_built_imagefolder(tmp_path, hub, monkeypatch, route)
+    old = path.read_bytes()
+    seen = _watch_the_manifest_change(importer, path, monkeypatch, interrupt=True)
+
+    with pytest.raises(KeyboardInterrupt):
+        importer.ensure_sidecars()
+
+    assert seen == [(old, False)]
+    assert tree(importer.manifests_dir) == {path.name: old}
+    assert not importer.imagefolder_dir.exists()
+
+
+def _an_imagefolder_that_cannot_be_removed(importer, monkeypatch) -> None:
+    """Make ``shutil.rmtree`` fail on the imagefolder as on a tree the run may not write to, and remove anything else.
+
+    As the real one does, it raises unless it is told to ignore errors, and then
+    silently leaves the tree where it is.
+    """
+    rmtree = shutil.rmtree
+
+    def failing(path, *args, ignore_errors=False, **kwargs):
+        if Path(path) != importer.imagefolder_dir:
+            return rmtree(path, *args, ignore_errors=ignore_errors, **kwargs)
+        if not ignore_errors:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(tara_pacific_importer.shutil, "rmtree", failing)
+
+
+@pytest.mark.parametrize("route", ["the backup's copy", "EcoTaxa's page, the backup refusing"])
+def test_an_imagefolder_that_cannot_be_removed_stops_the_manifest_it_was_laid_out_from_being_replaced(
+    route, tmp_path, hub, monkeypatch
+):
+    """The removal is what makes the replacement safe, so a removal that fails is the run's error.
+
+    Passed over, it would put the new manifest under what is left of the old imagefolder:
+    the very state the removal is there to prevent.
+    """
+    importer, path, _, _, _ = _a_forced_download_over_a_built_imagefolder(tmp_path, hub, monkeypatch, route)
+    old = path.read_bytes()
+    _an_imagefolder_that_cannot_be_removed(importer, monkeypatch)
+
+    with pytest.raises(PermissionError):
+        importer.ensure_sidecars()
+
+    # The old manifest, and nothing staged beside it.
+    assert tree(importer.manifests_dir) == {path.name: old}
+    assert tree(importer.imagefolder_dir) == {"Harosa/1.jpg": VAULT["a/1.jpg"]}
+
+
+@pytest.mark.parametrize("route", REPLACED_BY[1:])
+def test_a_page_that_is_the_manifest_already_on_disk_changes_nothing_and_says_nothing_new(
+    route, tmp_path, hub, monkeypatch, log
+):
+    """What EcoTaxa serves is only known once it is written: beside the manifest, and compared with it."""
+    importer, path, project, _, final = _a_forced_download_over_a_built_imagefolder(
+        tmp_path, hub, monkeypatch, route, paged=OTHER_ROWS
+    )
+    old, before = path.read_bytes(), path.stat()
+    assert final == old
+
+    importer.ensure_sidecars()
+    importer.ensure_sidecars()
+
+    # The same file, and nothing beside it; the imagefolder as it was.
+    assert tree(importer.manifests_dir) == {path.name: old}
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert tree(importer.imagefolder_dir) == {"Harosa/1.jpg": VAULT["a/1.jpg"]}
+    assert _said(log, logging.WARNING) == []
+    assert _said(log, logging.INFO, "Fetching") == [f"Fetching the EcoTaxa manifest of project {project} into «{path}»."] * 2
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_a_redownload_that_stopped_before_the_source_was_rebuilt_is_followed_by_a_build_from_the_new_manifest(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    """The state the manifest rule exists to prevent, reached in two runs.
+
+    ``pz_planktonzilla refresh=redownload`` settles every source's manifests, then fails
+    on an earlier source. The plain run that follows must not find a complete imagefolder
+    under the pinned manifest: object 2 would keep the label it had, and object 6 would
+    have no row.
+    """
+    _pin_manifest(hub)
+    _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa().install(monkeypatch)
+    stopped = _importer(tmp_path, hub, mode=mode, force_download=True)
+    _seed_manifest(stopped, EARLIER_ROWS)
+    _lay_out(stopped, EARLIER_IMPORTED)
+
+    # The pass over the sidecars of every selected source. The run dies before this source's turn.
+    stopped.ensure_sidecars()
+
+    the_next_run = _importer(tmp_path, hub, mode=mode)
+    the_next_run.ensure_sidecars()
+    the_next_run.ensure_sidecars()
+    assert the_next_run.imagefolder_is_complete() is False
+    _import(the_next_run, monkeypatch)
+
+    assert tree(the_next_run.imagefolder_dir) == IMPORTED
+    assert the_next_run.imagefolder_is_complete() is True
+    assert not ecotaxa.asked
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_a_manifest_taken_from_the_backup_under_vignettes_whose_own_is_gone_is_said_to_be_taken_for_it(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    """The manifests directory was deleted, or an imagefolder was copied here without it.
+
+    Nothing is removed: the imagefolder may well have been built from this very manifest,
+    and it may be all of a vault walk that nobody can repeat. But it is not known.
+    """
     entry = _pin_manifest(hub)
     ecotaxa = FakeEcoTaxa(projects={PROJECT: OTHER_ROWS}).install(monkeypatch)
-    importer = _importer(tmp_path, hub, mode=mode, force_download=True)
-    path = _seed_manifest(importer, OTHER_ROWS)
-    _lay_out(importer, {"Harosa/1.jpg": VAULT["a/1.jpg"]})
+    importer = _importer(tmp_path, hub, mode=mode)
+    path = _manifest_path(importer)
+    _lay_out(importer, EARLIER_IMPORTED)
 
     importer.ensure_sidecars()
 
     assert tree(importer.manifests_dir) == {path.name: hub.files[entry.path]}
+    assert tree(importer.imagefolder_dir) == EARLIER_IMPORTED
     assert _fetched(hub) == [entry.name]
     assert not ecotaxa.asked
-    assert len(_said(log, logging.INFO, "Replaced")) == 1
-    assert _said(log, logging.WARNING) == []
-    # The imagefolder is its owner's, and the caller's, to remove: nothing here touches it.
-    assert tree(importer.imagefolder_dir) == {"Harosa/1.jpg": VAULT["a/1.jpg"]}
+    assert len(_said(log, logging.INFO, "Took")) == 1
+    assert _said(log, logging.WARNING) == [_taken_to_be_it(importer, path)]
+
+    # From then on it is the pinned file on disk, which there is nothing to say about.
+    importer.ensure_sidecars()
+    assert len(_said(log, logging.WARNING)) == 1
 
 
 def test_a_build_resumed_under_a_kept_manifest_imports_what_that_manifest_lists(tmp_path, hub, monkeypatch, log):
@@ -542,6 +902,8 @@ def test_an_absent_manifest_comes_from_the_backup(mode, tmp_path, hub, monkeypat
     assert _said(log, logging.INFO, "Took") == [
         f"Took the EcoTaxa manifest of project {PROJECT} from the backup {importer.backup.description} into «{path}»."
     ]
+    # No imagefolder, so no vignettes laid out from a manifest that is gone: every first build takes this path.
+    assert _said(log, logging.WARNING) == []
 
     # The next run finds the pinned file there and asks nobody.
     importer.ensure_sidecars()
@@ -655,6 +1017,14 @@ def test_when_the_backup_cannot_serve_it_a_manifest_on_disk_is_kept_with_a_warni
     )
     assert kept.endswith("are fetched from the EcoTaxa vault, one request each.")
 
+    # Settled again by the same run, it is the same fact: one line at INFO from this importer.
+    log.clear()
+    importer.ensure_sidecars()
+    assert _said(log, logging.WARNING) == []
+    assert _said(log, logging.INFO) == [_kept_again(path, "is kept because the backup could not serve that one")]
+    assert tree(importer.manifests_dir) == {path.name: _manifest_bytes(OTHER_ROWS)}
+    assert not ecotaxa.asked
+
 
 @pytest.mark.parametrize("on_disk", [None, OTHER_ROWS], ids=["absent", "on disk, and a forced download"])
 @CANNOT_SERVE
@@ -673,6 +1043,23 @@ def test_when_the_backup_cannot_serve_it_ecotaxa_is_paged_for_the_manifest_as_wi
     assert sidecars[manifest_name(PROJECT)] == _manifest_path(importer)
     _paged_as_always(importer, ecotaxa, log)
     assert _said(log, logging.WARNING) == []
+
+
+@CANNOT_SERVE
+def test_a_manifest_paged_from_ecotaxa_under_vignettes_whose_own_is_gone_is_said_to_be_taken_for_it(
+    outage, tmp_path, hub, monkeypatch, log
+):
+    entry = _pin_manifest(hub)
+    outage(hub, entry)
+    ecotaxa = FakeEcoTaxa(projects={PROJECT: ROWS}).install(monkeypatch)
+    importer = _importer(tmp_path, hub)
+    _lay_out(importer, EARLIER_IMPORTED)
+
+    importer.ensure_sidecars()
+
+    _paged_as_always(importer, ecotaxa, log)
+    assert tree(importer.imagefolder_dir) == EARLIER_IMPORTED
+    assert _said(log, logging.WARNING) == [_taken_to_be_it(importer, _manifest_path(importer))]
 
 
 @pytest.mark.parametrize("on_disk", [None, OTHER_ROWS], ids=["absent", "another manifest"])
@@ -698,6 +1085,27 @@ def test_under_backup_only_a_manifest_the_backup_is_asked_for_and_cannot_serve_i
     assert REMEDY in message
     assert tree(importer.manifests_dir) == before
     assert not ecotaxa.asked
+
+
+@CANNOT_SERVE
+def test_under_backup_only_a_forced_download_the_backup_refuses_replaces_no_manifest_and_removes_no_imagefolder(
+    outage, tmp_path, hub, monkeypatch, log
+):
+    """What the warning about a kept manifest tells an account without access that ``refresh=redownload`` would do."""
+    entry = _pin_manifest(hub)
+    outage(hub, entry)
+    ecotaxa = FakeEcoTaxa(projects={PROJECT: ROWS}).install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode="backup_only", force_download=True)
+    path = _seed_manifest(importer, OTHER_ROWS)
+    _lay_out(importer, {"Harosa/1.jpg": VAULT["a/1.jpg"]})
+
+    with pytest.raises(RuntimeError, match="raw_files_from=backup_only forbids"):
+        importer.ensure_sidecars()
+
+    assert tree(importer.manifests_dir) == {path.name: _manifest_bytes(OTHER_ROWS)}
+    assert tree(importer.imagefolder_dir) == {"Harosa/1.jpg": VAULT["a/1.jpg"]}
+    assert not ecotaxa.asked
+    assert _said(log, logging.WARNING) == []
 
 
 @pytest.mark.parametrize("on_disk", [False, True], ids=["absent", "on disk"])
@@ -828,6 +1236,42 @@ def test_under_origin_ecotaxa_is_paged_for_an_absent_manifest_and_under_a_forced
     _paged_as_always(importer, ecotaxa, log)
     assert hub.calls == []
     assert _said(log, logging.INFO, logger=di.logger) == []
+
+
+@pytest.mark.parametrize("on_disk", [None, OTHER_ROWS], ids=["absent", "on disk, and a forced download"])
+@ORIGIN
+def test_under_origin_a_manifest_is_paged_under_a_built_imagefolder_as_it_always_was_and_nothing_else_happens(
+    named, on_disk, tmp_path, hub, monkeypatch, caplog
+):
+    """What the importer asked, wrote and logged here before the manifest rule minded the imagefolder, record for record.
+
+    With a backup in use this very state removes the imagefolder, or warns that the
+    manifest is taken for the one it was laid out from. Without one the importer is the
+    one it was before there was a backup: one line, one request, one file.
+    """
+    caplog.set_level(logging.DEBUG)
+    _pin_manifest(hub, EARLIER_ROWS)
+    ecotaxa = FakeEcoTaxa(projects={PROJECT: ROWS}).install(monkeypatch)
+    importer = _origin_importer(tmp_path, hub, named, force_download=on_disk is not None)
+    path = _manifest_path(importer)
+    if on_disk is not None:
+        _seed_manifest(importer, on_disk)
+    _lay_out(importer, EARLIER_IMPORTED)
+    seen = _watch_the_manifest_change(importer, path, monkeypatch)
+    caplog.clear()
+
+    importer.ensure_sidecars()
+
+    assert _everything_logged(caplog) == [
+        (tara_pacific_importer.logger.name, logging.INFO, f"Fetching the EcoTaxa manifest of project {PROJECT} into «{path}».")
+    ]
+    assert ecotaxa.posts == [ecotaxa_client.query_url(PROJECT, window_start=0, window_size=importer.ecotaxa_window_size)]
+    assert ecotaxa.gets == []
+    assert hub.calls == []
+    # Written over the manifest as it always was, with the imagefolder standing.
+    assert seen == [(None if on_disk is None else _manifest_bytes(on_disk), True)]
+    assert tree(importer.manifests_dir) == {path.name: _manifest_bytes(ROWS)}
+    assert tree(importer.imagefolder_dir) == EARLIER_IMPORTED
 
 
 def test_under_origin_the_pins_file_is_not_even_needed(tmp_path, monkeypatch):
@@ -1035,6 +1479,57 @@ def test_two_objects_that_share_one_vault_file_are_both_written(mode, tmp_path, 
     assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=5, vault=0, on_disk=0, failed=0, of=5)]
 
 
+# Vault paths that are not the name of their shard member. The packer stores each file
+# under ``shard_member_name`` of its path, once: objects 9 and 10 name one file, which
+# only that name shows.
+UNTIDY_ROWS = [
+    _manifest_row(1, 5, "Harosa", "./a/1.jpg"),
+    _manifest_row(78, 25828, "Copepoda<Multicrustacea", "a//78.jpg"),
+    _manifest_row(9, 5, "Harosa", "b/9.jpg"),
+    _manifest_row(10, 25828, "Copepoda<Multicrustacea", "b//9.jpg"),
+]
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_a_vignette_is_found_under_the_name_the_real_packer_gave_a_vault_path_that_is_not_that_name(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    """The reader is the packer's inverse where the two names differ, which is the only place it can fail to be.
+
+    The shards are written by ``pz_backup_sources``' own packer, from members named as it
+    names them. A reader that looked a vignette up under the manifest's spelling would
+    find one of these four and send the rest to the vault.
+    """
+    members = {}
+    for row in UNTIDY_ROWS:
+        member = backup_sources.safe_member_name(row["img_file_name"])
+        if member not in members:
+            members[member] = tmp_path / "vault" / f"{len(members)}.jpg"
+            members[member].parent.mkdir(exist_ok=True)
+            members[member].write_bytes(f"the vault's file {member}".encode())
+    assert sorted(members) == ["a/1.jpg", "a/78.jpg", "b/9.jpg"]
+    # Two members to a shard: a header and one block of data each.
+    shards = backup_sources.pack_shards(members, tmp_path / "staging", prefix="vignettes", max_bytes=2048)
+    assert len(shards) == 2
+    _pin_manifest(hub, UNTIDY_ROWS)
+    for index, shard in enumerate(shards):
+        _pin_shard(hub, shard.read_bytes(), index=index, of=len(shards))
+    ecotaxa = FakeEcoTaxa().install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode=mode)
+
+    _build(importer)
+
+    assert tree(importer.imagefolder_dir) == {
+        "Harosa/1.jpg": b"the vault's file a/1.jpg",
+        "Copepoda<Multicrustacea/78.jpg": b"the vault's file a/78.jpg",
+        "Harosa/9.jpg": b"the vault's file b/9.jpg",
+        "Copepoda<Multicrustacea/10.jpg": b"the vault's file b/9.jpg",
+    }
+    assert not ecotaxa.asked
+    assert _to_the_vault(log) == []
+    assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=4, vault=0, on_disk=0, failed=0, of=4)]
+
+
 @pytest.mark.parametrize("mode", BACKUP_MODES)
 def test_an_object_the_manifest_gives_no_image_is_asked_of_nobody(mode, tmp_path, hub, monkeypatch, log):
     """It is skipped as without a backup: neither a vignette a shard lacks nor one that failed, under either mode."""
@@ -1228,6 +1723,70 @@ def test_under_backup_only_a_vignette_the_shards_do_not_hold_counts_as_failed(to
     assert tree(importer.imagefolder_dir) == IMPORTED
     assert not ecotaxa.asked
     assert _to_the_vault(log) == []
+    assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=3, vault=0, on_disk=0, failed=2, of=5)]
+
+
+# Two objects that share one vault file, which no shard holds.
+SHARING_ROWS = [
+    *ROWS,
+    _manifest_row(7, 5, "Harosa", "c/8.jpg"),
+    _manifest_row(8, 25828, "Copepoda<Multicrustacea", "c/8.jpg"),
+]
+
+
+def test_two_objects_that_share_a_vault_file_no_shard_holds_are_both_fetched_from_the_vault(
+    tmp_path, hub, monkeypatch, log, vault_calls
+):
+    """The shards are indexed by member, one entry for the two: what they leave over is still two vignettes."""
+    importer, _, ecotaxa = _scenario(tmp_path, hub, monkeypatch, rows=SHARING_ROWS, vault={"c/8.jpg": b"eight"})
+
+    _build(importer)
+
+    assert tree(importer.imagefolder_dir) == {
+        **IMPORTED,
+        "Harosa/7.jpg": b"eight",
+        "Copepoda<Multicrustacea/8.jpg": b"eight",
+    }
+    assert ecotaxa.vault_requests == ["c/8.jpg", "c/8.jpg"]
+    assert vault_calls == [
+        (
+            [
+                (ecotaxa_client.vault_url("c/8.jpg"), importer.imagefolder_dir / "Harosa/7.jpg"),
+                (ecotaxa_client.vault_url("c/8.jpg"), importer.imagefolder_dir / "Copepoda<Multicrustacea/8.jpg"),
+            ],
+            _vault_arguments(importer),
+        )
+    ]
+    assert _to_the_vault(log) == [
+        f"«{SOURCE}»: 2 vignette(s) are fetched from the EcoTaxa vault, one request each. They are in none of the shards "
+        f"of the backup {importer.backup.description}."
+    ]
+    assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=3, vault=2, on_disk=0, failed=0, of=5)]
+
+
+def test_under_backup_only_two_objects_that_share_a_vault_file_no_shard_holds_both_count_as_failed(
+    tmp_path, hub, monkeypatch, log
+):
+    """Tolerating one missing vignette does not let two objects through as one."""
+    importer, _, ecotaxa = _scenario(
+        tmp_path,
+        hub,
+        monkeypatch,
+        mode="backup_only",
+        rows=SHARING_ROWS,
+        vault={"c/8.jpg": b"eight"},
+        ecotaxa_max_missing_images=1,
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        _build(importer)
+
+    assert str(raised.value).startswith(
+        f"«{SOURCE}»: 2 vignette(s) named by the manifest are not in the backup's shards ({importer.backup.description}), "
+        "above the tolerated 1. First ones:\n  - c/8.jpg (object 7)\n  - c/8.jpg (object 8)\n"
+    )
+    assert tree(importer.imagefolder_dir) == IMPORTED
+    assert not ecotaxa.asked
     assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=3, vault=0, on_disk=0, failed=2, of=5)]
 
 
@@ -1439,6 +1998,40 @@ def test_under_backup_only_a_shard_the_backup_cannot_serve_is_an_error(tmp_path,
     assert not ecotaxa.asked
 
 
+@pytest.mark.parametrize("built_before", [{}, {"Harosa/1.jpg": VAULT["a/1.jpg"]}], ids=["a first build", "a build resumed"])
+@pytest.mark.parametrize("refusal", ["no access", "the shard gone", "a shard that is no tar"])
+def test_under_backup_only_a_build_the_backup_refuses_leaves_no_empty_class_directory_behind(
+    refusal, built_before, tmp_path, hub, monkeypatch, log
+):
+    """The class directories are made before the fetch, and the errors of ``backup_only`` are raised from inside it.
+
+    Left behind, empty, they made the imagefolder look built to everything that asks
+    whether it holds an entry: the plan of the next run listed the source with its
+    categories and left it out of the sources to fetch, and so out of the pre-flight.
+    """
+    importer, [shard], ecotaxa = _scenario(
+        tmp_path, hub, monkeypatch, mode="backup_only", shards=(NO_TAR if refusal == "a shard that is no tar" else VAULT,)
+    )
+    if refusal == "no access":
+        hub.fail(GATED)
+    elif refusal == "the shard gone":
+        hub.remove(shard.path)
+    _lay_out(importer, built_before)
+
+    with pytest.raises(RuntimeError, match=REMEDY):
+        _build(importer)
+
+    # What an earlier build wrote, in its class directory, and not one directory more.
+    assert tree(importer.imagefolder_dir) == built_before
+    assert sorted(path.name for path in importer.imagefolder_dir.iterdir()) == sorted(
+        {name.split("/")[0] for name in built_before}
+    )
+    assert not ecotaxa.asked
+    # So the plan still counts the source among those a run fetches, unless it holds vignettes already.
+    _, fetched = make_planktonzilla.report_source_state([({"name": SOURCE}, importer)], SimpleNamespace(refresh="reuse"))
+    assert fetched == ([] if built_before else [SOURCE])
+
+
 def _patient(importer, monkeypatch) -> list:
     """Put the waits of a patient fetch in a test's hands: time goes by and nobody sleeps. Returns the waits, as they come."""
     clock = FakeClock().install(monkeypatch)
@@ -1529,6 +2122,153 @@ def test_a_refusal_is_not_waited_for(tmp_path, hub, monkeypatch, log):
     assert f"The backup could not serve «{first.name}», «{last.name}» (" in warning
     assert warning.count(f"the repo {hub.repo_id} is gated") == 1
     assert _said(log, logging.INFO, "already on disk") == [_counts(importer, backup=0, vault=3, on_disk=0, failed=0, of=3)]
+
+
+# --- import_dataset(): all that pz_import_dataset runs ---------------------------------------
+#
+# ``pz_planktonzilla`` settles the manifests itself (``ensure_sidecars``) before it calls
+# ``import_dataset()``. ``pz_import_dataset`` calls nothing else, so the import obtains
+# them on its own way to the vignettes.
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_import_dataset_on_a_fresh_data_dir_takes_the_manifest_and_the_vignettes_from_the_backup(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    entry = _pin_manifest(hub)
+    shard = _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa(VAULT, {PROJECT: OTHER_ROWS}).install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode=mode)
+    assert not importer.data_dir.exists()
+
+    _import(importer, monkeypatch)
+
+    assert tree(importer.manifests_dir) == {entry.name: hub.files[entry.path]}
+    assert tree(importer.imagefolder_dir) == IMPORTED
+    assert _fetched(hub) == [entry.name, shard.name]
+    assert not ecotaxa.asked
+    assert len(_said(log, logging.INFO, "Took")) == 1
+    # Nothing about vignettes laid out from another manifest: there were none. (The one warning
+    # of this import is the fixture's taxon that the class map does not hold.)
+    assert _said(log, logging.WARNING, "laid out from") == []
+
+
+@ORIGIN
+def test_under_origin_import_dataset_on_a_fresh_data_dir_pages_the_manifest_it_used_to_fail_for(
+    named, tmp_path, hub, monkeypatch, log
+):
+    """The error for a missing manifest tells the reader to check EcoTaxa and re-run: now the run asks EcoTaxa."""
+    _pin_manifest(hub, OTHER_ROWS)
+    _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa(VAULT, {PROJECT: ROWS}).install(monkeypatch)
+    importer = _origin_importer(tmp_path, hub, named)
+    assert not importer.data_dir.exists()
+
+    _import(importer, monkeypatch)
+
+    assert ecotaxa.posts == [ecotaxa_client.query_url(PROJECT, window_start=0, window_size=importer.ecotaxa_window_size)]
+    assert tree(importer.manifests_dir) == {manifest_name(PROJECT): _manifest_bytes(ROWS)}
+    assert ecotaxa.vault_requests == ["a/1.jpg", "a/2.jpg", "b/3.jpg"]
+    assert tree(importer.imagefolder_dir) == IMPORTED
+    assert hub.calls == []
+
+
+@pytest.mark.parametrize("force_download", [False, True])
+@ORIGIN
+def test_under_origin_import_dataset_with_its_manifests_on_disk_asks_writes_and_logs_what_it_always_did(
+    named, force_download, tmp_path, hub, monkeypatch, caplog
+):
+    """Record for record what the import logged before it obtained a manifest itself: here it has none to obtain.
+
+    Not under a forced download either: ``pz_import_dataset`` never paged a manifest, so
+    one that is on disk is read as it is.
+    """
+    caplog.set_level(logging.DEBUG)
+    _pin_manifest(hub, OTHER_ROWS)
+    _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa(VAULT, {PROJECT: OTHER_ROWS}).install(monkeypatch)
+    importer = _origin_importer(tmp_path, hub, named, force_download=force_download)
+    path = _seed_manifest(importer)
+    before = path.stat()
+    caplog.clear()
+
+    _import(importer, monkeypatch)
+
+    own, base = tara_pacific_importer.logger.name, di.logger.name
+    assert _everything_logged(caplog) == [
+        (base, logging.INFO, "Downloading and extracting dataset."),
+        (
+            own,
+            logging.INFO,
+            f"«{SOURCE}» has no archive: its images come one per object from the EcoTaxa vault, driven by the manifests in "
+            f"«{importer.manifests_dir}».",
+        ),
+        (base, logging.INFO, f"Preparing dataset as imagefolder in {importer.imagefolder_dir}"),
+        (own, logging.INFO, f"«{SOURCE}» manifest: 4 object(s) across project(s) [{PROJECT}]."),
+        (
+            own,
+            logging.WARNING,
+            "1 object(s) carry 1 EcoTaxa taxon/taxa absent from tara_pacific_classes.tsv (999999 («Brand New Taxon»)); "
+            "they are NOT imported, because they have no taxonomy row. Add them to the class map and to "
+            "planktonzilla_taxonomy.csv to include them.",
+        ),
+        (
+            own,
+            logging.INFO,
+            f"«{SOURCE}»: 3 vignette(s) fetched, 0 already on disk, 0 failed, of 3 in «{importer.imagefolder_dir}».",
+        ),
+        (base, logging.INFO, f"Loading imagefolder in {importer.imagefolder_dir} as HuggingFace dataset."),
+        (base, logging.WARNING, "Skipping pushing dataset to HuggingFace Hub, set push_to_hub=True to change this."),
+        (base, logging.INFO, "Keeping downloaded and intermediate files, set cleanup_after_processing=True to change this."),
+    ]
+    assert ecotaxa.posts == []
+    assert ecotaxa.vault_requests == ["a/1.jpg", "a/2.jpg", "b/3.jpg"]
+    assert hub.calls == []
+    assert tree(importer.manifests_dir) == {path.name: _manifest_bytes(ROWS)}
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert tree(importer.imagefolder_dir) == IMPORTED
+
+
+@pytest.mark.parametrize("mode", BACKUP_MODES)
+def test_import_dataset_does_not_settle_the_manifests_again_on_an_importer_that_has_settled_them(
+    mode, tmp_path, hub, monkeypatch, log
+):
+    """The build path has always called ``ensure_sidecars()`` before ``import_dataset()``, on the same importer."""
+    entry = _pin_manifest(hub)
+    shard = _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa().install(monkeypatch)
+    importer = _importer(tmp_path, hub, mode=mode)
+    # pz_planktonzilla: for every source before the first import, and again at the source's turn.
+    importer.ensure_sidecars()
+    importer.ensure_sidecars()
+    settled = [*_said(log, logging.INFO, "Took"), *_said(log, logging.INFO, "Reusing")]
+    assert len(settled) == 2
+
+    _import(importer, monkeypatch)
+
+    # Nothing is hashed, paged or fetched a third time.
+    assert [*_said(log, logging.INFO, "Took"), *_said(log, logging.INFO, "Reusing")] == settled
+    assert _fetched(hub) == [entry.name, shard.name]
+    assert not ecotaxa.asked
+    assert tree(importer.imagefolder_dir) == IMPORTED
+
+
+def test_import_dataset_applies_the_manifest_rule_to_a_manifest_that_is_on_disk(tmp_path, hub, monkeypatch, log):
+    """A manifest that is not the pinned one, under vignettes: kept, and said to be so, on this entry point as on the other."""
+    _pin_manifest(hub)
+    shard = _pin_shard(hub, VAULT)
+    ecotaxa = FakeEcoTaxa(vault={"c/6.jpg": b"vignette six"}).install(monkeypatch)
+    importer = _importer(tmp_path, hub)
+    path = _seed_manifest(importer, OTHER_ROWS)
+    _lay_out(importer, {"Harosa/1.jpg": VAULT["a/1.jpg"]})
+
+    _import(importer, monkeypatch)
+
+    assert len(_said(log, logging.WARNING, "It is kept, because the imagefolder")) == 1
+    assert tree(importer.manifests_dir) == {path.name: _manifest_bytes(OTHER_ROWS)}
+    assert tree(importer.imagefolder_dir) == {**IMPORTED, "Harosa/6.jpg": b"vignette six"}
+    assert _fetched(hub) == [shard.name]
+    assert ecotaxa.posts == []
 
 
 # --- The pre-flight: targets -----------------------------------------------------------------
