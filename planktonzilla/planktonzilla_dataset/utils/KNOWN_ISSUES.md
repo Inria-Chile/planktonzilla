@@ -51,7 +51,8 @@ Entries are numbered in the order they were found, not the order they are read: 
 KI-16..25 are **code behavior**, KI-8..13 are **data** defects in the taxonomy table, KI-31 and
 KI-34..37 are **data** questions that the curation of the table on 2026-12-12 left for the
 taxonomists, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
-source's own sidecar tables; KI-27 through KI-30, KI-32 and KI-33 are decision logs like KI-24.
+source's own sidecar tables; KI-27 through KI-30, KI-32, KI-33, KI-38 and KI-39 are decision logs
+like KI-24.
 Numbers are never reused or renumbered — commits, code comments and tests cite them.
 
 **This file lists only what is still open.** Nine resolved entries — KI-11, KI-17..KI-23 and
@@ -94,6 +95,7 @@ otherwise.
 | KI-36 | open, for the taxonomists | data-side | 49 rows leave a rank blank above a populated one |
 | KI-37 | open, for the taxonomists | data-side | open questions in the reviewed rows: two-parent taxa, association labels, look-alikes, … |
 | KI-38 | decision log | none (same rows) | Fairdata moved its Download API and asks for a solved proof-of-work challenge; the resolver solves it, and no longer takes a partial package |
+| KI-39 | decision log | none (same rows) | a build takes every source's raw files from the Hub backup of the sources, pinned by checksum to one commit; the publishers are the fallback |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -714,6 +716,33 @@ falls back to NCEI. So leave that repository's history alone. The copy must be *
 ungated**, because the importer downloads it anonymously; `pz_backup_sources` creates the repo
 public and reports a private or gated one. The per-source datasets in `project-oceania` are gated,
 while `planktonzilla-17M`, which already carries these 60,736 images, is not.
+
+**Update (2026-12-20) — the Hub backup is the first route, through `raw_files_from`, ahead of
+`archive_mirrors` and of NCEI.** `mofomo/raw-plankton-datasets` is now **gated**, and every source's
+importer reads its raw files there first (KI-39). For this source the archive is looked for in three
+places, in this order: the backup's pinned copy, then `archive_mirrors`, then the NCEI generator.
+`raw_files_from=origin` leaves out the first, `raw_files_from=backup_only` the other two, and a
+hand-downloaded archive still shadows all three. The backup copy is extracted and held to the same
+class-tree check as an archive from any other route.
+
+This replaces two statements of the 2026-12-13 text above:
+
+- **An `archive_mirrors` entry cannot point at the backup.** A mirror is downloaded anonymously, with
+  no token, and a gated repo refuses that request. The backup is read with the account's token
+  instead, which is what `raw_files_from` does. `archive_mirrors` is therefore empty in
+  `configs/dataset_import/planktonset1.yaml`, `pz_backup_sources` no longer prints an entry to pin,
+  and the field stays for a copy kept at a public, ungated address.
+- **The file the pins name is not the FTP-built archive.** `planktonset1.0/0127422.2.3.tar.gz` is
+  pinned at 536,666,648 bytes with the NCEI generator's URL as its origin: an archive the generator
+  once built, not the 91,292,764-byte one `scripts/mirror_planktonset1.py` packages. Because the
+  generator builds its archive on request, two steps that other sources take are skipped here: no
+  earlier NCEI download is looked for on disk, and what NCEI serves in a fallback is not compared
+  with the pin.
+
+One consequence, stated plainly: with no public mirror configured, a machine **without** access to
+the backup is refused there and goes to NCEI's generator, so for that machine NCEI is on the critical
+path again. Its remedies are access to the backup, a public copy pinned in `archive_mirrors`, or the
+hand-built FTP archive.
 
 ---
 
@@ -1627,6 +1656,150 @@ neutral User-Agent of the same shape (a name, a version and a `+https://` contac
 served normally.*
 
 **Frozen-output risk: none.** The same packages, checked by sha256.
+
+---
+
+## KI-39 — a build takes every source's raw files from the Hub backup, pinned by checksum to one commit
+
+**Where:** `planktonzilla/dataset_import/source_backup.py` (the pins, the verified fetch, the probe,
+the shard reader) and `raw_backup_pins.json` beside it; `fetch_uris`, `fetch_from_backup`,
+`download_targets` and `probe_downloads` of `DatasetImporter` in
+`planktonzilla/dataset_import/dataset_importer.py`, and the importers that obtain a file some other
+way (`PlanktonSet1DatasetImporter`, `FairdataPackagedDatasetImporter`,
+`GlobalUVP5NetDatasetImporter`, `frepj_importer.py`, `tara_pacific_importer.py`); `raw_files_from`,
+`backup_pins` and `backup_source` in `configs/dataset_import/default.yaml`, the command-line
+`raw_files_from` in `configs/generate_planktonzilla.yaml` and `configs/import_dataset.yaml`;
+`update_pins` and `pins_path` in `configs/backup_sources.yaml`. Output rows are **unchanged**: the backup holds the files the
+publishers served, and a file is used only when its sha256 is the pinned one.
+
+**Change (2026-12-20).** A build downloaded each source from its publisher, so it needed every
+publisher to answer on the day it ran. KI-30 (NCEI) and KI-38 (Fairdata) each record a day one did
+not. `pz_backup_sources` already copied every source, unmodified, into one Hub repo,
+`mofomo/raw-plankton-datasets` (KI-30), but no build read that copy: the one reader foreseen was
+`planktonset1.0`, through an `archive_mirrors` entry that was never committed.
+
+Every importer now reads its raw files from that backup first. Three things decide what it reads:
+
+- **The pins** (`raw_backup_pins.json`, committed with the package): the repo, **one commit** of it,
+  and for each source every file's path, size, sha256, origin and route. An importer names its
+  folder of the backup with `backup_source`, and reads each file at the pinned commit. A file is
+  used only when its size and sha256 are the pinned ones, on arrival and again before a copy on disk
+  is reused. The branch of the backup is never followed, so a later backup run changes no build
+  until the pins are refreshed and committed.
+- **`raw_files_from`**, per source and, bare on the command line, for a whole `pz_planktonzilla`
+  run (where it wins over the registry's `extra_overrides` and over `import_overrides`) or for the
+  one source of a `pz_import_dataset`:
+  - `backup` (the default): the pinned copy; a file the backup cannot serve is taken from its
+    publisher, after a warning that says why.
+  - `backup_only`: the pinned copy or an error that names the file, the reason and the two other
+    values. No importer sends a request to a publisher.
+  - `origin`: the publisher only, as if the backup did not exist. The pins are not read.
+- **The gate on the repo.** The backup is public and **gated**: the Hub serves its files only to an
+  account that was granted access, through its token (`HF_TOKEN`, or the login `hf auth login`
+  saved; `HF_TOKEN` takes precedence).
+
+Why a gated copy on the Hub and not the publishers: the bytes are fixed, so two builds read the same
+inputs whatever a publisher serves that day, and one host has to answer instead of every
+publisher's. Why the publishers stay as the fallback: this repository is public, and anyone outside
+the project has no access to the backup. For them the default must keep working, and it does.
+
+Consequences, stated plainly:
+
+- **The fallback is per file, loud once, and not a failure.** Without access the first file is
+  refused, a warning says so and how to request access, and that file comes from its publisher. The
+  refusal is remembered for 15 minutes (5 for a Hub that did not answer), process-wide, so a source
+  of nine files costs one refused request and the rest report at `INFO`. A build that started
+  without access picks the backup up once access is granted.
+- **A fallback can build something else than the backup would.** What a publisher serves during a
+  fallback is compared with the pin, and a difference is a warning, never a refusal: the publisher
+  is entitled to a new version, and the user hears of it. NCEI's archive and Fairdata's packages are
+  not compared, because both are built on request and no two downloads are the same bytes.
+  `backup_only` is the mode for a build that must not depend on this.
+- **`refresh=redownload` does not fetch a pinned file again.** A copy on disk is hashed before every
+  reuse, so it is the file a new download would give; fetching the registry's 119 GB again could
+  only bring the same bytes. The flag keeps its meaning for what a publisher serves, and the
+  imagefolder is still removed and rebuilt. Moving a build to newer files is a pins refresh, not a
+  refresh of the build.
+- **The pre-flight follows the route.** `dry_run=true check_downloads=all` now checks each pinned
+  file in the backup (one metadata request: size and sha256 at the pinned commit) and asks a
+  publisher only where the backup cannot serve. It is no longer the audit of the publishers; that
+  is the same command with `raw_files_from=origin`. When the backup as a whole is out of reach the
+  report says so once, as a warning named `backup`, and probes the publishers the run would use.
+- **The backup costs the account its download allowance.** A full default build reads about 119 GB
+  from the Hub, and an interrupted file is fetched again from the start. When the allowance is used
+  up the Hub refuses, and the default mode goes to the publishers like any other refusal.
+- **Three things do not come from the backup.** `lensless` is the copy bundled in this repository.
+  A hand-downloaded archive shadows the backup as it shadows the URLs. And the `ecotaxa` and `whoi`
+  redefiners still request per-image and per-bin metadata from EcoTaxa and from WHOI's IFCB
+  dashboard after the import: `raw_files_from` governs raw files, so a `backup_only` build of
+  `flowcamnet`, `uvp6net`, `zooscan`, `planktoscope`, `global_uvp5` or `whoi` still talks to those
+  services, and a request that fails leaves metadata fields empty.
+- **What the Tara Pacific sources gain (KI-29).** Their manifests are pinned files, and their
+  vignettes are read out of the backup's tar shards (10 shards, 14.2 GB) in one pass each, instead
+  of one EcoTaxa vault request per vignette, 2.35 million of them. A shard is worth waiting for, so
+  an unreachable Hub is asked again after its 5-minute cool-down, up to `max_download_retries`
+  tries; a shard that is given up sends its vignettes to the vault after one warning that counts
+  them. And the objects are those of the pinned manifests, not of whatever EcoTaxa lists on the day.
+- **An imagefolder built from an EcoTaxa-paged manifest keeps that manifest.** The vignettes were
+  placed by it, completeness is counted against it and the redefiner reads its rows, so replacing it
+  under a built imagefolder would strand objects. It is kept with a warning on every run, and the
+  backup is not asked. The source moves to the pinned manifest and the shards when its imagefolder
+  is deleted, which `refresh=redownload` does.
+- **`planktonset1.0` has three routes** (backup, `archive_mirrors`, NCEI), and an `archive_mirrors`
+  entry can no longer point at the backup: see the 2026-12-20 update of KI-30.
+- **What the backup tool must never do: copy the backup from itself.** On the default route an
+  importer names the backup's own files as its targets. `pz_backup_sources` therefore builds every
+  importer with `raw_files_from=origin` whatever the configuration says, refuses a run given another
+  value, and refuses a source whose importer lists a file of the backup: skipping such a file would
+  stage the source without it, and the upload deletes from the Hub what a run did not stage. For the
+  same reason an importer keeps what it took from the backup under `raw_dir/backup/`, apart from the
+  publisher downloads that `pz_backup_sources` reuses. An archive a default build fetched is thus
+  never mistaken for a publisher's copy, and the tool asks the publisher again.
+- **The pins follow the backup by hand, behind guards.** After a run that pushed without a failed
+  source, `pz_backup_sources` says whether the committed pins still describe the repo, and
+  `update_pins=true` rewrites them from the manifest it uploaded and the commit that followed. It
+  refuses on a dry run or with `push_to_hub=false` (no commit to pin), after a failed source (the
+  commit may hold that source's files replaced while the manifest keeps its old record), when the
+  repo's tree at that commit is not what the manifest describes, and, for the packaged file, when
+  the pins would name another repo or drop a source they describe (`pins_path` lifts the last two).
+  Pins without a source stop its import at construction, so these are refusals and not warnings.
+- **A new source builds from its publisher until it is pinned.** `backup_source` is `null` by
+  default; a source gets it once a backup run holds its files and the refreshed pins are committed.
+
+**Unchanged:** how an imagefolder is laid out from the raw files, the class-tree and md5 checks that
+gate `planktonset1.0` and FREPJ's tables whichever route served them, the Fairdata flow of KI-38
+when the backup cannot serve a package, and the rows a build emits.
+
+**Frozen-output risk: none.** The same raw files, checked by sha256; the published dataset and the
+released models are not touched.
+
+*Verified 2026-12-20 against the real backup at the pinned commit, which was the head of the repo's
+`main` that day, with a granted account's token and `push_to_hub=false`:*
+
+- *Every file the pins list outside the bundled `lensless` copy, 45 files / 118.7 GB, was fetched
+  through its importer under `raw_files_from=backup_only` and matched its pinned size and sha256.*
+- *17 sources were built from the backup only, and each imagefolder was compared (every file's path
+  and the sha256 of its bytes) with one built by the code before this change: from the publisher
+  itself for 11 of them (`daplankton`, `flowcamnet`, `frepj`, `isiisnet`, `medplanktonset`,
+  `planktoscope`, `syke_ifcb_2022`, `sykezooscan2024`, `uvp6net`, `zoocamnet`, `zoolake`); from the
+  pinned archive handed over as a hand-downloaded file for `planktonset1.0` (NCEI builds its archive
+  on request, so no two downloads compare) and for `zooscan` (SEANOE's download could not be read to
+  the end that day); and, for the four Tara Pacific sources, from the one-request-per-vignette
+  pipeline with the vault's answers read out of the shards. All 17 are identical: 7,065,586 images,
+  32.9 GB.*
+- *`whoi` was built for two of its nine years (470,173 images), identical to the earlier code's
+  build over the same two archives. Its other seven years, `jedioceans` and `global_uvp5` were
+  fetched and verified but not built: the verifying machine had no disk for them.*
+- *Two full `pz_planktonzilla` runs of `lensless` and `zoolake` (import, redefine, assemble, save),
+  one on the default route and one with the code before this change from the publishers, saved the
+  same 24,342 rows: one sha256 over every column and every image's bytes.*
+- *The pre-flight (`dry_run=true check_downloads=all`) sent 45 requests, all to the backup at the
+  pinned commit, and reported no blocking failure. With `raw_files_from=origin` its report was, line
+  for line, that of the code before this change, and nothing was asked of the Hub; that day it held
+  one blocking failure, a read timeout at NCEI.*
+- *Without a token, the default pre-flight warned once, was refused the 8 requests already in flight
+  and sent the Hub no other, then probed the publishers; `backup_only` reported 20 blocking
+  failures, each naming the gated repo.*
 
 ---
 
