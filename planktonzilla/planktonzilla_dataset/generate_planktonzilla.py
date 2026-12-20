@@ -69,7 +69,7 @@ from joblib import Parallel, delayed
 from omegaconf import DictConfig
 from tqdm import tqdm
 
-from planktonzilla.dataset_import import ecotaxa_client, tara_pacific_layout
+from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import resolve_imagefolder_glob
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.frepj_crosswalk import load_crosswalk, load_crosswalk_sites
@@ -1078,8 +1078,67 @@ def refuse_route_beside_importer(name: str, overrides) -> None:
             )
 
 
+def refuse_importer_node_on_the_run(cfg) -> None:
+    """Refuse a run whose own configuration holds a ``dataset_import`` node.
+
+    The mirror image of :func:`refuse_route_beside_importer`. No build command has such
+    a node: a run composes each source's importer from that source's override block.
+    One appears when an importer's setting is typed on the command line of the build
+    itself (``+dataset_import.raw_files_from=origin``; Hydra refuses the key without the
+    ``+`` and suggests it). It composes without a word and no importer is built from it,
+    so the run would go on as if nothing had been asked: along the backup route, in that
+    example, for a user who believes the publishers alone are read.
+
+    Raises:
+        ValueError: Naming the settings found and the two spellings a run does read. By
+            their keys only: the value of one of them may be a token.
+    """
+    node = cfg.get("dataset_import")
+    if node is None:
+        return
+    keys = [f"dataset_import.{key}" for key in node] if isinstance(node, DictConfig) else []
+    more = f", +{len(keys) - 3} more" if len(keys) > 3 else ""
+    found = f" ({', '.join(keys[:3])}{more})" if keys else ""
+    raise ValueError(
+        f"The configuration of this run holds a `dataset_import` node{found}, where a run does not read it: every "
+        "source's importer is composed from that source's own overrides, so a setting typed as "
+        "+dataset_import.<key>=<value> on the command line of a build changes nothing. Write raw_files_from=<route> on "
+        "the command line to choose where every source of the run takes its raw files from. Any other setting of the "
+        "importers goes, spelled dataset_import.<key>=<value>, inside import_overrides=[...] (pz_planktonzilla, for "
+        "every source) or inside the extra_overrides of a registry entry (for that source)."
+    )
+
+
+# The override that names the account ONE source reads the Hub with. A source that sets it
+# keeps it: the run's token is only a default for the sources that say nothing.
+HF_TOKEN_OVERRIDE = "dataset_import.hf_token"
+_NO_ATTRIBUTE = object()
+
+
+def _names_its_own_token(overrides) -> bool:
+    """Whether a source's override block sets (or deletes) the importer's ``hf_token`` itself."""
+    return any(str(override).split("=", 1)[0].lstrip("+~") == HF_TOKEN_OVERRIDE for override in overrides)
+
+
+def hand_over_run_token(importer, token, overrides) -> None:
+    """Give ``importer`` the run's ``hf_token``, unless its override block names a token of its own.
+
+    The one rule of both build commands, applied wherever one of them builds an
+    importer: the account that pushes is also the one that reads the gated backup,
+    whatever ``HF_TOKEN`` holds. The token is set as an ATTRIBUTE of the built importer
+    and never appended to ``overrides``, because the blocks are logged. A run without a
+    token hands nothing over, and the importer keeps what its own config resolved.
+    """
+    # Only an importer that HAS the field, holding a token or nothing: the pre-flight
+    # and both commands are also driven with stand-ins that have none (a mock's every
+    # attribute "exists" and is no token field), and those are left as they are.
+    held = getattr(importer, "hf_token", _NO_ATTRIBUTE)
+    if token and (held is None or isinstance(held, str)) and not _names_its_own_token(overrides):
+        importer.hf_token = token
+
+
 def import_and_redefine_source(
-    entry, *, data_dir, redefiner, num_proc_arg, refresh="reuse", import_overrides=(), importer=None
+    entry, *, data_dir, redefiner, num_proc_arg, refresh="reuse", import_overrides=(), importer=None, hf_token=None
 ):
     """Import one source dataset and return it with taxonomy, IDs and metadata assigned.
 
@@ -1102,6 +1161,10 @@ def import_and_redefine_source(
             builds every selected one up front to obtain their sidecar inputs before the
             first import — so it is not composed a second time. ``None`` composes and
             instantiates it here, as ``pz_generate_planktonzilla`` always has.
+        hf_token: The run's Hub token, for the importer composed HERE: it is handed to it
+            once it is built (:func:`hand_over_run_token`), so ``pz_generate_planktonzilla``
+            reads the backup as the account it pushes with. An importer the caller built
+            is taken as it is: ``pz_planktonzilla`` has applied the same rule to its own.
 
     Returns:
         The redefined dataset for this source, splits concatenated.
@@ -1120,6 +1183,7 @@ def import_and_redefine_source(
         refuse_route_beside_importer(dataset_name, overrides)
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
         dataset_importer = hydra.utils.instantiate(import_cfg.dataset_import)
+        hand_over_run_token(dataset_importer, hf_token, overrides)
     else:
         dataset_importer = importer
     imagefolder_dir = Path(dataset_importer.imagefolder_dir)
@@ -1236,6 +1300,18 @@ def main(cfg: DictConfig) -> None:
         "with one command. The equivalent of this run is the bare `pz_planktonzilla`."
     )
 
+    # A value that is no route is refused here, in the words of pz_planktonzilla, and not
+    # left to the importers: they would reject it one source at a time, and `false`, `0`
+    # or an empty value would not reach them at all (the build would take the default
+    # route without a word). null leaves each source its own setting.
+    raw_files_from = cfg.get("raw_files_from")
+    if raw_files_from is not None and raw_files_from not in source_backup.RAW_FILES_FROM:
+        raise ValueError(
+            f"raw_files_from must be one of {source_backup.RAW_FILES_FROM} "
+            f"(or null: each source's own setting), got {raw_files_from!r}"
+        )
+    refuse_importer_node_on_the_run(cfg)
+
     # Unlike pz_planktonzilla, this entry point does not obtain the sources' sidecar inputs
     # up front: each source's redefiner receives them at that source's turn, through the
     # seam below (for the sixteenth entry, hours in on a full build). Kept as is — the
@@ -1257,11 +1333,17 @@ def main(cfg: DictConfig) -> None:
     logger.info(f"Creating Planktonzilla dataset (HF: https://hf.co/{cfg.repo_id}).")
     parts = []
 
-    # Where the raw files come from is the one run-level choice this entry point hands to
-    # its importers, as the last override of each block so that it wins. Left null, nothing
-    # is forwarded and every block is the frozen 4-element one.
-    raw_files_from = cfg.get("raw_files_from")
-    forwarded = {"import_overrides": [f"dataset_import.raw_files_from={raw_files_from}"]} if raw_files_from else {}
+    # Two run-level choices are handed to the importers this entry point builds. Where the
+    # raw files come from goes as the last override of each block, so that it wins; left
+    # null, nothing is forwarded and every block is the frozen 4-element one. The run's
+    # token, when it has one, goes BESIDE the block and never in it (the blocks are
+    # logged): the account that pushes is then also the one that reads the gated backup.
+    forwarded = {}
+    if raw_files_from is not None:
+        forwarded["import_overrides"] = [f"dataset_import.raw_files_from={raw_files_from}"]
+    token = cfg.get("hf_token")
+    if token:
+        forwarded["hf_token"] = token
 
     # The inner hydra.compose calls reuse the GlobalHydra that @hydra.main already
     # initialized; the former outer initialize() context manager has been removed.

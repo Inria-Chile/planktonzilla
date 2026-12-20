@@ -54,8 +54,10 @@ Prerequisites:
   - Network access for ``base=hub``, and for any source whose imagefolder must be
     downloaded. ``base=null`` with existing imagefolders is fully offline.
   - To read the backup, which is a gated repo: an account that was granted access, and
-    its token (``HF_TOKEN``, ``hf auth login``, or ``hf_token=`` for this run). Without
-    one the default route downloads from the publishers, with a warning.
+    its token: ``HF_TOKEN``, or the login ``hf auth login`` saved. ``hf_token=`` gives it
+    for one run, but Hydra saves the command line of a run in its output directory, token
+    included: prefer ``HF_TOKEN`` or the saved login. Without access the default route
+    downloads from the publishers, with a warning.
 """
 
 import concurrent.futures
@@ -89,7 +91,9 @@ from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     build_overrides,
     build_taxonomy_lookup,
     clean_corrupt_examples_optimized,
+    hand_over_run_token,
     import_and_redefine_source,
+    refuse_importer_node_on_the_run,
     refuse_route_beside_importer,
 )
 from planktonzilla.planktonzilla_dataset.update_planktonzilla import (
@@ -781,17 +785,6 @@ def check_writable_dir(name, path, *, needed_bytes=0) -> list:
     return [Check(name, True, detail)]
 
 
-# The override that names the account ONE source reads the Hub with. A source that sets it
-# keeps it: the run's token is only a default for the sources that say nothing.
-HF_TOKEN_OVERRIDE = "dataset_import.hf_token"
-_NO_ATTRIBUTE = object()
-
-
-def _names_its_own_token(overrides) -> bool:
-    """Whether a source's override block sets (or deletes) the importer's ``hf_token`` itself."""
-    return any(str(override).split("=", 1)[0].lstrip("+~") == HF_TOKEN_OVERRIDE for override in overrides)
-
-
 def instantiate_selected(selected, cfg) -> list:
     """Compose and instantiate every selected source's importer. Touches nothing.
 
@@ -810,7 +803,8 @@ def instantiate_selected(selected, cfg) -> list:
     * ``hf_token``, when set, is given to each importer as an ATTRIBUTE, so that the
       account that pushes is also the one that reads the gated backup, whatever
       ``HF_TOKEN`` holds. Never as an override: the blocks are logged. A source whose
-      overrides name a token of their own keeps it.
+      overrides name a token of their own keeps it. The rule is ``hand_over_run_token``,
+      which the deprecated command applies to the importers it builds.
     """
     import_overrides = list(cfg.import_overrides)
     raw_files_from = cfg.get("raw_files_from")
@@ -832,11 +826,7 @@ def instantiate_selected(selected, cfg) -> list:
         refuse_route_beside_importer(entry.get("name", entry["import_name"]), overrides)
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
         importer = hydra.utils.instantiate(import_cfg.dataset_import)
-        # Only an importer that HAS the field, holding a token or nothing: the pre-flight
-        # is also driven with stand-ins that have none, and those are left as they are.
-        held = getattr(importer, "hf_token", _NO_ATTRIBUTE)
-        if token and (held is None or isinstance(held, str)) and not _names_its_own_token(overrides):
-            importer.hf_token = token
+        hand_over_run_token(importer, token, overrides)
         importers.append((entry, importer))
     return importers
 
@@ -1075,8 +1065,13 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             # source re-pages EcoTaxa): saying «0 target(s) reachable» would read as a verdict.
             checks.append(Check(f"download:{name}", True, "no publisher target to probe; see the backup check"))
         else:
+            # A backup copy the run does without (its warning follows) is not a target
+            # that is reachable: the file is counted once, where the run takes it. Only
+            # those leave the count. A mirror the run moves past stays in it, as on the
+            # publisher route, whose line must read as it always did.
+            counted = [result for result in results if not (result.kind == "backup" and result.warning)]
             volume = f", {naturalsize(sum(sizes))}" if sizes else ""
-            detail = f"{len(results)} target(s) reachable{volume}{_backup_route(results)}"
+            detail = f"{len(counted)} target(s) reachable{volume}{_backup_route(counted)}"
             checks.append(Check(f"download:{name}", True, detail))
 
         checks.extend(
@@ -1092,16 +1087,30 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             Check("downloads-skipped", True, f"imagefolder already built, not probed: {', '.join(skipped)}", blocking=False)
         )
 
+    def _without_the_backup(location, reasons, names) -> str:
+        """The one line of a backup that is out of reach: why, and what becomes of the sources that said so.
+
+        An audit asks about every source, so all of them are files a real run would take
+        from their publishers. A REAL run takes from the publishers only what it fetches:
+        a source whose imagefolder it reuses was probed too (``check_downloads=all``),
+        and nothing of it is downloaded from anywhere.
+        """
+        fetched = names if audit else [name for name in names if name in wanted]
+        reused = [name for name in names if name not in fetched]
+        detail = f"{location} — unavailable - {'; '.join(reasons)}"
+        if fetched:
+            detail += (
+                f"; a real run takes the files of {len(fetched)} source(s) from their publisher(s) instead: "
+                f"{', '.join(fetched)}"
+            )
+        if reused:
+            detail += f"; this run fetches nothing for {len(reused)} source(s) whose imagefolder it reuses: {', '.join(reused)}"
+        return detail
+
     # First, because it explains every line after it: those sources were probed at their
     # publishers. A warning and not a failure — the run goes on without the backup.
     backup_checks = [
-        Check(
-            "backup",
-            False,
-            f"{location} — unavailable - {'; '.join(reasons)}; a real run takes the files of {len(names)} source(s) "
-            f"from their publisher(s) instead: {', '.join(names)}",
-            blocking=False,
-        )
+        Check("backup", False, _without_the_backup(location, reasons, names), blocking=False)
         for location, (reasons, names) in outages.items()
     ]
 
@@ -1346,6 +1355,9 @@ def main(cfg: DictConfig) -> None:
             f"raw_files_from must be one of {source_backup.RAW_FILES_FROM} "
             f"(or null: each source's own setting), got {raw_files_from!r}"
         )
+    # And the same choice typed where no run reads it, `+dataset_import.raw_files_from=...`
+    # on this command line: refused, or the run would go on along the route it had.
+    refuse_importer_node_on_the_run(cfg)
     if cfg.clean not in CLEAN_SCOPES:
         raise ValueError(f"clean must be one of {CLEAN_SCOPES}, got {cfg.clean!r}")
     if cfg.sync_unmatched not in UNMATCHED_POLICIES:

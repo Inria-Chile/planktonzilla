@@ -9,12 +9,16 @@ pins what the commands that build many of them do with it:
   (a) the run-level key: ``pz_planktonzilla`` (and the deprecated
       ``pz_generate_planktonzilla``) hand ``raw_files_from`` to every importer as the
       LAST override of its block, so the run's choice wins; unset, every block is what
-      it always was; a value that is no route is refused before anything is built;
-  (b) the token: the run's ``hf_token`` reaches each importer as an attribute, never as
-      an override (the blocks are logged), unless a source names a token of its own;
+      it always was; a value that is no route is refused before anything is built, and
+      so is an importer's setting typed where no run reads it, on the command's own line;
+  (b) the token: on both commands the run's ``hf_token`` reaches each importer as an
+      attribute, never as an override (the blocks are logged), unless a source names a
+      token of its own;
   (c) the pre-flight report: a file checked in the Hub backup is reported as such, an
       outage of the backup as a whole is reported once for the run, and a publisher
-      that is down still blocks as it always did.
+      that is down still blocks as it always did;
+  (d) the words: what the help page, the run's config and the module docstring say of a
+      token typed on the command line and of ``backup_only``.
 
 The Hub is ``backup_doubles.FakeHub`` and the publishers' probes are
 ``backup_route_helpers.Probes``. No test reaches the network, and none depends on the
@@ -28,6 +32,7 @@ from unittest.mock import MagicMock
 
 import hydra
 import pytest
+import yaml
 from humanize import naturalsize
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
@@ -37,8 +42,8 @@ from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
 
-from .backup_doubles import GATED, METADATA, UNREACHABLE, FakeHub
-from .backup_route_helpers import FAKE_TOKEN, Probes, compose_importer, pin_urls, zip_bytes
+from .backup_doubles import GATED, METADATA, MISSING, UNREACHABLE, FakeHub
+from .backup_route_helpers import CONFIG_DIR, FAKE_TOKEN, Probes, compose_importer, pin_urls, zip_bytes
 from .test_gen_planktonzilla_hydra import EXPECTED_TABLE, _expected_overrides, _write_taxonomy_csv
 from .test_make_planktonzilla_hydra import _drive, _StubImporter
 
@@ -338,6 +343,68 @@ def test_the_frepj_only_build_takes_the_same_key(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("config", ["generate_planktonzilla", "generate_frepj_only"])
+@pytest.mark.parametrize("value", ["mirror", "Origin", "false", "0", ""])
+def test_the_deprecated_command_refuses_a_value_that_is_no_route_in_the_words_of_the_new_one(
+    tmp_path, monkeypatch, config, value
+):
+    # `false`, `0` and an empty value are no route either: they used to be taken for
+    # "unset", and the build went on along the default route without a word.
+    cfg, _ = _compose_deprecated(tmp_path, f"raw_files_from={value}", config=config)
+    new_cfg = _run_cfg(tmp_path, f"raw_files_from={value}")
+    GlobalHydra.instance().clear()
+    monkeypatch.setattr(gp, "import_and_redefine_source", lambda *args, **kwargs: pytest.fail("no source may be imported"))
+    monkeypatch.setattr(gp.hydra, "compose", lambda *args, **kwargs: pytest.fail("no importer may be composed"))
+
+    with pytest.raises(ValueError, match="raw_files_from must be one of") as refusal:
+        gp.main(cfg)
+
+    assert repr(cfg.raw_files_from) in str(refusal.value), "the message names the value it was given"
+    with pytest.raises(ValueError) as of_the_new_command:
+        mk.main(new_cfg)
+    assert str(refusal.value) == str(of_the_new_command.value)
+    assert not (tmp_path / "data").exists()
+
+
+# ... an importer's setting typed beside the run ..........................................
+
+BUILD_COMMANDS = [(mk.main, "planktonzilla"), (gp.main, "generate_planktonzilla"), (gp.main, "generate_frepj_only")]
+
+
+@pytest.mark.parametrize("config", [config for _, config in BUILD_COMMANDS])
+def test_no_build_config_has_an_importer_node_of_its_own(tmp_path, config):
+    # What the refusal below rests on: a `dataset_import` node on a run is always one somebody typed.
+    assert "dataset_import" not in _run_cfg(tmp_path, config=config)
+
+
+@pytest.mark.parametrize("main, config", BUILD_COMMANDS)
+@pytest.mark.parametrize("key", ["raw_files_from", "force_download", "hf_token"])
+def test_an_importer_setting_typed_on_the_commands_own_line_is_refused_before_anything_is_built(
+    tmp_path, monkeypatch, main, config, key
+):
+    # `dataset_import.raw_files_from=origin` is refused by Hydra, which suggests the `+`. With
+    # it the line composes into a node no importer is built from: the run used to go on along
+    # the route it had, and read the backup while its user believed it was told not to.
+    typed = {"raw_files_from": "origin", "force_download": "true", "hf_token": FAKE_TOKEN}[key]
+    cfg = _run_cfg(tmp_path, f"+dataset_import.{key}={typed}", config=config)
+    assert cfg.raw_files_from is None and list(cfg.dataset_import) == [key]
+    GlobalHydra.instance().clear()
+    monkeypatch.setattr(mk, "instantiate_selected", lambda *args: pytest.fail("no importer may be built"))
+    monkeypatch.setattr(gp, "import_and_redefine_source", lambda *args, **kwargs: pytest.fail("no source may be imported"))
+    monkeypatch.setattr(gp.hydra, "compose", lambda *args, **kwargs: pytest.fail("no importer may be composed"))
+
+    with pytest.raises(ValueError, match="`dataset_import`") as refusal:
+        main(cfg)
+
+    message = str(refusal.value)
+    assert f"(dataset_import.{key})" in message, "the message names the setting that would have been ignored"
+    # The two spellings a run does read: the run's own key, and an importer's key where importers are built from.
+    assert "raw_files_from=<route> on the command line" in message
+    assert "dataset_import.<key>=<value>" in message and "import_overrides" in message and "extra_overrides" in message
+    assert FAKE_TOKEN not in message, "a setting is named by its key: its value may be a token"
+    assert not (tmp_path / "data").exists()
+
+
 # --- (b) The token ------------------------------------------------------------------------
 
 
@@ -434,6 +501,114 @@ def test_a_dry_run_logs_no_token(tmp_path, monkeypatch, caplog, ambient):
 
     assert len(blocks) == 2 and "PRE-FLIGHT" in caplog.text
     _no_token_anywhere(blocks, caplog)
+
+
+# ... the deprecated entry point ..........................................................
+
+
+def _stop_there():
+    raise KeyboardInterrupt
+
+
+def _first_importer_built_by(monkeypatch, run):
+    """Call ``run`` up to the first step of its first source; returns the importer it composed for it.
+
+    The importer is the real one, built where the deprecated command builds its own
+    (``import_and_redefine_source``). The first thing a source's turn does with it is to
+    obtain its sidecar inputs: the run is stopped there, before any file is asked for.
+    """
+    built = []
+    instantiate = gp.hydra.utils.instantiate
+
+    def recording_instantiate(*args, **kwargs):
+        importer = instantiate(*args, **kwargs)
+        importer.ensure_sidecars = _stop_there
+        built.append(importer)
+        return importer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gp.hydra.utils, "instantiate", recording_instantiate)
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    [importer] = built
+    return importer
+
+
+@pytest.mark.parametrize("config", ["generate_planktonzilla", "generate_frepj_only"])
+def test_the_deprecated_command_reads_the_backup_as_the_account_of_the_run(tmp_path, monkeypatch, caplog, ambient, config):
+    caplog.set_level(logging.DEBUG)
+    hub = FakeHub.of_pins(source_backup.load_backup_pins()).install(monkeypatch)
+    probes = Probes().install(monkeypatch)
+    blocks = _recorded_blocks(monkeypatch)
+    # On the command line, so it is this run's whatever HF_TOKEN holds.
+    cfg = _run_cfg(tmp_path, f"hf_token={FAKE_TOKEN}", config=config)
+
+    importer = _first_importer_built_by(monkeypatch, lambda: gp.main(cfg))
+
+    assert importer.hf_token == FAKE_TOKEN
+    # Not only a field: it is the account the Hub is asked as, about every file of the source.
+    assert importer.backup is not None and all(result.ok for result in importer.probe_downloads(timeout=1))
+    assert hub.calls and {call.token for call in hub.calls} == {FAKE_TOKEN}
+    assert probes.asked == []
+    # As an attribute and nothing else: the block is the frozen one, and no line of the log holds a token.
+    first = cfg.datasets[0]
+    assert blocks == [_expected_overrides(str(cfg.data_dir), first["import_name"], first["cleanup"])]
+    _no_token_anywhere(blocks, caplog)
+
+
+def test_a_deprecated_run_without_a_token_leaves_the_importer_the_one_it_has(tmp_path, monkeypatch, ambient):
+    cfg = _run_cfg(tmp_path, "raw_files_from=origin", "hf_token=null", config="generate_planktonzilla")
+
+    importer = _first_importer_built_by(monkeypatch, lambda: gp.main(cfg))
+
+    # What its own config resolved: HF_TOKEN when there is one; else nothing, and the client's saved login.
+    assert importer.hf_token == ambient
+
+
+@pytest.mark.parametrize("spelling", ["dataset_import.hf_token", "++dataset_import.hf_token"])
+def test_in_a_deprecated_run_a_source_that_names_a_token_of_its_own_keeps_it(tmp_path, monkeypatch, caplog, ambient, spelling):
+    caplog.set_level(logging.DEBUG, logger=gp.logger.name)
+    blocks = _recorded_blocks(monkeypatch)
+    _run_cfg(tmp_path)  # Hydra initialised: the importers below are really composed
+    data_dir = str(tmp_path / "data")
+
+    def built_for(entry):
+        def run():
+            gp.import_and_redefine_source(entry, data_dir=data_dir, redefiner=MagicMock(), num_proc_arg=1, hf_token=FAKE_TOKEN)
+
+        return _first_importer_built_by(monkeypatch, run)
+
+    own = [f"{spelling}=source-test-token", "dataset_import.raw_files_from=origin"]
+    plain = ["dataset_import.raw_files_from=origin"]
+    whoi = built_for(_entry("whoi", "whoi-plankton", extra_overrides=own))
+    zoolake = built_for(_entry("zoolake", extra_overrides=plain))
+
+    # In the registry's `extra_overrides`: that source's own account, the run's for the other.
+    assert (whoi.hf_token, zoolake.hf_token) == ("source-test-token", FAKE_TOKEN)
+    # Neither block grew: the run's token is in no override, and in no line of the log.
+    assert blocks == [
+        gp.build_overrides(data_dir, "whoi-plankton", False, own),
+        gp.build_overrides(data_dir, "zoolake", False, plain),
+    ]
+    assert FAKE_TOKEN not in caplog.text
+
+
+def test_an_importer_the_caller_built_is_not_given_a_token_by_the_import(tmp_path):
+    # The path of pz_planktonzilla, which builds every importer itself and has by then
+    # given each one the run's token, or left it its own: the import takes it as it is.
+    handed = SimpleNamespace(hf_token="source-test-token", imagefolder_dir=tmp_path, ensure_sidecars=_stop_there)
+
+    with pytest.raises(KeyboardInterrupt):
+        gp.import_and_redefine_source(
+            _entry("whoi", "whoi-plankton"),
+            data_dir=str(tmp_path / "data"),
+            redefiner=MagicMock(),
+            num_proc_arg=1,
+            importer=handed,
+            hf_token=FAKE_TOKEN,
+        )
+
+    assert handed.hf_token == "source-test-token"
 
 
 # --- (c) The pre-flight report ------------------------------------------------------------
@@ -559,12 +734,55 @@ def test_a_file_the_backup_lacks_keeps_its_own_warning_under_its_source():
 
     assert _named(checks, "backup") == [], "one file is not the backup: nothing is said for the run as a whole"
     passing, warning = _named(checks, "download:whoi")
+    # Two files, so two targets: the copy the backup lacks is not a third one that is "reachable".
     assert (
         passing.ok
-        and passing.detail == f"3 target(s) reachable, 2.0 kB, 1 of them checked in the Hub backup {REPO}@{COMMIT[:12]}"
+        and passing.detail == f"2 target(s) reachable, 2.0 kB, 1 of them checked in the Hub backup {REPO}@{COMMIT[:12]}"
     )
     assert (warning.ok, warning.blocking) == (False, False)
     assert warning.detail == f"{lacking.location} — {lacking.warning}"
+
+
+def test_a_backup_copy_that_only_a_note_stands_for_is_not_counted_as_reachable_either():
+    # A Tara Pacific shard the backup lacks: the run walks the vault instead, which no probe stands for.
+    lacking = _in_backup(
+        "tara_pacific_hsn/vignettes-0001.tar",
+        size=None,
+        detail="not at the pinned revision",
+        warning="unavailable - not at the pinned revision; a real run fetches the vignettes it holds from the EcoTaxa vault "
+        "instead, one request each",
+    )
+    results = [
+        _in_backup("tara_pacific_hsn/vignettes-0000.tar", 4000),
+        lacking,
+        _in_backup("tara_pacific_hsn/manifest.tsv", 96),
+    ]
+
+    passing, warning = _named(_checked({"tara_pacific_hsn": results})[0], "download:tara_pacific_hsn")
+
+    assert passing.ok and passing.detail == f"2 target(s) reachable, 4.1 kB, all checked in the Hub backup {REPO}@{COMMIT[:12]}"
+    assert (warning.ok, warning.blocking, warning.detail) == (False, False, f"{lacking.location} — {lacking.warning}")
+
+
+def test_a_mirror_the_run_moves_past_is_counted_as_it_always_was():
+    # Only a copy of the BACKUP leaves the count. On the publisher route a pinned mirror
+    # that failed is a route that was probed, and its source's line is to the letter the
+    # one that route always printed.
+    mirror = di.ProbeResult(
+        kind="mirror",
+        location="https://mirror.example/planktonset.zip",
+        ok=True,
+        detail="HTTP 503, text/html",
+        warning="failed — HTTP 503, text/html; a real run moves on to download_uris",
+    )
+
+    checks, total = _checked({"planktonset1.0": [mirror, _at_publisher("https://publisher.example/planktonset.zip")]})
+
+    assert [(check.name, check.ok, check.blocking, check.detail) for check in checks] == [
+        ("download:planktonset1.0", True, True, "2 target(s) reachable, 1.0 kB"),
+        ("download:planktonset1.0", False, False, f"{mirror.location} — {mirror.warning}"),
+    ]
+    assert total == 1024
 
 
 def test_a_publisher_that_is_down_still_blocks_when_the_backup_is_out_of_reach():
@@ -607,6 +825,31 @@ def test_there_is_one_check_per_backup_however_each_source_was_turned_away():
         f"{other_repo} — unavailable - the repo does not exist; a real run takes the files of 1 source(s) from their "
         "publisher(s) instead: isiisnet"
     )
+
+
+def test_on_a_real_run_the_backup_check_says_taken_from_the_publishers_only_of_the_sources_the_run_fetches():
+    urls = {name: f"https://{name}.example/archive.zip" for name in ("whoi", "zoolake", "isiisnet")}
+    results = {name: [_outage(), _at_publisher(url)] for name, url in urls.items()}
+    unavailable = f"{REPO_URL} — unavailable - the repo is gated and this account was not granted access"
+    taken = "a real run takes the files of {} source(s) from their publisher(s) instead: {}"
+    reused = "this run fetches nothing for {} source(s) whose imagefolder it reuses: {}"
+
+    # check_downloads=all on a REAL run that fetches zoolake alone: the other two are
+    # probed as well, and this run takes nothing of theirs from anywhere.
+    gate, total = _checked(results, fetch=["zoolake"], audit=False)
+    [backup] = _named(gate, "backup")
+    assert backup.detail == f"{unavailable}; {taken.format(1, 'zoolake')}; {reused.format(2, 'whoi, isiisnet')}"
+    assert (backup.ok, backup.blocking) == (False, False) and total == 1024
+
+    # A real run that fetches every source it probes, then one that fetches none of them.
+    [backup] = _named(_checked(results, audit=False)[0], "backup")
+    assert backup.detail == f"{unavailable}; {taken.format(3, 'whoi, zoolake, isiisnet')}"
+    [backup] = _named(_checked(results, fetch=[], audit=False)[0], "backup")
+    assert backup.detail == f"{unavailable}; {reused.format(3, 'whoi, zoolake, isiisnet')}"
+
+    # A dry run builds nothing and asks about every source: its line is the one it was.
+    [backup] = _named(_checked(results, fetch=["zoolake"])[0], "backup")
+    assert backup.detail == f"{unavailable}; {taken.format(3, 'whoi, zoolake, isiisnet')}"
 
 
 def test_a_source_with_nothing_but_the_backup_to_probe_is_not_reported_as_zero_targets():
@@ -734,6 +977,43 @@ def test_a_run_without_access_to_the_backup_says_so_once_and_is_probed_at_the_pu
     assert FAKE_TOKEN not in caplog.text
 
 
+def test_a_real_run_does_not_say_it_takes_from_the_publisher_the_files_of_a_source_it_reuses(tmp_path, hub, monkeypatch):
+    Probes().install(monkeypatch)
+    cfg, importers, _ = _registry_run(tmp_path, hub)
+    hub.fail(GATED)
+
+    # `check_downloads=all` on a real run whose whoi imagefolder is built: zoolake alone is fetched.
+    checks, total = mk.check_source_downloads(importers, ["zoolake"], scope="all", timeout=cfg.check_timeout, audit=False)
+
+    [backup] = _named(checks, "backup")
+    assert backup.detail.endswith(
+        "; a real run takes the files of 1 source(s) from their publisher(s) instead: zoolake; this run fetches nothing "
+        "for 1 source(s) whose imagefolder it reuses: whoi"
+    )
+    assert not backup.ok and not backup.blocking and total == Probes.SIZE
+
+
+def test_a_file_the_backup_lacks_is_one_target_of_its_source_and_not_two(tmp_path, hub, monkeypatch):
+    probes = Probes().install(monkeypatch)
+    cfg, importers, urls = _registry_run(tmp_path, hub)
+    lacking = hub.backup("whoi").entries[2]
+    hub.fail(MISSING, path=lacking.path)
+
+    checks, total = _preflight(cfg, importers)
+
+    # Nine archives, nine targets: eight in the backup and one at its publisher.
+    passing, warning = _named(checks, "download:whoi")
+    fetched = _pinned_bytes(hub, "whoi") - lacking.size + Probes.SIZE
+    named = f"8 of them checked in the Hub backup {hub.repo_id}@{hub.revision[:12]}"
+    assert len(urls["whoi"]) == 9
+    assert passing.ok and passing.detail == f"9 target(s) reachable, {naturalsize(fetched)}, {named}"
+    assert (warning.ok, warning.blocking) == (False, False)
+    assert warning.detail.startswith(f"{hub.backup('whoi').url(lacking)} — unavailable - ")
+    assert warning.detail.endswith("; a real run takes this file from its publisher instead")
+    assert probes.asked == [("url", lacking.origin)]
+    assert total == fetched + _pinned_bytes(hub, "zoolake")
+
+
 def test_a_publisher_that_is_down_blocks_a_run_that_cannot_reach_the_backup(tmp_path, hub, monkeypatch):
     cfg, importers, urls = _registry_run(tmp_path, hub)
     hub.fail(UNREACHABLE)
@@ -794,3 +1074,42 @@ def test_the_whole_dry_run_goes_through_with_the_backup_out_of_reach(tmp_path, h
     assert caplog.text.count("[WARN] backup") == 1
     assert "0 blocking failure(s)" in caplog.text
     assert FAKE_TOKEN not in caplog.text
+
+
+# --- (d) What the command says of itself --------------------------------------------------
+
+
+def _said(where) -> str:
+    """What one of the three places that describe the run says, as one line of words.
+
+    A comment's ``#``, a docstring's backquotes and every line break are left out, so
+    that a sentence reads the same wherever it was wrapped.
+    """
+    if where == "the module docstring":
+        text = mk.__doc__
+    elif where == "the help page":
+        text = yaml.safe_load((CONFIG_DIR / "hydra" / "help" / "planktonzilla-dataset-help.yaml").read_text())["template"]
+    else:
+        text = (CONFIG_DIR.parent / where).read_text()
+    return " ".join(text.replace("#", " ").replace("`", "").split())
+
+
+@pytest.mark.parametrize("where", ["the help page", "the module docstring", "configs/planktonzilla.yaml"])
+def test_wherever_a_typed_token_is_offered_the_reader_is_told_where_hydra_saves_it(where):
+    # `hf_token=<token>` on the command line ends up, in clear, in the three files Hydra
+    # writes into the run's output directory. Whoever reads only one of these must learn it.
+    said = _said(where)
+
+    assert "hf_token=" in said
+    assert "output directory" in said and "prefer HF_TOKEN" in said
+
+
+@pytest.mark.parametrize("where", ["the help page", "configs/planktonzilla.yaml"])
+def test_backup_only_is_described_by_what_the_importers_do(where):
+    # A build under backup_only is not a build without publishers: the `ecotaxa` and `whoi`
+    # redefiners ask EcoTaxa and WHOI for metadata after the import, whatever the route.
+    said = _said(where)
+
+    assert "no importer sends a request to a publisher" in said
+    assert "the ecotaxa and whoi redefiners still ask EcoTaxa and WHOI for metadata after the import" in said
+    assert "no request reaches a publisher" not in said and "never ask a publisher" not in said

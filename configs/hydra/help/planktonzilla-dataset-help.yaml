@@ -69,13 +69,18 @@ template: |-
 
     (unset)      each source's own setting, which is `backup` by default
     backup       the pinned copy in the Hub backup; the publisher for what it cannot serve
-    backup_only  the backup copy or an error; no request reaches a publisher
+    backup_only  the backup copy or an error; no importer sends a request to a publisher
     origin       the publisher only
 
+  Whatever the value, the `ecotaxa` and `whoi` redefiners still ask EcoTaxa and WHOI for
+  metadata after the import: raw_files_from= governs the raw files only.
+
   The backup repo is gated: reading it takes an account that was granted access and its
-  token (HF_TOKEN, `hf auth login`, or hf_token=). Without it `backup` falls back to the
-  publishers, with a warning. The probes follow the same route, so check_downloads=all
-  audits the backup for the files it holds; to audit the publishers themselves:
+  token: HF_TOKEN, or the login `hf auth login` saved. hf_token= gives it for one run, but
+  Hydra saves the command line of a run in its output directory, token included: prefer
+  HF_TOKEN or the saved login. Without access `backup` falls back to the publishers, with
+  a warning. The probes follow the same route, so check_downloads=all audits the backup
+  for the files it holds; to audit the publishers themselves:
 
     pz_planktonzilla dry_run=true check_downloads=all raw_files_from=origin
 

@@ -122,8 +122,10 @@ refresh: reuse
 #                  (configs/dataset_import/default.yaml)
 #   backup      -> the pinned copy in the Hub backup of the sources; a file the backup
 #                  cannot serve is downloaded from its publisher, with a warning
-#   backup_only -> the backup copy or an error: no request reaches a publisher
+#   backup_only -> the backup copy or an error: no importer sends a request to a publisher
 #   origin      -> the publisher only, as if the backup did not exist
+# Whatever the value, the `ecotaxa` and `whoi` redefiners still ask EcoTaxa and WHOI for
+# metadata after the import: the key governs the raw files only.
 # A value applies to EVERY source of the run and wins over an `extra_overrides` entry
 # of the registry and over `import_overrides` below. A value that is none of these is
 # refused before anything is built.
@@ -135,7 +137,7 @@ refresh: reuse
 # still builds: it says so and downloads from the publishers.
 #
 #   pz_planktonzilla raw_files_from=origin       # build from the publishers only
-#   pz_planktonzilla raw_files_from=backup_only  # never ask a publisher
+#   pz_planktonzilla raw_files_from=backup_only  # no raw file is asked of a publisher
 
 # WHETHER THE CARRIED-OVER BASE ROWS GET THEIR TAXONOMY RE-READ FROM THE CSV.
 # Freshly rebuilt rows always carry the current CSV, so this only affects base rows.
