@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.MedPlanktonSetDatasetImporter
 hf_dataset_name: medplanktonset
+backup_source: medplanktonset
 push_to_hub: true
 
 human_readable_name: "MedPlanktonSet - A dataset of labeled IFCB images from the Mediterranean Sea"

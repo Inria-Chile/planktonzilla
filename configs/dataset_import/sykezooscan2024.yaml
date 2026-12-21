@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.SYKEZooScan2024DatasetImporter
 hf_dataset_name: sykezooscan2024
+backup_source: sykezooscan2024
 push_to_hub: true
 
 human_readable_name: "SYKE-plankton_ZooScan_2024 "

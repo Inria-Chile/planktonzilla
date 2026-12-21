@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.tara_pacific_importer.TaraPacificHSNDatasetImporter
 hf_dataset_name: tara-pacific-hsn
+backup_source: tara_pacific_hsn
 push_to_hub: false
 check_image_file_integrity: true
 

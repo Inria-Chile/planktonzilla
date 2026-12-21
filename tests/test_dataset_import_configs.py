@@ -17,6 +17,7 @@ Nothing here touches the network or downloads anything: instantiating an importe
 builds the dataclass and derives its ``imagefolder_dir`` / ``raw_dir`` paths.
 """
 
+import dataclasses
 import glob
 import hashlib
 import inspect
@@ -40,12 +41,14 @@ root = pyrootutils.setup_root(
 import hydra
 import pytest
 from hydra.core.global_hydra import GlobalHydra
+from omegaconf import OmegaConf
 from PIL import Image as PILImage
 
 # Bound as a module rather than pulling names out of it: several tests monkeypatch its
 # attributes, which needs the module object anyway, and mixing `import x` with
 # `from x import y` for the same module is the inconsistency the code-quality bot flags.
 from planktonzilla.dataset_import import dataset_importer as di
+from planktonzilla.dataset_import.import_dataset import build_importer
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
 from planktonzilla.planktonzilla_dataset.generate_planktonzilla import build_overrides as di_build_overrides
 
@@ -303,6 +306,11 @@ def _importer(config_name, tmp_path, extra=()):
     archive paths interpolate ``${paths.data_dir}``, so overriding only the importer's
     own data_dir leaves them pointing at the REAL repository ``data/`` — which a test
     that writes one would then pollute.
+
+    ``raw_files_from=origin`` unless ``extra`` says otherwise: the tests built on this
+    helper pin what an importer asks of its PUBLISHER (targets, probes, the Fairdata
+    flow), and a registry config would by default take the same files from the
+    Hub backup instead. That route is pinned in tests/test_backup_route.py.
     """
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_manual_dl")
@@ -313,6 +321,7 @@ def _importer(config_name, tmp_path, extra=()):
             "dataset_import.push_to_hub=False",
             f"paths.data_dir={tmp_path}",
             f"dataset_import.data_dir={tmp_path}",
+            "dataset_import.raw_files_from=origin",
             *extra,
         ],
     )
@@ -1966,6 +1975,80 @@ class TestNumProcIsOverridable:
     def test_falsy_and_sentinel_values_are_preserved(self, tmp_path, value):
         """`or cpu_count()` would eat both; map_nested gives -1 its own meaning."""
         assert self._importer(tmp_path, [f"dataset_import.num_proc={value}"]).num_proc == value
+
+
+class TestMaxDownloadRetriesIsOverridable:
+    """``max_download_retries`` must be settable with the plain override form, as ``num_proc`` is.
+
+    The README names ``dataset_import.max_download_retries`` (default 5) as the number of
+    tries per download, and of the patient fetch of a Tara Pacific shard from the backup.
+    It was a dataclass field that no config declared, so that override was refused on
+    ``pz_import_dataset`` and in a build's ``import_overrides`` alike::
+
+        Could not override 'dataset_import.max_download_retries'.
+        To append to your config use +dataset_import.max_download_retries=3
+
+    configs/dataset_import/default.yaml now declares it with the dataclass's own default,
+    so that declaring it changes the number of tries of no source.
+    """
+
+    def test_the_plain_override_form_works_on_pz_import_dataset(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        GlobalHydra.instance().clear()
+        hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_max_download_retries")
+        cfg = hydra.compose(
+            config_name="import_dataset",
+            overrides=[
+                "dataset_import=isiisnet",
+                "dataset_import.push_to_hub=False",
+                f"paths.data_dir={tmp_path}",
+                f"dataset_import.data_dir={tmp_path}",
+                "dataset_import.max_download_retries=3",
+            ],
+        )
+
+        assert build_importer(cfg).max_download_retries == 3
+
+    def test_a_builds_import_overrides_reach_the_importer(self, tmp_path, monkeypatch):
+        # The command line of pz_planktonzilla, quoted as a shell passes it on: the run
+        # hands its import_overrides to build_overrides for every source it builds.
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        GlobalHydra.instance().clear()
+        hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_max_download_retries")
+        cfg = hydra.compose(
+            config_name="planktonzilla",
+            overrides=[
+                f"data_dir={tmp_path}",
+                "sources=[zoolake]",
+                'import_overrides=["dataset_import.max_download_retries=3"]',
+            ],
+        )
+
+        [(_, importer)] = mk.instantiate_selected(mk.select_sources(cfg), cfg)
+
+        assert importer.max_download_retries == 3
+
+    def test_the_declared_default_is_the_dataclass_default(self):
+        """The two cannot drift apart: the config's value is the one every source gets."""
+        declared = OmegaConf.load(root / "configs" / "dataset_import" / "default.yaml")
+        defaults = {field.name: field.default for field in dataclasses.fields(di.DatasetImporter)}
+
+        assert "max_download_retries" in declared
+        assert declared.max_download_retries == defaults["max_download_retries"] == 5, "the README gives 5 as the default"
+
+    def test_every_source_of_the_registry_keeps_the_tries_it_had(self, tmp_path, monkeypatch):
+        """Every importer a full build makes gets the default of its own class, as before the key was declared."""
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        GlobalHydra.instance().clear()
+        hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_max_download_retries")
+        cfg = hydra.compose(config_name="planktonzilla", overrides=[f"data_dir={tmp_path}"])
+
+        built = mk.instantiate_selected(mk.select_sources(cfg), cfg)
+
+        assert len(built) >= 15
+        for entry, importer in built:
+            defaults = {field.name: field.default for field in dataclasses.fields(type(importer))}
+            assert importer.max_download_retries == defaults["max_download_retries"] == 5, entry["name"]
 
 
 # --- sidecar protocol: what the redefine step needs on EVERY run ---------------------------

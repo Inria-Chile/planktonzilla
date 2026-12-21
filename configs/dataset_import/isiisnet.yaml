@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.ISIISNetDatasetImporter
 hf_dataset_name: isiisnet
+backup_source: isiisnet
 push_to_hub: true
 
 human_readable_name: "ISIISNet: plankton images captured with the ISIIS (In-situ Ichthyoplankton Imaging System)"

@@ -21,6 +21,14 @@ push_to_hub: false
 push_as_private: true
 hf_token: ${oc.env:HF_TOKEN, null}
 
+# Where every source of the run takes its raw files from. null leaves each source its own
+# setting, which is `backup` unless its config says otherwise
+# (configs/dataset_import/default.yaml): the pinned copy in the gated Hub backup of the
+# sources, and the publisher for whatever the backup cannot serve. `backup`, `backup_only`
+# or `origin` forces that route for all of them, over any per-source setting. The
+# account that reads the backup is hf_token above, when it is set.
+raw_files_from: null
+
 data_dir: ${paths.data_dir}
 
 # Null defaults: the in-code fallbacks.
@@ -164,14 +172,20 @@ datasets:
   #
   # These are the only sources with NO archive. Their SEANOE deposits publish EcoTaxa TSV
   # exports — per-object metadata and morphological features, no vignettes — and point at
-  # public EcoTaxa projects for the images, which is what the importer walks: a per-object
-  # manifest from the read API, then one vignette per object from the vault. Both are
-  # declared as SIDECARS, so `dry_run=true` reports them under `sidecars:` and
-  # `check_downloads` probes the EcoTaxa endpoints; the manifests land in
-  # <data_dir>/tara_pacific_manifests and are reused until deleted (or until
-  # refresh=redownload). `redefiner: tara_pacific` reads those same manifests offline, so
-  # the redefine step makes ZERO requests — unlike `redefiner: ecotaxa`, which would issue
-  # one per image, i.e. 2.35 million for these four.
+  # public EcoTaxa projects for the images. What EcoTaxa gives an anonymous client is a
+  # per-object manifest from the read API, then one vignette per object from the vault.
+  # The Hub backup keeps both, each manifest as it was paged and the vignettes in tar
+  # shards, and that is what the importer reads by default; it walks EcoTaxa itself for
+  # what the backup cannot serve, and for everything under raw_files_from=origin.
+  #
+  # The manifests are SIDECARS and the shards downloads, so `dry_run=true` reports both
+  # and `check_downloads` probes each where the run would take it: the backup, or the
+  # EcoTaxa project endpoints. The manifests land in <data_dir>/tara_pacific_manifests
+  # and are reused until deleted. refresh=redownload pages them again under
+  # raw_files_from=origin; on the default route it keeps a manifest that is the file the
+  # backup pins and replaces any other with that file. `redefiner: tara_pacific` reads
+  # those same manifests offline, so the redefine step makes ZERO requests — unlike
+  # `redefiner: ecotaxa`, which would issue one per image, i.e. 2.35 million for these four.
   #
   # They are large: ~2.35 M objects in total, decknet alone ~1.58 M. cleanup:false, like
   # the entries above, so a re-run reuses what is already on disk.

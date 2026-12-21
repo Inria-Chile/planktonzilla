@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.SYKEIFCB2022DatasetImporter
 hf_dataset_name: syke_ifcb_2022
+backup_source: syke_ifcb_2022
 push_to_hub: true
 
 human_readable_name: "SYKE-plankton_IFCB_2022"

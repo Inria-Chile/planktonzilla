@@ -65,7 +65,8 @@ review ranks highest — are **all still open**.
 | Test split read on every run | **fixed** — not a review finding; found later | `train.py:285` (`eval_test`) · `7a7b709` |
 | 1.7 guard compares only `Kingdom` | **fixed** | all 7 ranks; `RANK_DEPARTURES` in `build_tara_pacific_taxonomy.py`, `tests/test_tara_pacific_taxonomy.py` |
 | `Raw_Labels` → one taxon never checked | **fixed** — not a review finding; the gap 1.6 sits in | `utils/verify_label_consistency.py` (KI-31) |
-| 1.1, 1.2, 1.3, 1.6, 1.9 | **open** | 1.6 re-verified against `main` `e4ebdd4` — still live; its root cause is now recorded (see 1.7) |
+| 1.1, 1.2, 1.3, 1.6 | **open** | 1.6 re-verified against `main` `e4ebdd4` — still live; its root cause is now recorded (see 1.7) |
+| 1.9 HF token printed and saved in cleartext | **fixed** (2026-12-20, with KI-39's Hub backup route) | `utils/rich_utils.py` (`print_config_tree`) · `51d9589` |
 | Tier 2 #15 mirror script writes LIST names unchecked | **fixed** (2026-12-13, with KI-30's Hub mirror) | `scripts/mirror_planktonset1.py` (`_check_name`) |
 | Tier 2 (the other 16 entries), Tier 3 (11 entries) | **open** | — |
 
@@ -79,6 +80,10 @@ corruption, the data-directory deletion, or the published mislabels.
 > on the Hub carries them until it is rebuilt or re-synced. 1.1 is unchanged in the code and costs more
 > than it did, because the rows it would destroy are now hand-curated. The tests behind the 1.7 row were
 > replaced, since the block they guarded is no longer the builder's output. Each finding has the details.
+
+> **Update 2026-12-20.** 1.9 is fixed in `51d9589`, outside these commits (with KI-39's Hub backup
+> route): of the five Tier 1 findings counted untouched above, four remain, 1.1, 1.2, 1.3 and 1.6 (for
+> 1.6, see the update above).
 
 These commits also fixed five defects this review **did not find** — see
 [What the review missed](#what-the-review-missed).
@@ -513,6 +518,15 @@ freshly-initialised head — the only thing that *must* train. **Fix:** select t
 
 ### 1.9 The HF token is printed and written to disk in cleartext on every run
 
+> **FIXED** in `51d9589` (2026-12-20), by the first of the two fixes proposed below. `print_config_tree`
+> (`planktonzilla/utils/rich_utils.py`) shows the value of a key that is `token` or ends in `_token`
+> (any case, any depth) as `<set, not shown>` when it is set and as `null` when it is not, on the
+> terminal and in `config_tree.log` alike; every other line of the tree is rendered as before, and the
+> configuration itself is not changed (`tests/test_rich_utils.py`). What it does not cover is Hydra's own
+> record of the run: a token typed on the command line (`hf_token=...`) is still saved in clear in
+> `.hydra/overrides.yaml`, `.hydra/hydra.yaml` and `.hydra/config.yaml`, which is why the README asks
+> for `HF_TOKEN` or the saved login instead.
+
 `planktonzilla/utils/hydra.py:98-99`
 
 `task_wrapper` calls `extras(cfg)` on every decorated entry point; `extras` calls
@@ -720,8 +734,8 @@ this up should start at 1, not where the branch left off.
    that `KNOWN_ISSUES.md` itself flags as not yet built. The *guard* (1.7) is now fixed, so nothing new
    lands unremarked while the data waits; `Creseidae`'s root cause is recorded in `RANK_DEPARTURES`.
    ***Still open.***
-5. **1.9** — one-line redaction, removes a credential from logs. ***Still open, and the cheapest item on
-   this list.***
+5. ~~**1.9**~~ — **done in `51d9589`** (2026-12-20): the config tree shows a token as `<set, not shown>`.
+   Hydra's own record of a run still holds a token typed on its command line (see 1.9).
 6. ~~**1.10**~~ — **done in `7a7b709`**; the gate checks *resolution*, not just composition, because
    composition alone is what let two of them hide. **Tier 3 still open**, mostly mechanical.
 

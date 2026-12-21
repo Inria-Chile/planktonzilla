@@ -173,8 +173,10 @@ def test_the_packaged_archive_passes_the_importers_checks(tmp_path, monkeypatch)
 def test_package_only_packages_without_the_network_and_says_how_to_back_it_up(tmp_path, monkeypatch, capsys):
     """The lm-obe step: a finished tree in, an archive and its identity out, no FTP.
 
-    The archive is published by pz_backup_sources, in the backup of every source, so the
-    script writes nothing beside it: no card and no upload folder of its own.
+    Publishing the archive is not the script's job (a public mirror is uploaded by hand,
+    the Hub backup is filled by pz_backup_sources), so it writes nothing beside it:
+    no card and no upload folder of its own. The backup is gated, so the advice must not
+    offer it as the anonymous mirror ``archive_mirrors`` pins.
     """
     _tree(tmp_path, _LAYOUT)
     _expect_layout(monkeypatch)
@@ -195,8 +197,13 @@ def test_package_only_packages_without_the_network_and_says_how_to_back_it_up(tm
     assert f"sha256:      {sha256}" in out
     assert f"tree digest: {digest}" in out
     assert f'extra_overrides: ["dataset_import.manual_download_local_file_names={archive}"]' in out
+    # Named, and not as a step to take: that run would put this copy where builds read NCEI's own archive.
     assert "uv run pz_backup_sources 'sources=[planktonset1.0]'" in out
+    assert "would put this copy in its place, recorded as made by hand" in out
+    assert "A build never takes such a\n   copy from the backup" in out
     assert "hf upload" not in out
+    assert "the gated Hub backup cannot be one" in out
+    assert "archive_mirrors entry" not in out
 
 
 def test_package_only_refuses_an_incomplete_tree(tmp_path, monkeypatch, capsys):

@@ -27,7 +27,7 @@ import shutil
 import stat
 import time
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -49,8 +49,9 @@ from datasets import (
     load_dataset_builder,
 )
 from datasets.download import DownloadConfig, DownloadManager
+from datasets.utils.file_utils import hash_url_to_filename
 from huggingface_hub import DatasetCard
-from humanize import naturalsize
+from humanize import naturaldelta, naturalsize
 from PIL import Image
 from rich import print as rich_print
 from rich.markdown import Markdown
@@ -58,6 +59,7 @@ from tqdm import tqdm
 
 import planktonzilla.dataset_import.public_data as public_data
 from planktonzilla.dataset import compute_mean_and_std_dev
+from planktonzilla.dataset_import import source_backup
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -933,6 +935,30 @@ def _as_uri_list(value) -> list[str]:
     return [str(item) for item in value]
 
 
+_ETAG_SUFFIX = re.compile(r"\.[0-9a-f]{64}")
+
+
+def cached_blobs(directory: Path, url: str) -> list[Path]:
+    """The completed downloads of ``url`` in the ``datasets`` cache at ``directory``, newest first.
+
+    The ``datasets`` cache names a download after the sha256 of its URL, plus
+    ``.<sha256 of the ETag>`` when the server sent one (``DownloadConfig.use_etag``
+    defaults to true), so a file that changed upstream leaves one blob per version. It
+    writes to ``<blob>.incomplete`` and renames only once the download is complete, so a
+    blob that exists is a whole file.
+
+    No request is made: this is how an importer finds the archive an earlier run fetched
+    from the publisher, and how ``pz_backup_sources`` finds the same file to copy.
+    """
+    prefix = hash_url_to_filename(url)
+    blobs = []
+    for candidate in Path(directory).glob(f"{prefix}*"):
+        rest = candidate.name[len(prefix) :]
+        if (not rest or _ETAG_SUFFIX.fullmatch(rest)) and candidate.is_file():
+            blobs.append(candidate)
+    return sorted(blobs, key=lambda blob: blob.stat().st_mtime_ns, reverse=True)
+
+
 @dataclass(frozen=True)
 class ArchiveMirror:
     """A copy of a source's archive that we keep, pinned so its bytes cannot change unseen.
@@ -1388,6 +1414,9 @@ class DatasetImporter:
             controlling whether downloads and imagefolder preparation are redone.
         manual_download_local_file_names: Pre-downloaded archives to use instead of
             fetching ``download_uris``.
+        raw_files_from / backup_source / backup_pins: Whether the raw files come from
+            the pinned backup of the sources (the default), from it alone, or from
+            their publishers; and which folder of that backup is this source's.
         check_image_file_integrity: When True, drop unreadable images before loading.
         cleanup_after_processing: When True, remove raw/intermediate files at the end.
         description / license / citation_* / source_url / paperswithcode_id / arxiv_id:
@@ -1395,7 +1424,16 @@ class DatasetImporter:
 
     Instance attributes set in ``__post_init__``: ``imagefolder_dir`` and ``raw_dir``
     (both derived from ``data_dir`` and the lowercased class name), plus
-    ``extracted_dirs``, ``download_manager``, and ``hf_dataset`` placeholders.
+    ``extracted_dirs``, ``download_manager``, and ``hf_dataset`` placeholders; and
+    ``backup``, this source's slice of the backup pins
+    (:class:`~planktonzilla.dataset_import.source_backup.SourceBackup`), or None when no
+    backup is in use.
+
+    A subclass that obtains a file of its own (outside ``download_uris``) takes it from
+    the backup through the same few methods the base class uses: :meth:`fetch_uris` for
+    a file its publisher serves at a URL, :meth:`fetch_from_backup` for any other pinned
+    file, and :meth:`target_for` / :meth:`backup_target` with
+    :meth:`backup_fallback_targets` to describe it to the pre-flight.
     """
 
     # Whether this importer's _download_and_extract tries ``archive_mirrors``. A ClassVar,
@@ -1410,7 +1448,9 @@ class DatasetImporter:
     push_to_hub: Optional[bool] = False
     hf_dataset_name: Optional[str] = None
     hf_private: Optional[bool] = True
-    hf_token: str = None
+    # Kept out of the dataclass repr: pytest prints the repr of an importer for a failed
+    # assertion on one of its bound methods, and a log line that formats one would too.
+    hf_token: str = field(default=None, repr=False)
     hf_org_name: str = None
 
     show_progress: Optional[bool] = True
@@ -1443,6 +1483,25 @@ class DatasetImporter:
     # produces instructions instead of an error from inside extract().
     manual_download_url: str = None
     manual_download_notes: str = None
+
+    # Where the raw files come from (source_backup.RAW_FILES_FROM). Every source's files
+    # are copied, unmodified, to one Hub dataset repo by pz_backup_sources, and pinned by
+    # size and sha256 in raw_backup_pins.json:
+    #   backup       the pinned copy; a file the backup cannot serve (no access to the
+    #                gated repo, Hub unreachable, file gone, bytes not the pinned ones) is
+    #                fetched from its publisher instead, with a warning that says why.
+    #   backup_only  the pinned copy or an error: no request reaches a publisher.
+    #   origin       the publisher only, as if there were no backup.
+    # A hand-downloaded archive shadows all three, as it shadows download_uris.
+    raw_files_from: str = "backup"
+    # The pins file to read; null -> source_backup.DEFAULT_PINS_PATH, the one shipped
+    # with the package. Never read under raw_files_from=origin.
+    backup_pins: str = None
+    # This source's folder in the backup repo, which is its registry `name` (NOT the
+    # config's file name: whoi-plankton.yaml is `whoi`). null -> the importer has no
+    # backup and downloads from its publisher, whatever raw_files_from says short of
+    # backup_only, which is then refused.
+    backup_source: str = None
 
     # Copies of the source's archive that we keep ourselves, tried IN ORDER before
     # download_uris, each pinned by sha256 and size: [{url, sha256, size}, ...]. For a
@@ -1517,10 +1576,11 @@ class DatasetImporter:
 
         Raises:
             ValueError: If ``push_to_hub`` is True but ``hf_token`` or
-                ``hf_dataset_name`` is missing.
+                ``hf_dataset_name`` is missing. A token that cleans to nothing (blanks and
+                line ends only, see ``source_backup.clean_token``) is a missing one.
         """
         if self.push_to_hub:
-            if not self.hf_token:
+            if not source_backup.clean_token(self.hf_token):
                 raise ValueError("push_to_hub=True but hf_token is not set.")
             if not self.hf_dataset_name:
                 raise ValueError("push_to_hub=True but hgfc_dataset_name is not set.")
@@ -1540,6 +1600,29 @@ class DatasetImporter:
             # download never takes, which is the disagreement download_targets() exists
             # to prevent.
             raise ValueError(f"{type(self).__name__} does not download from archive_mirrors; remove them from its config")
+
+        if self.raw_files_from not in source_backup.RAW_FILES_FROM:
+            raise ValueError(
+                f"raw_files_from must be one of {', '.join(source_backup.RAW_FILES_FROM)}; got {self.raw_files_from!r}"
+            )
+        # The source's slice of the pins, or None when no backup is IN USE: the one test
+        # every method below makes. Under `origin` the pins file is not even opened, so a
+        # build from the publishers cannot be stopped by a pins file it never needed.
+        self.backup = None
+        if self.backup_source and self.raw_files_from != "origin":
+            self.backup = source_backup.source_backup(source_backup.load_backup_pins(self.backup_pins), self.backup_source)
+        elif self.raw_files_from == "backup_only":
+            raise ValueError(
+                f"raw_files_from=backup_only, but {type(self).__name__} names no backup_source: there is nothing to "
+                "take from the backup. Set backup_source to the source's folder in the backup repo, or "
+                "raw_files_from=origin to download from the publisher."
+            )
+        # How fetch_from_backup(patient=True) waits for the Hub to come back; a test puts
+        # its own callable here so that none of them sleeps.
+        self.backup_wait = time.sleep
+        # Directories whose superseded backup copies were already pruned by this importer.
+        self._pruned_backup_dirs = set()
+        self._refresh_explained = False
         # `is None`, not `or`: 0 and -1 are values a caller can mean (map_nested reads
         # -1), and `or` would silently turn both into cpu_count().
         if self.num_proc is None:
@@ -1602,9 +1685,12 @@ class DatasetImporter:
         Same shape as :meth:`download_targets`, which appends them — and
         :meth:`probe_downloads` guarantees them even under a subclass that overrides
         ``download_targets`` without ``super()`` — so the pre-flight probes them like any
-        other download. Exactly two kinds are valid here: ``url`` for one
-        :meth:`ensure_sidecars` fetches, ``bundled`` for one that ships with the package.
-        ``[]`` for an archive-only source.
+        other download. Three kinds are valid here: ``url`` for one
+        :meth:`ensure_sidecars` fetches from its publisher, ``backup`` for one it takes
+        from the Hub backup, and ``bundled`` for one that ships with the package.
+        A ``backup`` target is built with :meth:`target_for` or :meth:`backup_target`,
+        which is how the pre-flight learns what the file falls back to
+        (:meth:`backup_fallback_targets`). ``[]`` for an archive-only source.
         """
         return []
 
@@ -1656,6 +1742,329 @@ class DatasetImporter:
             return False
         return any(path.is_file() for path in self.imagefolder_dir.rglob("*"))
 
+    # --- The Hub backup -----------------------------------------------------------------
+    #
+    # ``self.backup`` is this source's slice of the pins, or None when no backup is in use
+    # (``raw_files_from=origin``, or no ``backup_source``). With None every method below
+    # leaves the importer exactly where it was before there was a backup: the same
+    # targets, the same probes, the same single ``DownloadManager.download`` call.
+    #
+    # Nothing here remembers that the backup failed. ``source_backup`` does, for the whole
+    # process and for a few minutes at a time, so that the second file of a source does
+    # not wait for the refusal the first one got, and so that a build which started
+    # without access picks the backup up once access is granted.
+
+    @property
+    def backup_dir(self) -> Path:
+        """Where this importer keeps the files it took from the backup: ``raw_dir/backup``.
+
+        A directory of its own, apart from the ``datasets`` download cache in ``raw_dir``
+        and from a Fairdata package at ``raw_dir/<pid>.zip``. Those two hold what a
+        PUBLISHER served, and ``pz_backup_sources`` copies them as such: a backup copy
+        written there would be backed up from itself.
+        """
+        return self.raw_dir / "backup"
+
+    def backup_entry_for(self, url: str) -> Optional[source_backup.BackupEntry]:
+        """The pinned backup copy of the file the publisher serves at ``url``, or None.
+
+        None when the pins hold no copy of it and when no backup is in use, so a caller
+        asks one question instead of two.
+        """
+        return None if self.backup is None else self.backup.for_origin(url)
+
+    def backup_target(self, entry: source_backup.BackupEntry) -> tuple[str, str]:
+        """``entry`` as a :meth:`download_targets` item: ``("backup", <its address at the pinned revision>)``.
+
+        For a subclass that lists a pinned file no publisher URL stands for (a Fairdata
+        package, a manifest, a shard). :meth:`probe_downloads` finds the entry again by
+        that address.
+        """
+        return ("backup", self.backup.url(entry))
+
+    def target_for(self, url: str) -> tuple[str, str]:
+        """The :meth:`download_targets` item for the file the publisher serves at ``url``.
+
+        Its backup copy when one is pinned and a backup is in use, because that is the
+        route a run takes; otherwise the URL, as always.
+        """
+        entry = self.backup_entry_for(url)
+        return ("url", url) if entry is None else self.backup_target(entry)
+
+    def backup_fallback_targets(self, entry: source_backup.BackupEntry) -> list[tuple[str, str]]:
+        """Where a run obtains ``entry``'s file when the backup cannot serve it, as targets to probe.
+
+        The pre-flight probes these INSTEAD of the backup copy when the backup is out of
+        reach, so they must be what the download really falls back to, in its order. For
+        a file the publisher serves at a URL that is the URL, preceded by
+        ``archive_mirrors`` when the file is the source's archive: with a backup in use
+        the mirrors are no targets of their own but the first fallbacks of that one file.
+
+        A subclass whose pinned file has another origin says so here (a Fairdata PID, an
+        EcoTaxa endpoint). ``[]`` means no probe can stand for the fallback, and
+        :meth:`backup_fallback_note` then says what the run does.
+        """
+        if entry.route not in source_backup.URL_ROUTES:
+            return []
+        mirrors = self.archive_mirrors if entry.origin in _as_uri_list(self.download_uris) else []
+        return [("mirror", mirror.url) for mirror in mirrors] + [("url", entry.origin)]
+
+    def backup_fallback_note(self, entry: source_backup.BackupEntry) -> Optional[str]:
+        """What a run does about ``entry`` when the backup cannot serve it and nothing can be probed instead.
+
+        Asked only when :meth:`backup_fallback_targets` is empty. A clause that completes
+        "unavailable - <reason>; ..." in the pre-flight report, for a fallback that is
+        real but is not one request (a vignette at a time from a vault, say). None, the
+        default, means there is no other route: the pre-flight then reports the file as
+        failed, since a run could not obtain it.
+        """
+        return None
+
+    def _say_not_pinned(self, what: str, instead: str, *, several: bool = False) -> None:
+        """Say that something this import needs is not in the backup pins, and where it is taken from instead.
+
+        At INFO, and not a warning: nothing went wrong, the backup never held the file.
+        But a build that is thought to read the backup and reads a publisher for one of
+        its files has to say so somewhere, or the only trace of it is a download nobody
+        expected. Under ``raw_files_from=backup_only`` the same condition is an error,
+        which the caller raises before it gets here.
+        """
+        logger.info(
+            f"«{self.backup.source}»: {what} {'are' if several else 'is'} not in the backup pins "
+            f"({self.backup.description}): taking {'them' if several else 'it'} from {instead}."
+        )
+
+    def _explain_refresh(self) -> None:
+        """Say, once per importer, what ``force_download`` means for a pinned file.
+
+        ``refresh=redownload`` exists to get rid of a raw file that may be stale or
+        damaged. A pinned file cannot be either unnoticed: the copy on disk is hashed
+        before every reuse and fetched again by itself when it is not the pinned file.
+        So a forced download could only bring the same bytes again, 119 GB of them for
+        the whole registry, and the flag keeps its meaning for what a publisher serves.
+        """
+        if self.force_download and not self._refresh_explained:
+            self._refresh_explained = True
+            logger.info(
+                f"force_download is set, but the files «{self.backup.source}» takes from the backup "
+                f"{self.backup.description} are identified by their checksum: a verified copy on disk is the file a "
+                "new download would give, and is not fetched again. raw_files_from=origin re-imports from the "
+                "publisher, and `pz_backup_sources update_pins=true` is what moves the pins."
+            )
+
+    def _try_backup(
+        self, entry: source_backup.BackupEntry, *, directory=None, patient: bool = False
+    ) -> tuple[Optional[Path], Optional[source_backup.BackupUnavailableError]]:
+        """:meth:`fetch_from_backup`, also returning why the backup could not serve the file.
+
+        ``(path, None)`` or ``(None, error)``: a caller that reports the failure again
+        later (in the error of its own last resort) needs the reason, not only the fact.
+        """
+        directory = Path(directory) if directory is not None else self.backup_dir
+        self._explain_refresh()
+        if os.path.abspath(directory) not in self._pruned_backup_dirs:
+            # Once per directory, before anything is fetched into it: new pins put a file
+            # in a new directory, and nothing would ever look at the old one again.
+            self._pruned_backup_dirs.add(os.path.abspath(directory))
+            source_backup.prune_backup_copies(self.backup, directory)
+
+        attempts = self.max_download_retries or 1
+        tries = attempts if patient else 1
+        for attempt in range(1, tries + 1):
+            try:
+                # NOT `except Exception`: a full disk and a programming error leave
+                # fetch_backup_file as they are, and must leave here the same way. The
+                # publisher's copy would not fit on that disk either, and a bug that read
+                # as "the backup is unavailable" would become a silent, permanent fallback.
+                path = source_backup.fetch_backup_file(
+                    self.backup,
+                    entry,
+                    directory,
+                    token=self.hf_token or None,
+                    attempts=attempts,
+                    show_progress=self.show_progress,
+                )
+                return path, None
+            except source_backup.BackupUnavailableError as e:
+                error = e
+            # ``lasting``: the Hub client is in offline mode, which it reads once, when it is
+            # imported. No wait inside this process ends that, so none is spent on it.
+            if error.cause != source_backup.UNREACHABLE or error.lasting or attempt == tries:
+                break
+            # The Hub is asked again only once the outage is no longer remembered, and how
+            # old the record is cannot be asked: the whole cool-down is the wait that is
+            # sure to outlast it.
+            wait = source_backup.UNREACHABLE_COOL_DOWN
+            logger.warning(
+                f"{error} Waiting {naturaldelta(wait)} before asking again (attempt {attempt + 1} of {tries}): what "
+                "this file costs to obtain any other way is far more than the wait. Set raw_files_from=origin to "
+                "skip the backup instead of waiting."
+            )
+            self.backup_wait(wait)
+
+        if self.raw_files_from == "backup_only":
+            raise RuntimeError(
+                f"«{self.backup.source}»: {error} raw_files_from=backup_only forbids taking it from its publisher. "
+                "Set raw_files_from=backup to let the publisher serve what the backup cannot, or "
+                "raw_files_from=origin to skip the backup."
+            ) from error
+        if error.remembered:
+            # The Hub was not asked: this is the answer another file got a moment ago, and
+            # that one was a warning. Repeating it at that level for every file of a
+            # source, in every run without access, would teach people to ignore it.
+            logger.info(f"{error} Taking it from its publisher instead.")
+        else:
+            skip = " Set raw_files_from=origin to skip the backup." if error.cause == source_backup.ACCESS else ""
+            logger.warning(f"{error} Taking it from its publisher instead.{skip}")
+        return None, error
+
+    def fetch_from_backup(self, entry: source_backup.BackupEntry, *, directory=None, patient: bool = False) -> Optional[Path]:
+        """Fetch one pinned file of the backup, verified; None when the publisher has to serve it.
+
+        The file lands under ``directory`` (default :attr:`backup_dir`) and is reused
+        from there, with no request, for as long as it matches its pin. The path
+        returned is absolute and spelled the same on every run, which is what keeps
+        ``datasets`` from extracting an archive twice.
+
+        ``force_download`` is deliberately not passed on (see :meth:`_explain_refresh`).
+
+        Args:
+            entry: The pinned file, from ``self.backup``.
+            directory: Where to keep the copy, for a file that must outlive ``raw_dir``.
+            patient: For a file whose fallback is ruinously expensive (a shard of
+                300,000 vignettes, each one request to a vault). When the Hub could not
+                be REACHED, wait until it is asked again and try once more, up to
+                ``max_download_retries`` tries in all, before giving the file up. A
+                refusal and a missing file are answers: nothing is waited for. Nor
+                for a Hub client in offline mode, which no wait in this process ends.
+
+        Returns:
+            The local path; or None under ``raw_files_from=backup`` when the backup could
+            not serve the file. That was logged, once: a WARNING with the reason when the
+            Hub was asked, an INFO line when the answer is one it gave a moment ago.
+
+        Raises:
+            RuntimeError: Under ``raw_files_from=backup_only``, naming the source, the
+                file, the reason and the remedy.
+            OSError, TypeError: A full disk, an unwritable directory or a programming
+                error, exactly as ``source_backup.fetch_backup_file`` raises them: they
+                are not failures of the backup, and a publisher would not cure them.
+        """
+        return self._try_backup(entry, directory=directory, patient=patient)[0]
+
+    def _publisher_copy_on_disk(self, url: str, entry: source_backup.BackupEntry, cache_dir) -> Optional[str]:
+        """A download of ``url`` already in the ``datasets`` cache at ``cache_dir`` that IS the pinned file.
+
+        An earlier run fetched it from the publisher, before the backup was the default
+        or because the backup was out of reach. Matching the pin makes it the very file
+        the backup holds, so it is used with or without ``force_download``: fetching
+        100 GB again to get the same bytes would be pure cost, and so would extracting
+        them again, since ``datasets`` keys an extraction on the archive's path.
+
+        A blob that does not match is left alone. It is the publisher's cache, not ours
+        to repair, and the backup is asked next.
+        """
+        for blob in cached_blobs(Path(cache_dir), url):
+            if source_backup.pin_problem(blob, entry) is None:
+                self._explain_refresh()
+                logger.info(
+                    f"The copy of «{entry.path}» that was downloaded from its publisher to {blob} matches the backup "
+                    "pin: using it."
+                )
+                # abspath, never resolve(): the spelling DownloadManager.download returned
+                # for this blob when it fetched it, which is the one its extraction is
+                # keyed on.
+                return os.path.abspath(blob)
+        return None
+
+    def fetch_uris(self, uris, download_manager, *, cache_dir=None, backup_dir=None):
+        """Local paths of the files the publisher serves at ``uris``, each from the backup where it is pinned.
+
+        The one place a publisher URL becomes a local file. Without a backup in use that
+        is ``download_manager.download(uris)`` and nothing else. With one, each URL is
+        settled in this order:
+
+          1. no pinned copy: the publisher's (an error under ``backup_only``, raised
+             before anything is fetched);
+          2. a copy the publisher served to an earlier run, still in ``cache_dir`` and
+             matching the pin (:meth:`_publisher_copy_on_disk`);
+          3. the backup (:meth:`fetch_from_backup`);
+          4. the publisher, after the warning that says why. What it serves is compared
+             with the pin, and a difference is reported, never refused: the publisher is
+             entitled to a new version, and the user should hear of it.
+
+        Whatever is left for the publisher goes to ``download_manager`` in ONE call, in
+        the original order, so its batching behaves as it always has; when nothing came
+        from elsewhere that call is the very one made without a backup.
+
+        Args:
+            uris: A URL or a list of URLs.
+            download_manager: The ``DownloadManager`` that fetches from the publisher.
+            cache_dir: That manager's cache directory; default ``raw_dir``.
+            backup_dir: Where backup copies go; default :attr:`backup_dir`.
+
+        Returns:
+            The paths in the structure ``uris`` has: a bare string for a bare string, a
+            list in the same order for a list. ``DownloadManager.extract`` mirrors that
+            structure in turn, and nearly every ``_prepare_imagefolder`` depends on it.
+        """
+        if self.backup is None:
+            return download_manager.download(uris)
+
+        single = isinstance(uris, str)
+        wanted = [uris] if single else list(uris)
+        entries = [self.backup_entry_for(uri) for uri in wanted]
+
+        unpinned = [uri for uri, entry in zip(wanted, entries) if entry is None]
+        if unpinned and self.raw_files_from == "backup_only":
+            raise RuntimeError(
+                f"«{self.backup.source}»: {', '.join(unpinned)} {'is' if len(unpinned) == 1 else 'are'} not in the "
+                f"backup pins ({self.backup.description}), and raw_files_from=backup_only forbids taking "
+                f"{'it' if len(unpinned) == 1 else 'them'} from the publisher. Set raw_files_from=backup to download "
+                "what the backup does not hold, or raw_files_from=origin to skip the backup."
+            )
+        if unpinned:
+            self._say_not_pinned(", ".join(unpinned), "the publisher", several=len(unpinned) > 1)
+
+        cache_dir = self.raw_dir if cache_dir is None else cache_dir
+        paths = [None] * len(wanted)
+        for index, (uri, entry) in enumerate(zip(wanted, entries)):
+            if entry is None:
+                continue
+            path = self._publisher_copy_on_disk(uri, entry, cache_dir)
+            if path is None:
+                path = self.fetch_from_backup(entry, directory=backup_dir)
+            # A str like the ones the DownloadManager returns, so a list that mixes the
+            # two routes holds one type.
+            paths[index] = None if path is None else str(path)
+
+        left = [index for index, path in enumerate(paths) if path is None]
+        if left:
+            if len(left) == len(wanted):
+                fetched = download_manager.download(uris)
+                fetched = [fetched] if single else list(fetched)
+            else:
+                fetched = list(download_manager.download([wanted[index] for index in left]))
+            for index, path in zip(left, fetched):
+                paths[index] = path
+                if entries[index] is not None:
+                    self._compare_with_pin(path, entries[index])
+        return paths[0] if single else paths
+
+    def _compare_with_pin(self, path, entry: source_backup.BackupEntry) -> None:
+        """Warn when the file a publisher just served is not the one the backup holds."""
+        try:
+            problem = source_backup.pin_problem(path, entry)
+        except OSError:
+            # Nothing to compare: whatever is wrong with that path is extract()'s to report.
+            return
+        if problem is not None:
+            logger.warning(
+                f"The publisher now serves a file that is not the one the backup holds as «{entry.path}»: {problem}. "
+                "The import goes on with the publisher's file; an imagefolder built from it may differ from one built "
+                "from the backup."
+            )
+
     def download_targets(self) -> list[tuple[str, str]]:
         """What a real import of this source would have to obtain, as ``(kind, location)``.
 
@@ -1681,14 +2090,27 @@ class DatasetImporter:
         ``archive_mirrors`` come first, as ``("mirror", url)``, because the download tries
         them first. They are ALTERNATIVES to ``download_uris``, not extra files, and
         :meth:`probe_downloads` judges them that way.
+
+        With a backup in use, a URL whose file is pinned is listed ONCE, as
+        ``("backup", <its address in the backup>)``: the route the run takes. Its
+        publisher URL is not listed beside it, and neither are the mirrors. They are that
+        file's fallbacks (:meth:`backup_fallback_targets`), probed only when the backup
+        cannot serve it: listed as targets they would be probed, counted towards the disk
+        estimate and allowed to block a run that never asks them. A URL with no pinned
+        copy stays a ``url`` target. A copy already on disk is not looked for: the
+        pre-flight hashes no archive, as it has never consulted the download cache.
+
+        Sidecar targets are appended as the subclass declares them, whatever their kind:
+        only the subclass knows which route its ``ensure_sidecars`` takes.
         """
         if self.manual_download_local_file_names:
             return [("file", str(path)) for path in self.manual_download_paths()] + self.sidecar_targets()
-        return (
-            [("mirror", mirror.url) for mirror in self.archive_mirrors]
-            + [("url", uri) for uri in _as_uri_list(self.download_uris)]
-            + self.sidecar_targets()
-        )
+
+        archives = [self.target_for(uri) for uri in _as_uri_list(self.download_uris)]
+        mirrors = [("mirror", mirror.url) for mirror in self.archive_mirrors]
+        if self.raw_files_from == "backup_only" or any(kind == "backup" for kind, _ in archives):
+            mirrors = []
+        return mirrors + archives + self.sidecar_targets()
 
     def probe_downloads(self, *, timeout: int = 30, session=None) -> list[ProbeResult]:
         """Check every :meth:`download_targets` entry without downloading anything.
@@ -1702,6 +2124,10 @@ class DatasetImporter:
         since these hosts answer differently by User-Agent: whoi's drops python-requests',
         and Fairdata's answers it with a 403. The probe's value is that it mirrors the real
         run, and ``resolve_fairdata_download_url`` sends this identity too.
+
+        A ``backup`` target is asked about on the Hub (one metadata request, which also
+        confirms the checksum), and reported for what a run would then do, see
+        :meth:`_probe_with_backup`.
         """
         targets = self.download_targets()
         # Guaranteed here, not only in download_targets(): a subclass that overrides that
@@ -1722,28 +2148,150 @@ class DatasetImporter:
                 )
             ]
 
-        mirrors = {mirror.url: mirror for mirror in self.archive_mirrors}
-        results = []
+        if any(kind == "backup" for kind, _ in targets):
+            return self._probe_with_backup(targets, timeout=timeout, session=session)
+        return self._settle_alternatives(
+            [self._probe_target(kind, location, timeout=timeout, session=session) for kind, location in targets]
+        )
+
+    def _probe_target(self, kind: str, location: str, *, timeout: int, session) -> ProbeResult:
+        """Probe one target that is not a backup copy: a URL, a mirror, a Fairdata PID or a local file."""
+        if self.raw_files_from == "backup_only" and kind in ("url", "mirror", "fairdata"):
+            # Not probed: the run refuses this file whatever its publisher answers, and
+            # a pre-flight that called it reachable would be promising a run that stops.
+            return ProbeResult(
+                kind=kind,
+                location=location,
+                ok=False,
+                detail="not in the backup pins; raw_files_from=backup_only forbids taking it from the publisher",
+            )
+        if kind == "url":
+            return probe_url(location, timeout=timeout, session=session, user_agent=self.http_user_agent)
+        if kind == "mirror":
+            mirrors = {mirror.url: mirror for mirror in self.archive_mirrors}
+            return probe_archive_mirror(mirrors[location], timeout=timeout, session=session, user_agent=self.http_user_agent)
+        if kind == "fairdata":
+            return probe_fairdata_package(
+                location,
+                api_base=self.fairdata_api_base,
+                timeout=timeout,
+                session=session,
+                user_agent=self.http_user_agent,
+            )
+        return probe_local_file(location, kind=kind)
+
+    def _probe_with_backup(self, targets: list[tuple[str, str]], *, timeout: int, session) -> list[ProbeResult]:
+        """Probe ``targets`` when some of them are backup copies, reporting what a run would really do.
+
+        A backup copy the Hub confirms is one good line, with the pinned size. One it
+        does not confirm is reported by the KIND of failure, because the run reacts to
+        the two kinds differently:
+
+        * The repo as a whole is out of reach: no access to the gated repo (the normal
+          state of anyone outside the project), the Hub unreachable, offline mode. The
+          Hub is asked ONCE: no other backup copy is asked about, since the answer would
+          be the same. The result is one line for the backup, a warning and not a
+          failure, followed by the probes of what the run uses instead, i.e. every
+          backup target's fallbacks in the targets' order. A fallback that fails blocks
+          as it would without a backup. Under ``backup_only`` there is no fallback, and
+          every backup target is reported failed, with no further request.
+        * This one file is not what the pin says (absent at the revision, another size or
+          checksum). Its fallbacks are probed and follow its line. When they are fine,
+          the backup line turns into a warning; when they fail too, every failure stays
+          as it was. Under ``backup_only`` the line simply stays failed.
+
+        A file whose fallback no probe can stand for (:meth:`backup_fallback_targets`
+        gives ``[]``) is reported with the importer's :meth:`backup_fallback_note`, or
+        as failed when there is none.
+        """
+        entries = {} if self.backup is None else {self.backup.url(entry): entry for entry in self.backup.entries}
+        backup_only = self.raw_files_from == "backup_only"
+
+        verdicts, outage = {}, None
         for kind, location in targets:
-            if kind == "url":
-                results.append(probe_url(location, timeout=timeout, session=session, user_agent=self.http_user_agent))
-            elif kind == "mirror":
-                results.append(
-                    probe_archive_mirror(mirrors[location], timeout=timeout, session=session, user_agent=self.http_user_agent)
+            if kind != "backup" or location not in entries or location in verdicts:
+                continue
+            verdict = source_backup.probe_backup_file(
+                self.backup, entries[location], token=self.hf_token or None, timeout=timeout
+            )
+            if verdict.whole_backup:
+                outage = verdict
+                break
+            verdicts[location] = verdict
+
+        results: list[ProbeResult] = []
+        probed: dict[tuple[str, str], int] = {}
+        # (index of a backup line that failed, indices of the probes of its fallbacks):
+        # judged once the alternatives among them are settled.
+        pending: list[tuple[int, list[int]]] = []
+
+        def probe(batch) -> list[int]:
+            """Probe each target of ``batch`` once per report; the indices of their results."""
+            for target in batch:
+                if target not in probed:
+                    results.append(self._probe_target(*target, timeout=timeout, session=session))
+                    probed[target] = len(results) - 1
+            return [probed[target] for target in batch]
+
+        if outage is not None and not backup_only:
+            results.append(
+                ProbeResult(
+                    kind="backup",
+                    # The repo, not a file of it: the same line for every source of a
+                    # build, so a report can say it once.
+                    location=f"https://huggingface.co/datasets/{self.backup.repo_id}",
+                    ok=True,
+                    detail=outage.detail,
+                    warning=(
+                        f"unavailable - {outage.detail}; a real run takes this source's files from their publisher(s) instead"
+                    ),
                 )
-            elif kind == "fairdata":
+            )
+
+        for kind, location in targets:
+            if kind != "backup":
+                probe([(kind, location)])
+                continue
+            entry = entries.get(location)
+            if entry is None:
                 results.append(
-                    probe_fairdata_package(
-                        location,
-                        api_base=self.fairdata_api_base,
-                        timeout=timeout,
-                        session=session,
-                        user_agent=self.http_user_agent,
-                    )
+                    ProbeResult(kind="backup", location=location, ok=False, detail="no file of this source's backup pins")
                 )
+                continue
+            verdict = outage or verdicts[location]
+            if verdict.ok:
+                results.append(ProbeResult(kind="backup", location=location, ok=True, detail=verdict.detail, size=entry.size))
+                continue
+            failed = ProbeResult(kind="backup", location=location, ok=False, detail=verdict.detail)
+            if backup_only:
+                results.append(failed)
+                continue
+            fallbacks = self.backup_fallback_targets(entry)
+            note = None if fallbacks else self.backup_fallback_note(entry)
+            if outage is not None:
+                # The line for the backup as a whole stands for this file too, unless the
+                # run has no other way to obtain it.
+                if fallbacks:
+                    probe(fallbacks)
+                elif note is None:
+                    results.append(failed)
+            elif fallbacks:
+                results.append(failed)
+                pending.append((len(results) - 1, probe(fallbacks)))
+            elif note is None:
+                results.append(failed)
             else:
-                results.append(probe_local_file(location, kind=kind))
-        return self._settle_alternatives(results)
+                results.append(replace(failed, ok=True, warning=f"unavailable - {verdict.detail}; {note}"))
+
+        results = self._settle_alternatives(results)
+        for line, fallbacks in pending:
+            if all(results[index].ok for index in fallbacks):
+                results[line] = replace(
+                    results[line],
+                    ok=True,
+                    warning=f"unavailable - {results[line].detail}; a real run takes this file from its publisher instead",
+                )
+        return results
 
     def _settle_alternatives(self, results: list[ProbeResult]) -> list[ProbeResult]:
         """Judge ``archive_mirrors`` and ``download_uris`` as alternatives, as the download does.
@@ -2023,6 +2571,14 @@ class DatasetImporter:
         ``manual_download_local_file_names`` is set, those archives are used in place
         of fetching ``download_uris``. Sets ``self.download_manager`` and
         ``self.extracted_dirs`` as a side effect.
+
+        With a backup in use each URL's file comes from the backup where it is pinned,
+        and from that ``DownloadManager`` otherwise (:meth:`fetch_uris`). Whatever the
+        route, ``extract`` is handed ABSOLUTE paths spelled with ``os.path.abspath``:
+        ``datasets`` joins a relative path onto ``base_path`` (so ``data_dir=data/x``
+        would be looked for under ``data/x/.../data/x/...``), and it keys an extraction
+        on the archive's path with symlinks unresolved, so another spelling of the same
+        file extracts it a second time.
         """
         self.download_manager = DownloadManager(
             # str, not the Path: datasets joins this with anything it takes for a
@@ -2101,7 +2657,7 @@ class DatasetImporter:
                 )
 
             logger.info(f"Downloading files to {self.raw_dir}.")
-            downloaded_paths = self.download_manager.download(self._downloadable_uris())
+            downloaded_paths = self.fetch_uris(self._downloadable_uris(), self.download_manager)
 
         logger.info("Extracting file(s).")
         self.extracted_dirs = self.download_manager.extract(downloaded_paths)
@@ -2188,12 +2744,17 @@ class DatasetImporter:
                 logger.info(
                     f"Pushing «{self.human_readable_name}» to HuggingFace Hub as «{self.hf_org_name}/{self.hf_dataset_name}»."
                 )
+                # Cleaned here, at use, and not when the importer is built: a build sets the run's token on
+                # the importer after it was composed. Neither spelling is quoted by what a failure says.
+                given = self.hf_token
+                token = source_backup.clean_token(given)
+                tokens = (given, token)
                 last_error = None
                 for attempt in range(self.push_to_hub_retries):
                     try:
                         self.hf_dataset.push_to_hub(
                             self.hf_org_name + "/" + self.hf_dataset_name,
-                            token=self.hf_token,
+                            token=token,
                             private=self.hf_private,
                         )
                         last_error = None
@@ -2201,17 +2762,22 @@ class DatasetImporter:
                     except Exception as e:
                         last_error = e
                         logger.warning(
-                            f"Push to hub attempt {attempt + 1}/{self.push_to_hub_retries} failed, retrying. Cause: {e}."
+                            f"Push to hub attempt {attempt + 1}/{self.push_to_hub_retries} failed, retrying. "
+                            f"Cause: {source_backup.hub_error_text(e, tokens)}."
                         )
 
                 # Exhausting every retry used to fall through to update_dataset_metadata()
                 # and return normally, so a push that never succeeded reported success and
                 # the card was refreshed for a dataset that was never uploaded.
                 if last_error is not None:
-                    raise RuntimeError(
+                    failure = RuntimeError(
                         f"Failed to push «{self.hf_dataset_name}» to the HuggingFace Hub after "
-                        f"{self.push_to_hub_retries} attempts. Last error: {last_error}"
-                    ) from last_error
+                        f"{self.push_to_hub_retries} attempts. Last error: {source_backup.hub_error_text(last_error, tokens)}"
+                    )
+                    # Chained to the client's error only when that quotes no credential: a traceback prints both.
+                    if source_backup.quotes_a_credential(last_error, tokens):
+                        raise failure from None
+                    raise failure from last_error
 
                 self.update_dataset_metadata()
             else:
@@ -2386,7 +2952,7 @@ class DatasetImporter:
             data_files=data_files,
             name=self.hf_dataset_name,
             save_infos=True,
-            token=self.hf_token,
+            token=source_backup.clean_token(self.hf_token),
             num_proc=self.num_proc,
         )
 
@@ -2692,8 +3258,11 @@ class GlobalUVP5NetDatasetImporter(DatasetImporter):
         ``_download_and_extract``, so it is downloaded even by a ``refresh=rebuild`` that
         reuses the raw archive — and an import stops just as dead without it. A
         pre-flight that only looked at ``download_uris`` would miss it.
+
+        Listed by the route the run takes for it (:meth:`target_for`): its backup copy
+        when one is pinned and a backup is in use, the URL otherwise.
         """
-        return [*super().download_targets(), ("url", self.OBJECTS_URL)]
+        return [*super().download_targets(), self.target_for(self.OBJECTS_URL)]
 
     def _prepare_imagefolder(self):
         aux_dir = self.data_dir / "global_uvp5_aux"
@@ -2722,7 +3291,11 @@ class GlobalUVP5NetDatasetImporter(DatasetImporter):
         )
 
         logger.info("Downloading objects metadata.")
-        zip_path = dm.download(self.OBJECTS_URL)
+        # Through fetch_uris like the main archive, with this directory as the download
+        # cache to look in and a backup directory beside it: aux_dir is not under raw_dir
+        # precisely so that the metadata outlives cleanup(), and its backup copy has to
+        # outlive it for the same reason.
+        zip_path = self.fetch_uris(self.OBJECTS_URL, dm, cache_dir=aux_dir, backup_dir=aux_dir / "backup")
 
         # --- Mapping ---
         mapping = {}
@@ -2827,12 +3400,15 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     for real.
 
     **So the generator is the last resort, not the first.** The data has not changed
-    since 2015, so a copy of it is kept on the Hugging Face Hub and pinned in the config's
-    ``archive_mirrors`` (KI-30): a 91 MB archive of the labeled tree, at a commit-pinned
-    URL, checked against its sha256 and size. The import tries that first, and falls
-    back to the generator only when no mirror serves the pinned bytes.
+    since 2015, so a stored copy of the archive is as good as a fresh one, and the import
+    looks for one before it asks NCEI. With a backup in use (``raw_files_from``) that is
+    first the backup's pinned copy of an archive the generator once built. Then come the
+    config's ``archive_mirrors`` (KI-30): copies kept at a public address, each at a URL
+    that cannot move and checked against its sha256 and size. The generator is asked only
+    when none of them serves its pinned bytes, and under ``backup_only`` the backup is
+    the only route.
 
-    When both fail there is NOAA's static FTP copy of the same accession, which
+    When every route fails there is NOAA's static FTP copy of the same accession, which
     ``manual_download_url`` points a human at. It carries no tarball, only the extracted
     tree, so ``scripts/mirror_planktonset1.py`` fetches it (~4.3 h at 4 workers) and
     packages it, and the result goes in ``manual_download_local_file_names``.
@@ -2853,7 +3429,7 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
     EXPECTED_FILES: ClassVar[int] = 60_736
     EXPECTED_BYTES: ClassVar[int] = 108_723_866
     # class_tree_digest() of that tree: every image's bytes AND class, whatever the route.
-    # None skips the check; set from the copy pinned in archive_mirrors.
+    # None skips the check; scripts/mirror_planktonset1.py prints the value of the tree it packaged.
     EXPECTED_TREE_SHA256: ClassVar[Optional[str]] = None
 
     # Matched as a PREFIX, and searched for rather than walked to. The path used to be
@@ -2869,34 +3445,129 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
 
         A hand-downloaded archive (``manual_download_local_file_names``) shadows both, as
         everywhere else.
+
+        With a backup in use its pinned copy comes before both: backup, mirrors, NCEI.
+        That copy IS an archive the generator once built, so it is extracted and held to
+        the same class-tree gate as a fresh NCEI download. Two steps the other sources
+        take do not apply here: no earlier NCEI download is looked for on disk, and what
+        NCEI serves is not compared with the pin. The generator builds its archive on
+        request, so no two downloads are the same bytes.
         """
-        if not self.manual_download_local_file_names:
-            archive, mirror_failures = self._fetch_from_mirrors()
+        if self.manual_download_local_file_names:
+            return super()._download_and_extract()
 
-            if archive is None and self.download_uris:
-                try:
-                    archive = self._fetch_archive_verified(
-                        self._downloadable_uris() if isinstance(self.download_uris, str) else self.download_uris[0],
-                        self.raw_dir / "0127422.2.3.tar.gz",
-                    )
-                except RuntimeError as e:
-                    if not mirror_failures:
-                        raise
-                    tried = "\n".join(f"  - {failure}" for failure in mirror_failures)
-                    raise RuntimeError(f"{e}\nThe pinned mirror(s) were tried first and failed too:\n{tried}") from e
+        upstream = None
+        if self.download_uris:
+            upstream = self._downloadable_uris() if isinstance(self.download_uris, str) else self.download_uris[0]
 
-            if archive is None and mirror_failures:
+        backup_failure = None
+        if self.backup is not None:
+            entry = self.backup_entry_for(upstream) if upstream else None
+            if entry is not None:
+                backup_failure = self._extract_backup_copy(entry)
+                if backup_failure is None:
+                    return None
+            elif self.raw_files_from == "backup_only":
                 raise RuntimeError(
-                    "Every pinned mirror failed and download_uris is empty:\n"
-                    + "\n".join(f"  - {failure}" for failure in mirror_failures)
+                    f"«{self.backup.source}»: the archive is not in the backup pins ({self.backup.description}), and "
+                    "raw_files_from=backup_only forbids taking it from a mirror or from NCEI. Set "
+                    "raw_files_from=backup to download what the backup does not hold, or raw_files_from=origin to "
+                    "skip the backup."
                 )
+            else:
+                self._say_not_pinned("the archive", "a mirror or NCEI")
 
-            if archive is not None:
-                # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
-                # structure it is given, and _prepare_imagefolder does Path(self.extracted_dirs).
-                self.manual_download_local_file_names = str(archive)
+        archive, mirror_failures = self._fetch_from_mirrors()
+
+        if archive is None and upstream:
+            try:
+                archive = self._fetch_archive_verified(upstream, self.raw_dir / "0127422.2.3.tar.gz")
+            except RuntimeError as e:
+                if not mirror_failures and backup_failure is None:
+                    raise
+                message = str(e)
+                if mirror_failures:
+                    tried = "\n".join(f"  - {failure}" for failure in mirror_failures)
+                    message += f"\nThe pinned mirror(s) were tried first and failed too:\n{tried}"
+                if backup_failure is not None:
+                    message += (
+                        f"\nThe backup ({self.backup.description}) was tried before any of them and could not serve "
+                        f"the archive: {backup_failure}"
+                    )
+                raise RuntimeError(message) from e
+
+        if archive is None and mirror_failures:
+            raise RuntimeError(
+                "Every pinned mirror failed and download_uris is empty:\n"
+                + "\n".join(f"  - {failure}" for failure in mirror_failures)
+            )
+
+        if archive is not None:
+            # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
+            # structure it is given, and _prepare_imagefolder does Path(self.extracted_dirs).
+            # And an absolute one: extract() joins a relative path onto raw_dir, where a
+            # relative data_dir would be counted twice.
+            self.manual_download_local_file_names = os.path.abspath(archive)
 
         return super()._download_and_extract()
+
+    def _extract_backup_copy(self, entry: source_backup.BackupEntry) -> Optional[str]:
+        """Fetch, extract and check the backup's copy of the archive; None when it is good, else why not.
+
+        On None the extraction is in place (``extracted_dirs``) and passed the class-tree
+        gate. The gate runs here as well as in :meth:`_prepare_imagefolder` because of
+        what a rejection means for THIS copy. The advice the gate gives, to remove the
+        archive so that it is fetched again, cannot help: a pinned archive comes back
+        byte for byte. What can be wrong without the archive being wrong is the
+        EXTRACTION: ``datasets`` reuses any non-empty one it finds, and a run killed
+        while extracting leaves a short one. So a rejected extraction is removed and the
+        archive extracted once more, and only a tree that is wrong when freshly
+        extracted counts as a copy the backup could not serve: the mirrors and NCEI
+        follow, or under ``backup_only`` the import stops and says so.
+        """
+        path, error = self._try_backup(entry)
+        if path is None:
+            return error.reason
+
+        problem = None
+        for fresh in (False, True):
+            self.manual_download_local_file_names = str(path)
+            super()._download_and_extract()
+            try:
+                segments_root = self._segments_root()
+                problem = self._class_tree_problem(segments_root)[0]
+                problem = None if problem is None else f"the class tree at {segments_root} {problem}"
+            except RuntimeError as e:
+                # No class folder anywhere in the extraction: as wrong as a short tree.
+                problem = str(e)
+            if problem is None:
+                return None
+
+            discarded = self._discard_extraction()
+            self.manual_download_local_file_names = None
+            self.extracted_dirs = None
+            if fresh or discarded is None:
+                break
+            logger.warning(
+                f"The extraction of the backup copy «{entry.path}» at {discarded} is not the accession's class tree "
+                f"({problem}). An interrupted run leaves such an extraction behind, so it was removed and the archive "
+                "is extracted again."
+            )
+
+        reason = f"its pinned copy «{entry.path}» does not hold the accession's class tree: {problem}"
+        if self.raw_files_from == "backup_only":
+            raise RuntimeError(
+                f"«{self.human_readable_name or self.hf_dataset_name}»: the backup {self.backup.description} cannot "
+                f"serve this source, {reason}. Nothing was copied. Removing the copy would not help: it matches its "
+                "pin and would be fetched again byte for byte. raw_files_from=origin imports the archive from NCEI "
+                "instead (raw_files_from=backup tries the mirrors and NCEI after the backup); the pin itself needs "
+                "looking at."
+            )
+        logger.warning(
+            f"The backup {self.backup.description} cannot serve this source, {reason}. The extraction was discarded; "
+            "trying the pinned mirror(s) and NCEI instead."
+        )
+        return reason
 
     def _segments_root(self) -> Path:
         """Locate the labeled class tree inside the extraction, wherever it sits."""
@@ -2914,6 +3585,31 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
             f"Note the accession also ships an unlabeled test/ tree and a train/ duplicate."
         )
         return find_class_root(root)
+
+    def _class_tree_problem(self, segments_root: Path) -> tuple[Optional[str], tuple[int, int, int]]:
+        """How the class tree at ``segments_root`` differs from the accession's, and what was counted.
+
+        ``(problem, (classes, files, bytes))``, the problem None for the accession's own
+        tree. Apart from :meth:`_verify_class_tree`, which turns a problem into the
+        error, so that a caller with another remedy to offer can word its own.
+        """
+        files = class_tree_files(segments_root)
+        classes = {relative.split("/", 1)[0] for relative, _ in files}
+        found = (len(classes), len(files), sum(path.stat().st_size for _, path in files))
+        expected = (self.EXPECTED_CLASSES, self.EXPECTED_FILES, self.EXPECTED_BYTES)
+
+        problem = None
+        if found != expected:
+            problem = (
+                f"holds {found[0]} classes / {found[1]} files / {found[2]} bytes, but accession 0127422 v2.3 has "
+                f"{expected[0]} / {expected[1]} / {expected[2]}"
+            )
+        elif self.EXPECTED_TREE_SHA256 and (digest := class_tree_digest(files)) != self.EXPECTED_TREE_SHA256:
+            problem = (
+                f"has the right counts but tree digest {digest}, not {self.EXPECTED_TREE_SHA256}: some image's "
+                f"bytes or class differ from the published tree"
+            )
+        return problem, found
 
     def _verify_class_tree(self, segments_root: Path) -> None:
         """Refuse a class tree that is not the accession's, before anything is copied.
@@ -2934,22 +3630,7 @@ class PlanktonSet1DatasetImporter(DatasetImporter):
         Raises:
             RuntimeError: Naming what was found, what was expected, and the archive.
         """
-        files = class_tree_files(segments_root)
-        classes = {relative.split("/", 1)[0] for relative, _ in files}
-        found = (len(classes), len(files), sum(path.stat().st_size for _, path in files))
-        expected = (self.EXPECTED_CLASSES, self.EXPECTED_FILES, self.EXPECTED_BYTES)
-
-        problem = None
-        if found != expected:
-            problem = (
-                f"holds {found[0]} classes / {found[1]} files / {found[2]} bytes, but accession 0127422 v2.3 has "
-                f"{expected[0]} / {expected[1]} / {expected[2]}"
-            )
-        elif self.EXPECTED_TREE_SHA256 and (digest := class_tree_digest(files)) != self.EXPECTED_TREE_SHA256:
-            problem = (
-                f"has the right counts but tree digest {digest}, not {self.EXPECTED_TREE_SHA256}: some image's "
-                f"bytes or class differ from the published tree"
-            )
+        problem, found = self._class_tree_problem(segments_root)
 
         if problem:
             discarded = self._discard_extraction()
@@ -3032,17 +3713,67 @@ class FairdataPackagedDatasetImporter(DatasetImporter):
     which was the sole Fairdata source until DAPlankton joined it — the alternative
     was copying the single-use-token download below, whose whole reason for existing
     is a failure mode that is invisible until it happens.
+
+    With a backup in use the package comes from there instead, the Etsin flow being what
+    the import falls back to; see :meth:`_download_and_extract`.
     """
+
+    # The route by which pz_backup_sources files a Fairdata package in the pins.
+    BACKUP_ROUTE: ClassVar[str] = "fairdata"
 
     def download_targets(self) -> list[tuple[str, str]]:
         """Fairdata packages this dataset on demand, unless a manual copy shadows it.
 
         The precedence is the one ``_download_and_extract`` applies below — manual file,
         then PID, then ``download_uris`` (empty in the shipped config).
+
+        With a backup in use the PID's target is the pinned package, since that is what
+        the run takes; the PID itself is then that package's fallback
+        (:meth:`backup_fallback_targets`), probed only when the backup cannot serve it.
         """
         if self.fairdata_pid and not self.manual_download_local_file_names:
-            return [("fairdata", self.fairdata_pid)]
+            package = self._pinned_package()
+            return [("fairdata", self.fairdata_pid)] if package is None else [self.backup_target(package)]
         return super().download_targets()
+
+    def backup_fallback_targets(self, entry: source_backup.BackupEntry) -> list[tuple[str, str]]:
+        """The package's fallback is the Etsin flow, which the pre-flight probes by PID."""
+        if entry.route == self.BACKUP_ROUTE and self.fairdata_pid:
+            return [("fairdata", self.fairdata_pid)]
+        return super().backup_fallback_targets(entry)
+
+    def _pinned_package(self) -> Optional[source_backup.BackupEntry]:
+        """The backup's copy of the package Fairdata builds for ``fairdata_pid``, or None.
+
+        None when no backup is in use and when the pins hold no such file. Found by its
+        route AND its name (``<pid>.zip``, the name the package has under ``raw_dir``):
+        the copy of another PID's package is no stand-in for this one's.
+        """
+        if self.backup is None or not self.fairdata_pid:
+            return None
+        wanted = f"{self.fairdata_pid}.zip"
+        return next((entry for entry in self.backup.for_route(self.BACKUP_ROUTE) if entry.name == wanted), None)
+
+    def _package_on_disk(self, package: source_backup.BackupEntry) -> Optional[str]:
+        """The package an earlier run left at ``raw_dir/<pid>.zip``, when it IS the pinned file.
+
+        What :meth:`_publisher_copy_on_disk` is to a ``download_uris`` file: Fairdata
+        served it before the backup was the default, or while the backup was out of
+        reach. Matching the pin makes it the file the backup holds, so it is used
+        without any request and whatever ``force_download`` says, and the archive in it
+        is not extracted a second time. One that does not match is left where it is: it
+        is what Fairdata served, and the Etsin flow decides about it should the backup
+        fail as well.
+        """
+        target = self.raw_dir / f"{self.fairdata_pid}.zip"
+        if not target.is_file() or source_backup.pin_problem(target, package) is not None:
+            return None
+        self._explain_refresh()
+        logger.info(
+            f"The Fairdata package that was downloaded from its publisher to {target} matches the backup pin of "
+            f"«{package.path}»: using it."
+        )
+        return os.path.abspath(target)
 
     def _fetch_single_use(self, url: str) -> Path:
         """Download an authorized Fairdata URL exactly once, into ``raw_dir``.
@@ -3109,25 +3840,52 @@ class FairdataPackagedDatasetImporter(DatasetImporter):
         return target
 
     def _download_and_extract(self):
-        """Resolve the archive through the Fairdata API when a PID is configured."""
+        """Obtain the package when a PID is configured, then extract it as a hand-downloaded archive.
+
+        With a backup in use the package is the pinned one: the copy already at
+        ``raw_dir/<pid>.zip`` when it is that file, else the backup's, which stays in
+        :attr:`backup_dir`. Nothing taken from the backup is ever written to
+        ``raw_dir/<pid>.zip``, the path ``pz_backup_sources`` reads as what Fairdata
+        served. Only when the backup cannot serve it does the Etsin flow run, exactly as
+        it does without a backup. What that flow downloads is not compared with the pin:
+        Fairdata builds a package on request, so two of them need not be the same bytes.
+        """
         if self.fairdata_pid and not self.manual_download_local_file_names:
-            resolved = resolve_fairdata_download_url(
-                self.fairdata_pid,
-                api_base=self.fairdata_api_base,
-                timeout=self.http_timeout,
-                poll_attempts=self.fairdata_poll_attempts,
-                poll_interval=self.fairdata_poll_interval,
-                source_url=self.source_url,
-                user_agent=self.http_user_agent,
-            )
-            logger.info(f"Fairdata resolved «{self.fairdata_pid}» to a download URL.")
-            # NOT assigned to download_uris: that hands the single-use URL to
-            # DownloadManager, which requests it twice. See _fetch_single_use.
-            #
+            package = self._pinned_package()
+            archive = None
+            if package is not None:
+                archive = self._package_on_disk(package) or self.fetch_from_backup(package)
+            elif self.raw_files_from == "backup_only":
+                raise RuntimeError(
+                    f"«{self.backup.source}»: the Fairdata package {self.fairdata_pid}.zip is not in the backup pins "
+                    f"({self.backup.description}), and raw_files_from=backup_only forbids taking it from Fairdata. Set "
+                    "raw_files_from=backup to download what the backup does not hold, or raw_files_from=origin to "
+                    "skip the backup."
+                )
+            elif self.backup is not None:
+                self._say_not_pinned(f"the Fairdata package {self.fairdata_pid}.zip", "Fairdata")
+
+            if archive is None:
+                resolved = resolve_fairdata_download_url(
+                    self.fairdata_pid,
+                    api_base=self.fairdata_api_base,
+                    timeout=self.http_timeout,
+                    poll_attempts=self.fairdata_poll_attempts,
+                    poll_interval=self.fairdata_poll_interval,
+                    source_url=self.source_url,
+                    user_agent=self.http_user_agent,
+                )
+                logger.info(f"Fairdata resolved «{self.fairdata_pid}» to a download URL.")
+                # NOT assigned to download_uris: that hands the single-use URL to
+                # DownloadManager, which requests it twice. See _fetch_single_use.
+                archive = self._fetch_single_use(resolved)
+
             # A bare string, NOT a one-element list: DownloadManager.extract mirrors the
             # structure it is given, so a list makes extracted_dirs a list, and every
             # _prepare_imagefolder starts with Path(self.extracted_dirs).
-            self.manual_download_local_file_names = str(self._fetch_single_use(resolved))
+            # And an absolute one: extract() joins a relative path onto raw_dir, where a
+            # relative data_dir would be counted twice.
+            self.manual_download_local_file_names = os.path.abspath(archive)
 
         return super()._download_and_extract()
 

@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.tara_pacific_importer.TaraPacificDeckNetDatasetImporter
 hf_dataset_name: tara-pacific-decknet
+backup_source: tara_pacific_decknet
 push_to_hub: false
 check_image_file_integrity: true
 

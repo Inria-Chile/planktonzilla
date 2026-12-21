@@ -109,7 +109,35 @@ base_repo_id: ${repo_id}
 #                 so without the removal a "refresh" can only ADD files, never drop
 #                 ones deleted upstream. Only the class-namespaced
 #                 <data_dir>/<classname>_imagefolder is removed.
+#                 A file taken from the Hub backup is NOT fetched again: the copy on
+#                 disk is checked against its pinned sha256 before every reuse, so it
+#                 is the file a new download would give. To import a source from its
+#                 publisher again, add raw_files_from=origin.
 refresh: reuse
+
+# WHERE THE RAW FILES OF THOSE SOURCES COME FROM: `raw_files_from`. Not repeated here: it
+# is declared in generate_planktonzilla.yaml (null) and inherited, so set it on the
+# command line.
+#   null        -> each source's own setting, `backup` unless its config says otherwise
+#                  (configs/dataset_import/default.yaml)
+#   backup      -> the pinned copy in the Hub backup of the sources; a file the backup
+#                  cannot serve is downloaded from its publisher, with a warning
+#   backup_only -> the backup copy or an error: no importer sends a request to a publisher
+#   origin      -> the publisher only, as if the backup did not exist
+# Whatever the value, the `ecotaxa` and `whoi` redefiners still ask EcoTaxa and WHOI for
+# metadata after the import: the key governs the raw files only.
+# A value applies to EVERY source of the run and wins over an `extra_overrides` entry
+# of the registry and over `import_overrides` below. A value that is none of these is
+# refused before anything is built.
+#
+# The backup repo is gated. Reading it takes an account that was granted access, and its
+# token: HF_TOKEN or the login `hf auth login` saved. (`hf_token=` sets it for one run,
+# for the account that reads the backup AND pushes, but Hydra saves the command line of a
+# run in its output directory, token included: prefer HF_TOKEN.) Without access `backup`
+# still builds: it says so and downloads from the publishers.
+#
+#   pz_planktonzilla raw_files_from=origin       # build from the publishers only
+#   pz_planktonzilla raw_files_from=backup_only  # no raw file is asked of a publisher
 
 # WHETHER THE CARRIED-OVER BASE ROWS GET THEIR TAXONOMY RE-READ FROM THE CSV.
 # Freshly rebuilt rows always carry the current CSV, so this only affects base rows.
@@ -157,10 +185,13 @@ dry_run: false
 #             is missing, or all of them under refresh=redownload — plus the Hub
 #             endpoints it would use (`base=hub`, the push target, an existing version
 #             tag). One HEAD per URL, falling back to a one-byte ranged GET for the
-#             servers that refuse HEAD; nothing is downloaded.
-#   all    -> also probe the sources whose imagefolder already exists, i.e. answer "is
-#             every source in the registry still downloadable?" rather than "can this
-#             run proceed?".
+#             servers that refuse HEAD; nothing is downloaded. A file the run would
+#             take from the Hub backup is asked about THERE (one metadata request, which
+#             also confirms its checksum), and the source's line says so.
+#   all    -> also probe the sources whose imagefolder already exists, i.e. answer
+#             "could every source of the registry be fetched today?" rather than "can
+#             this run proceed?". Fetched from where a run takes it, which by default
+#             is the backup: see below for asking the publishers themselves.
 #
 # Sidecar inputs a source needs on EVERY run outside its archive (FREPJ's three md5-pinned
 # geodata tables) are probed with the same targets, and a source whose sidecars are
@@ -177,7 +208,15 @@ dry_run: false
 # whose imagefolder is already on disk is reported loudly and does not block a build that
 # was going to succeed without it.
 #
-#   pz_planktonzilla dry_run=true check_downloads=all      # audit every source
+# The probes follow the route the run would take (`raw_files_from` above), so by default
+# `all` audits the BACKUP for every file it holds, not the publishers. When the backup as
+# a whole cannot be used (no access to the gated repo, the Hub unreachable) the report
+# says so once, and each source is probed where the run would then go: its publisher.
+# Whether every source is still downloadable from where it is PUBLISHED is asked on the
+# publisher route:
+#
+#   pz_planktonzilla dry_run=true check_downloads=all raw_files_from=origin  # audit the publishers
+#   pz_planktonzilla dry_run=true check_downloads=all      # audit what a build would fetch
 #   pz_planktonzilla sources=[whoi] check_downloads=needed # gate the real build
 check_downloads: none
 

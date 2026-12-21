@@ -110,6 +110,10 @@ dev = [
     # lazily and only when a workbook is given, so it is not a runtime dependency; CI needs it for
     # the tests that read an .xlsx, which would otherwise be skipped.
     "openpyxl>=3.1",
+    # The HTTP client huggingface_hub speaks, which this project's own code never imports. The
+    # tests do: tests/conftest.py stands in its way (no_real_http), so that no request of the
+    # Hub's client leaves a test unless the test pointed it at this machine.
+    "httpx2",
 ]
 
 [build-system]

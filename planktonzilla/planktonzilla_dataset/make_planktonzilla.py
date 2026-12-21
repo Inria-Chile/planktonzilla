@@ -31,6 +31,15 @@ blocking is raised as a single summarised error, so the command doubles as a CI 
 ``check_downloads`` is independent of ``dry_run``: set on a real run, it refuses to start
 rather than failing four sources in. See :func:`run_preflight`.
 
+By default each source takes its raw files from the pinned copy in the Hub backup of the
+sources and falls back to its publisher for what the backup cannot serve; the top-level
+``raw_files_from`` forces one route for every source of the run (``backup``,
+``backup_only`` or ``origin``). The pre-flight probes what the run would really fetch, so
+a file held by the backup is checked there. Asking whether every source is still
+downloadable from where it is PUBLISHED therefore takes the publisher route::
+
+    pz_planktonzilla dry_run=true check_downloads=all raw_files_from=origin
+
 INVARIANT: the output holds exactly one contribution per source — freshly built for
 the sources in ``sources``, carried over from ``base`` for every other one —
 concatenated in the ``datasets`` declaration order. Reassembling in registry order
@@ -44,12 +53,18 @@ Prerequisites:
     (Dataset, Raw_Labels).
   - Network access for ``base=hub``, and for any source whose imagefolder must be
     downloaded. ``base=null`` with existing imagefolders is fully offline.
+  - To read the backup, which is a gated repo: an account that was granted access, and
+    its token: ``HF_TOKEN``, or the login ``hf auth login`` saved. ``hf_token=`` gives it
+    for one run, but Hydra saves the command line of a run in its output directory, token
+    included: prefer ``HF_TOKEN`` or the saved login. Without access the default route
+    downloads from the publishers, with a warning.
 """
 
 import concurrent.futures
 import csv
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +82,7 @@ from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, Revi
 from humanize import naturalsize
 from omegaconf import DictConfig
 
+from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     LOOKUP_COLS,
@@ -75,7 +91,10 @@ from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     build_overrides,
     build_taxonomy_lookup,
     clean_corrupt_examples_optimized,
+    hand_over_run_token,
     import_and_redefine_source,
+    refuse_importer_node_on_the_run,
+    refuse_route_beside_importer,
 )
 from planktonzilla.planktonzilla_dataset.update_planktonzilla import (
     add_license_columns,
@@ -183,7 +202,10 @@ def load_base(location) -> Dataset:
 
     if kind == "hub":
         logger.info(f"Loading base dataset from the HuggingFace Hub: {target}.")
-        return load_dataset(target, split="train")
+        # Read with the client's own token, not the run's. An error that quotes a credential all the same
+        # (the client's, or whatever looks like one) is replaced, so that no traceback of the run prints it.
+        with source_backup.credentials_kept_out(f"Loading the base «{target}» from the Hub"):
+            return load_dataset(target, split="train")
 
     logger.info(f"Loading base dataset from disk: {target}.")
     ds = load_from_disk(str(target))
@@ -393,31 +415,51 @@ def tag_hub_release(repo_id: str, version: str, *, token, message=None, overwrit
     Runs only after a successful push, so the tag always points at data that exists.
     ``revision`` names the branch to tag — pass the same value as ``push_revision`` so a
     schema-change run tags the branch it actually wrote, not the repo default.
+
+    ``token`` is taken as the run read it, and cleaned here before it is sent
+    (:func:`~planktonzilla.dataset_import.source_backup.clean_token`): both spellings are
+    then known, and neither is quoted by what a failure says.
     """
+    given, token = token, source_backup.clean_token(token)
+    tokens = (given, token)
     api = HfApi(token=token)
     tag_message = message or f"planktonzilla dataset version {version}"
 
     if overwrite:
-        try:
-            api.delete_tag(repo_id, tag=version, repo_type="dataset")
-            logger.warning(f"Deleted the existing Hub tag «{version}» before re-tagging (version_overwrite=true).")
-        except RevisionNotFoundError:
-            # No such tag yet, which is the normal case for a first release — there is
-            # nothing to move aside, so fall through to create_tag below. Only this one
-            # exception means "absent"; anything else is a real failure and propagates.
-            logger.info(f"No existing Hub tag «{version}» to replace; creating it.")
+        # The handler sits inside the guard, so that "no such tag" is recognised first, whatever its words say.
+        # They can look like a credential with no token in them: the 404 quotes the address, and a repo named
+        # like a Hub token would have the guard replace the one error that means "absent", failing the run
+        # right after its push. Any other error of the delete is judged by the guard.
+        with source_backup.credentials_kept_out(f"Deleting the Hub tag «{version}» of «{repo_id}»", tokens):
+            try:
+                api.delete_tag(repo_id, tag=version, repo_type="dataset")
+                logger.warning(f"Deleted the existing Hub tag «{version}» before re-tagging (version_overwrite=true).")
+            except RevisionNotFoundError:
+                # No such tag yet, which is the normal case for a first release — there is
+                # nothing to move aside, so fall through to create_tag below. Only this one
+                # exception means "absent"; anything else is a real failure and propagates.
+                logger.info(f"No existing Hub tag «{version}» to replace; creating it.")
 
+    failure = original = None
     try:
         api.create_tag(repo_id, tag=version, tag_message=tag_message, repo_type="dataset", revision=revision)
     except Exception as e:
         # Broad on purpose: the push already happened, so whatever went wrong here the
         # user needs to be told the data IS uploaded but is not tagged — otherwise they
         # would reasonably assume the whole run failed and repeat it.
-        raise RuntimeError(
-            f"The dataset was pushed to «{repo_id}», but tagging it {version!r} failed: {e}. "
+        original = e
+        failure = RuntimeError(
+            f"The dataset was pushed to «{repo_id}», but tagging it {version!r} failed: "
+            f"{source_backup.hub_error_text(e, tokens)}. "
             f"The upload itself succeeded — do not re-run the build. The tag may already exist; "
             f"pick a new version, or set version_overwrite=true to move it."
-        ) from e
+        )
+    if failure is not None:
+        # Raised outside the handler, and chained to the client's error only when that quotes no credential:
+        # a traceback prints the whole chain.
+        if source_backup.quotes_a_credential(original, tokens):
+            raise failure from None
+        raise failure from original
 
     logger.info(f"Tagged «{repo_id}» as «{version}» on the HuggingFace Hub.")
 
@@ -469,6 +511,9 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
     logger.info(f"Base          : {base_desc}")
     logger.info(f"Rebuilding    : {len(names)}/{len(registry)} sources" + (f" ({', '.join(names)})" if names else ""))
     logger.info(f"Refresh depth : {cfg.refresh}")
+    # Only when the run forces it: left null, each source follows its own config.
+    if cfg.get("raw_files_from"):
+        logger.info(f"Raw files from: {cfg.get('raw_files_from')} (for every source of this run)")
     logger.info(f"Dropping      : {', '.join(sorted(dropped)) if dropped else '(nothing)'}")
     logger.info(f"Taxonomy sync : {'carried-over rows, unmatched=' + cfg.sync_unmatched if cfg.sync_taxonomy else 'off'}")
     logger.info(f"Corrupt scan  : {cfg.clean}")
@@ -485,7 +530,8 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
 #
 #   local    the taxonomy CSV, a ``base`` on disk, the output and data directories,
 #            every hand-downloaded archive, each source's imagefolder — free
-#   remote   one HEAD (or ranged GET) per file a real run would fetch, the Fairdata
+#   remote   one HEAD (or ranged GET) per file a real run would fetch from its publisher,
+#            one metadata request per file it would take from the Hub backup, the Fairdata
 #            packaging API, the Hub base, the push target and the version tag — gated
 #            on ``check_downloads``, since this is the only part that uses the network
 #
@@ -624,7 +670,13 @@ def check_base_on_hub(repo_id, *, token, timeout, api=None) -> list:
     "missing OR invisible to this token" and is worded that way. ``GatedRepoError`` —
     which SUBCLASSES it in huggingface_hub 1.x, hence the order of the handlers — is the
     one case where the repo is known to exist and only access is missing.
+
+    ``token`` is cleaned before it is sent, as the client cleans one it finds itself
+    (:func:`~planktonzilla.dataset_import.source_backup.clean_token`), and what a failure
+    says quotes neither spelling of it.
     """
+    given, token = token, source_backup.clean_token(token)
+    tokens = (given, token)
     api = api or HfApi(token=token)
 
     try:
@@ -637,7 +689,7 @@ def check_base_on_hub(repo_id, *, token, timeout, api=None) -> list:
         # Broad on purpose: huggingface_hub 1.x speaks httpx, whose transport errors are
         # neither requests exceptions nor OSError, so nothing narrower catches "the
         # network is down". A pre-flight has to report that, not crash on it.
-        return [Check("base-hub", False, f"«{repo_id}» could not be read: {type(e).__name__}: {e}")]
+        return [Check("base-hub", False, f"«{repo_id}» could not be read: {source_backup.hub_error_text(e, tokens)}")]
 
     detail = f"«{repo_id}» readable"
     if info.sha:
@@ -661,9 +713,14 @@ def check_push_target(cfg, version, *, api=None) -> list:
     in huggingface_hub 1.x, and a parameter that silently bounds nothing would read as a
     guarantee this cannot make. (``dataset_info`` does accept one — see
     :func:`check_base_on_hub`, which passes ``check_timeout``.)
+
+    The run's ``hf_token`` is cleaned before it is sent, and a token of blanks only is no
+    token, as for the push itself.
     """
     repo_id = str(cfg.repo_id)
-    token = cfg.get("hf_token", None)
+    given = cfg.get("hf_token", None)
+    token = source_backup.clean_token(given)
+    tokens = (given, token)
     api = api or HfApi(token=token)
 
     if not token and not get_token():
@@ -687,7 +744,7 @@ def check_push_target(cfg, version, *, api=None) -> list:
         )
         checks.append(Check("push-target", False, absent, blocking=False))
     except Exception as e:
-        unconfirmed = f"write access to «{repo_id}» could not be confirmed: {type(e).__name__}: {e}"
+        unconfirmed = f"write access to «{repo_id}» could not be confirmed: {source_backup.hub_error_text(e, tokens)}"
         checks.append(Check("push-target", False, unconfirmed))
 
     push_revision = cfg.get("push_revision", None)
@@ -697,7 +754,7 @@ def check_push_target(cfg, version, *, api=None) -> list:
     try:
         refs = api.list_repo_refs(repo_id, repo_type="dataset")
     except Exception as e:
-        unlisted = f"the refs of «{repo_id}» could not be listed: {type(e).__name__}: {e}"
+        unlisted = f"the refs of «{repo_id}» could not be listed: {source_backup.hub_error_text(e, tokens)}"
         checks.append(Check("hub-refs", False, unlisted, blocking=False))
         return checks
 
@@ -769,19 +826,42 @@ def instantiate_selected(selected, cfg) -> list:
     ``extra_overrides`` (a hand-downloaded archive, say), the ``refresh`` flags and
     ``import_overrides`` all change what a source would fetch, and none of them is
     visible in ``configs/dataset_import/*.yaml``.
+
+    Two run-level settings reach the importers here and nowhere else, because this is
+    where every importer of a run is built (``import_and_redefine_source`` is handed the
+    result and composes nothing):
+
+    * ``raw_files_from``, when set, goes LAST in each block. Hydra keeps the last of two
+      overrides of one key, so the run's choice beats a registry entry's
+      ``extra_overrides`` and the user's ``import_overrides`` alike.
+    * ``hf_token``, when set, is given to each importer as an ATTRIBUTE, so that the
+      account that pushes is also the one that reads the gated backup, whatever
+      ``HF_TOKEN`` holds. Never as an override: the blocks are logged. A source whose
+      overrides name a token of their own keeps it. The rule is ``hand_over_run_token``,
+      which the deprecated command applies to the importers it builds.
     """
+    import_overrides = list(cfg.import_overrides)
+    raw_files_from = cfg.get("raw_files_from")
+    if raw_files_from:
+        import_overrides.append(f"dataset_import.raw_files_from={raw_files_from}")
+    token = cfg.get("hf_token")
+
     importers = []
     for entry in selected:
+        extra_overrides = entry.get("extra_overrides", [])
         overrides = build_overrides(
             cfg.data_dir,
             entry["import_name"],
             entry["cleanup"],
-            entry.get("extra_overrides", []),
+            extra_overrides,
             refresh=cfg.refresh,
-            import_overrides=cfg.import_overrides,
+            import_overrides=import_overrides,
         )
+        refuse_route_beside_importer(entry.get("name", entry["import_name"]), overrides)
         import_cfg = hydra.compose(config_name="import_dataset", overrides=overrides)
-        importers.append((entry, hydra.utils.instantiate(import_cfg.dataset_import)))
+        importer = hydra.utils.instantiate(import_cfg.dataset_import)
+        hand_over_run_token(importer, token, overrides)
+        importers.append((entry, importer))
     return importers
 
 
@@ -871,7 +951,8 @@ def report_source_state(importers, cfg) -> tuple:
                         )
                         checks.append(Check(f"sidecars:{name}", False, drifted, blocking=False))
             elif not gone:
-                fetched = sum(1 for kind, _ in targets if kind == "url")
+                # A sidecar taken from the Hub backup is fetched all the same: only where from differs.
+                fetched = sum(1 for kind, _ in targets if kind in ("url", "backup"))
                 bundled = sum(1 for kind, _ in targets if kind == "bundled")
                 detail = f"{fetched} fetched sidecar target(s) satisfied, {bundled} bundled"
                 checks.append(Check(f"sidecars:{name}", True, detail))
@@ -879,20 +960,66 @@ def report_source_state(importers, cfg) -> tuple:
     return checks, fetch_names
 
 
+# A file of the Hub backup as a probe reports it (``SourceBackup.url``): the repo and the
+# pinned commit are read back from the address, because the verdict is all a report is
+# handed — it is also run over stand-in importers that know nothing of a backup.
+_BACKUP_FILE_URL = re.compile(r"/datasets/(?P<repo>[^/]+/[^/]+)/resolve/(?P<revision>[0-9a-f]{40})/")
+
+
+def _confirmed_in_backup(result):
+    """``<repo>@<short commit>`` when ``result`` is a file the Hub backup was confirmed to hold, else None."""
+    if result.kind != "backup" or not result.ok or result.warning:
+        return None
+    match = _BACKUP_FILE_URL.search(result.location)
+    return f"{match['repo']}@{match['revision'][:12]}" if match else None
+
+
+def _is_backup_outage(result) -> bool:
+    """Whether ``result`` is the line a source reports when the backup AS A WHOLE is out of reach.
+
+    Told from the line of one file by its location, which is the repo and not a file of
+    it. Every source of a run reports the same one, so the report says it once.
+    """
+    return result.kind == "backup" and bool(result.warning) and not _BACKUP_FILE_URL.search(result.location)
+
+
+def _backup_route(results) -> str:
+    """What a passing line adds when targets were checked in the Hub backup rather than at their publishers.
+
+    Without it ``dry_run=true check_downloads=all`` would read as an audit of the
+    publishers when not one of them was asked.
+    """
+    confirmed = [backup for backup in map(_confirmed_in_backup, results) if backup]
+    if not confirmed:
+        return ""
+    where = f"the Hub backup {', '.join(sorted(set(confirmed)))}"
+    if len(confirmed) == len(results):
+        return f", all checked in {where}"
+    return f", {len(confirmed)} of them checked in {where}"
+
+
 def check_source_downloads(importers, fetch_names, *, scope, timeout, session=None, audit=True) -> tuple:
     """Probe every file a real run would obtain, without obtaining any of it.
 
     ``scope`` decides the question being asked. ``needed`` answers "can THIS run
     proceed?" and skips the sources whose imagefolder is already built, since those are
-    never downloaded. ``all`` answers "is every selected source still downloadable?",
-    which is the one worth running on a schedule — upstream archives move, and finding
-    out at the start of the next rebuild is late.
+    never downloaded. ``all`` answers "could every selected source be fetched today?",
+    which is the one worth running on a schedule: finding out at the start of the next
+    rebuild is late. It is asked where a run would take each file, by default the backup.
+    Upstream archives move too, and asking the publishers themselves takes
+    ``raw_files_from=origin``.
 
     ``audit`` is what keeps ``all`` usable in both roles. When nothing is being built
     (a dry run) every failure blocks, so the audit exits non-zero on any breakage. On a
     REAL run only the sources this run would actually fetch can block it: refusing to
     build because an archive is unreachable for a source whose imagefolder is already on
     disk would stop a run that was going to succeed.
+
+    A source that takes its files from the Hub backup is probed THERE, and its line says
+    so. When the backup as a whole cannot be used (no access to the gated repo, the Hub
+    unreachable) each source probes what it would fetch instead, its publishers, and the
+    outage itself is reported once for the run: seventeen identical warnings would bury
+    the verdicts that differ.
 
     Returns ``(checks, total_bytes)``. The byte total counts only what would really be
     downloaded, so the free-space check is not inflated by an ``all``-scope audit.
@@ -902,6 +1029,10 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
     skipped = [entry["name"] for entry, _ in importers if scope != "all" and entry["name"] not in wanted]
 
     checks, total = [], 0
+    # The backup's address -> (why it is out of reach, the sources that said so). By the
+    # address alone: two sources turned away in two ways (one timed out, the other was
+    # refused) still report the one backup this run has to do without.
+    outages = {}
 
     def _probe(target):
         """Probe one source, converting any crash into a verdict about that source.
@@ -940,6 +1071,17 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             checks.append(Check(f"download:{name}", False, crashed, blocking))
             continue
 
+        # The line about the backup as a whole is not one of this source's targets: it
+        # leaves the count, and joins the one check the run reports for it below.
+        whole_backup = [result for result in results if _is_backup_outage(result)]
+        for result in whole_backup:
+            reasons, names = outages.setdefault(result.location, ([], []))
+            if result.detail not in reasons:
+                reasons.append(result.detail)
+            if name not in names:
+                names.append(name)
+        results = [result for result in results if not _is_backup_outage(result)]
+
         failures = [result for result in results if not result.ok]
         sizes = [result.size for result in results if result.size]
         if name in wanted:
@@ -952,9 +1094,19 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             if not blocking:
                 detail += " (not blocking: this run reuses the imagefolder it already has)"
             checks.append(Check(f"download:{name}", False, detail, blocking))
+        elif whole_backup and not results:
+            # Nothing stands for what this source would fetch instead (a Tara Pacific
+            # source re-pages EcoTaxa): saying «0 target(s) reachable» would read as a verdict.
+            checks.append(Check(f"download:{name}", True, "no publisher target to probe; see the backup check"))
         else:
+            # A backup copy the run does without (its warning follows) is not a target
+            # that is reachable: the file is counted once, where the run takes it. Only
+            # those leave the count. A mirror the run moves past stays in it, as on the
+            # publisher route, whose line must read as it always did.
+            counted = [result for result in results if not (result.kind == "backup" and result.warning)]
             volume = f", {naturalsize(sum(sizes))}" if sizes else ""
-            checks.append(Check(f"download:{name}", True, f"{len(results)} target(s) reachable{volume}"))
+            detail = f"{len(counted)} target(s) reachable{volume}{_backup_route(counted)}"
+            checks.append(Check(f"download:{name}", True, detail))
 
         checks.extend(
             Check(f"download:{name}", False, f"{result.location} — {result.warning}", blocking=False)
@@ -969,7 +1121,34 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             Check("downloads-skipped", True, f"imagefolder already built, not probed: {', '.join(skipped)}", blocking=False)
         )
 
-    return checks, total
+    def _without_the_backup(location, reasons, names) -> str:
+        """The one line of a backup that is out of reach: why, and what becomes of the sources that said so.
+
+        An audit asks about every source, so all of them are files a real run would take
+        from their publishers. A REAL run takes from the publishers only what it fetches:
+        a source whose imagefolder it reuses was probed too (``check_downloads=all``),
+        and nothing of it is downloaded from anywhere.
+        """
+        fetched = names if audit else [name for name in names if name in wanted]
+        reused = [name for name in names if name not in fetched]
+        detail = f"{location} — unavailable - {'; '.join(reasons)}"
+        if fetched:
+            detail += (
+                f"; a real run takes the files of {len(fetched)} source(s) from their publisher(s) instead: "
+                f"{', '.join(fetched)}"
+            )
+        if reused:
+            detail += f"; this run fetches nothing for {len(reused)} source(s) whose imagefolder it reuses: {', '.join(reused)}"
+        return detail
+
+    # First, because it explains every line after it: those sources were probed at their
+    # publishers. A warning and not a failure — the run goes on without the backup.
+    backup_checks = [
+        Check("backup", False, _without_the_backup(location, reasons, names), blocking=False)
+        for location, (reasons, names) in outages.items()
+    ]
+
+    return backup_checks + checks, total
 
 
 def run_preflight(*, selected, cfg, base_location, output_dir, taxo_csv_path, version) -> list:
@@ -1202,6 +1381,17 @@ def main(cfg: DictConfig) -> None:
 
     if cfg.refresh not in REFRESH_MODES:
         raise ValueError(f"refresh must be one of {REFRESH_MODES}, got {cfg.refresh!r}")
+    # Here and not left to the importers: they would reject it too, but one source at a
+    # time and only once the run reaches them. null leaves each source its own setting.
+    raw_files_from = cfg.get("raw_files_from")
+    if raw_files_from is not None and raw_files_from not in source_backup.RAW_FILES_FROM:
+        raise ValueError(
+            f"raw_files_from must be one of {source_backup.RAW_FILES_FROM} "
+            f"(or null: each source's own setting), got {raw_files_from!r}"
+        )
+    # And the same choice typed where no run reads it, `+dataset_import.raw_files_from=...`
+    # on this command line: refused, or the run would go on along the route it had.
+    refuse_importer_node_on_the_run(cfg)
     if cfg.clean not in CLEAN_SCOPES:
         raise ValueError(f"clean must be one of {CLEAN_SCOPES}, got {cfg.clean!r}")
     if cfg.sync_unmatched not in UNMATCHED_POLICIES:
@@ -1278,8 +1468,13 @@ def main(cfg: DictConfig) -> None:
     # with nothing published. Whether the token can actually write to repo_id is a
     # network question, answered by the pre-flight (check_downloads religiously checks
     # it) — this guard only refuses the push that cannot possibly succeed.
+    #
+    # The run's token is cleaned as the client cleans one it finds itself, so a token of
+    # blanks only is no token here either; the push sends the cleaned one.
+    given_token = cfg.get("hf_token", None)
+    token = source_backup.clean_token(given_token)
     if cfg.get("push_to_hub", False) and not preflight_will_run:
-        if not cfg.get("hf_token", None) and not get_token():
+        if not token and not get_token():
             raise RuntimeError(
                 "Nothing was built: push_to_hub=true, but no HuggingFace token is available anywhere (hf_token=, "
                 "HF_TOKEN, or `hf auth login`), and the push only happens at the END of the build. Provide a "
@@ -1385,20 +1580,22 @@ def main(cfg: DictConfig) -> None:
         target = f"{cfg.repo_id}@{push_revision}" if push_revision else str(cfg.repo_id)
 
         logger.info(f"Pushing consolidated Planktonzilla dataset to HuggingFace Hub as «{target}».")
-        ds.push_to_hub(
-            cfg.repo_id,
-            private=cfg.get("push_as_private", True),
-            token=cfg.get("hf_token", None),
-            **revision_kwargs,
-        )
+        with source_backup.credentials_kept_out(f"Pushing to «{target}»", (given_token, token)):
+            ds.push_to_hub(
+                cfg.repo_id,
+                private=cfg.get("push_as_private", True),
+                token=token,
+                **revision_kwargs,
+            )
 
         # Tagged only after a successful push, so the tag always points at real data —
-        # and at the revision this run actually wrote, not the repo default.
+        # and at the revision this run actually wrote, not the repo default. Handed the
+        # token as the run read it: it cleans it, and so knows both spellings.
         if version is not None:
             tag_hub_release(
                 cfg.repo_id,
                 version,
-                token=cfg.get("hf_token", None),
+                token=given_token,
                 message=cfg.get("version_message"),
                 overwrite=cfg.get("version_overwrite", False),
                 revision=push_revision,

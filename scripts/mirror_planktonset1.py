@@ -19,10 +19,18 @@ The data itself, though, is 121 classes / 60,736 JPEGs / 103.7 MB, and has not c
 since 2015. Re-fetching an immutable 104 MB dataset from a fragile generator on every
 fresh machine is the actual problem. So this script fetches the labeled tree ONCE,
 verifies it, and packages it. The build reads that archive as a hand-downloaded file,
-``pz_backup_sources`` copies it to the backup of every source on the Hugging Face Hub
-(``mofomo/raw-plankton-datasets``), and ``configs/dataset_import/planktonset1.yaml`` pins
-that copy (``archive_mirrors``: URL at a commit, sha256, size), so the importer downloads
-it from there before it ever tries NCEI (KNOWN_ISSUES.md, KI-30).
+which comes before every download route. For other machines the archive can be uploaded
+once to a public address and pinned in ``archive_mirrors`` of
+``configs/dataset_import/planktonset1.yaml`` (a URL that cannot move, sha256, size): the
+importer then downloads it from there before it ever tries NCEI (KNOWN_ISSUES.md, KI-30).
+
+The Hub backup of the sources (``mofomo/raw-plankton-datasets``) is not that public
+address: it is gated, and a mirror is downloaded anonymously. What a build
+takes from the backup is an archive NCEI itself once built, pinned by its sha256, and
+the backup needs nothing from this script. ``pz_backup_sources`` does put this script's
+archive there when the build is pointed at it, IN PLACE of NCEI's and recorded as a copy
+made by hand. That preserves it, but a build never takes such a copy from the backup: it
+is worth doing only when NCEI's own archive can no longer be had.
 
 Making (or remaking) that copy::
 
@@ -363,11 +371,18 @@ def _report(archive, *, archive_sha256, tree):
         f"  tree digest: {tree}\n\n"
         f"1. Point the build at it: in configs/generate_planktonzilla.yaml, give the planktonset1.0 entry\n"
         f'     extra_overrides: ["dataset_import.manual_download_local_file_names={archive}"]\n'
-        f"2. Copy it, unmodified, to the backup of the sources on the Hub (public and ungated by default,\n"
-        f"   so builds can download it anonymously):\n"
+        f"2. To serve it to other machines, upload it unmodified to a PUBLIC, ungated address that cannot\n"
+        f"   move (on the Hub, a URL that names a commit) and pin that URL, with the size and sha256 above,\n"
+        f"   in archive_mirrors of configs/dataset_import/planktonset1.yaml. A mirror is downloaded\n"
+        f"   anonymously, so the gated Hub backup cannot be one.\n"
+        f"3. Set the tree digest above as PlanktonSet1DatasetImporter.EXPECTED_TREE_SHA256.\n"
+        f"4. The Hub backup needs nothing from this archive: it holds one that NCEI itself built, and\n"
+        f"   that is the one builds read. With step 1 in place,\n"
         f"     uv run pz_backup_sources 'sources=[planktonset1.0]'\n"
-        f"   The run ends by printing the archive_mirrors entry to pin in configs/dataset_import/planktonset1.yaml.\n"
-        f"3. Set the tree digest above as PlanktonSet1DatasetImporter.EXPECTED_TREE_SHA256.\n\n"
+        f"   would put this copy in its place, recorded as made by hand. A build never takes such a\n"
+        f"   copy from the backup: once the backup pins are refreshed, a default build asks a mirror\n"
+        f"   or NCEI again, and the run warns of it. Do it only to preserve this copy when NCEI's own\n"
+        f"   archive can no longer be had; steps 1 and 2 are what hand the archive to a build.\n\n"
         f"Without the build, the archive also works as a hand-downloaded file:\n"
         f"  uv run pz_import_dataset action=import dataset_import=planktonset1 \\\n"
         f"    dataset_import.push_to_hub=false \\\n"

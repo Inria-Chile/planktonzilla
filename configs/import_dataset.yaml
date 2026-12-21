@@ -15,3 +15,10 @@ tags: ["dev"]
 
 # Valid action values are import, show, update-metadata
 action: show
+
+# Where the importer takes its raw files from: backup | backup_only | origin, explained
+# in configs/dataset_import/default.yaml. This is dataset_import.raw_files_from under the
+# name it has on the pz_planktonzilla command line, so that the `raw_files_from=origin`
+# an import's own messages suggest works on this one too. A value given here wins over
+# dataset_import.raw_files_from; null leaves the importer its own setting.
+raw_files_from: null

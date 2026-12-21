@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.tara_pacific_importer.TaraPacificBongoDatasetImporter
 hf_dataset_name: tara-pacific-bongo
+backup_source: tara_pacific_bongo
 push_to_hub: false
 check_image_file_integrity: true
 
@@ -18,8 +19,12 @@ source_url: "https://doi.org/10.17882/102694"
 # annotations are available in the open-access EcoTaxa project at these links", naming the
 # two projects below. EcoTaxa's archive export needs an account, so the anonymous route is
 # the public read API: a per-object manifest, then one vignette per object from the vault.
-# The importer declares both as SIDECARS, so `pz_planktonzilla dry_run=true` reports them
-# and `check_downloads` probes them.
+#
+# The Hub backup holds a copy of both (backup_source above): the manifests as they were
+# paged, the vignettes in tar shards. An import reads those by default, and walks EcoTaxa
+# itself for what the backup cannot serve, or for everything under raw_files_from=origin.
+# `pz_planktonzilla dry_run=true` reports the manifests as sidecars and the shards as
+# downloads, and `check_downloads` probes each where the run would take it.
 download_uris: ""
 
 # The public EcoTaxa projects the images come from, in import order.

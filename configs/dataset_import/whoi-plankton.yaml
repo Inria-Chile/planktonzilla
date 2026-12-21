@@ -3,6 +3,8 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.WHOIPlanktonDatasetImporter
 hf_dataset_name: whoi-plankton
+# The source's folder in the Hub backup is its registry name, not this file's.
+backup_source: whoi
 push_to_hub: true
 
 human_readable_name: "WHOI-Plankton - A Large Scale Fine Grained Visual Recognition Benchmark Dataset for Plankton Classification"

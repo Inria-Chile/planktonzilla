@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.PlanktoScopeDatasetImporter
 hf_dataset_name: planktoscope
+backup_source: planktoscope
 push_to_hub: true
 
 human_readable_name: "PlanktoScope_reference : plankton images captured with the PlanktoScope"

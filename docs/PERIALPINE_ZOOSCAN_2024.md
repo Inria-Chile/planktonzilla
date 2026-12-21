@@ -186,7 +186,9 @@ project. With it, the source is an ordinary member of the family this repository
 the Tara Pacific route of [KI-29](../planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md):
 
 - walk the per-object manifest with `planktonzilla.dataset_import.ecotaxa_client`, then fetch one
-  vignette per object from `/vault`, exactly as `tara_pacific_importer` does;
+  vignette per object from `/vault`, exactly as `tara_pacific_importer` does when it reads EcoTaxa
+  itself (`raw_files_from=origin`; by default it reads the same files from the Hub backup of the
+  sources, which a new source is not in until it is backed up);
 - **restrict to this deposit** by matching `obj.orig_id` against the table's `object_id` — the
   project may well hold more objects than the 11,079 published here;
 - name class dirs from a committed `ecotaxa_taxon_id → class_dir` map rather than from the live

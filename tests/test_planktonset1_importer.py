@@ -44,7 +44,13 @@ import planktonzilla.dataset_import.dataset_importer as di
 
 
 def _importer(tmp_path, extra=()):
-    """Instantiate the real planktonset1 config against a temporary data_dir."""
+    """Instantiate the real planktonset1 config against a temporary data_dir.
+
+    ``raw_files_from=origin`` unless ``extra`` says otherwise: this file is about the
+    mirror and NCEI routes, which are the whole of the download under ``origin`` and
+    what follows the Hub backup under the config's default. The backup coming
+    first is pinned in tests/test_backup_route.py.
+    """
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_planktonset1")
     cfg = hydra.compose(
@@ -55,6 +61,7 @@ def _importer(tmp_path, extra=()):
             "dataset_import.show_progress=False",
             f"paths.data_dir={tmp_path}",
             f"dataset_import.data_dir={tmp_path}",
+            "dataset_import.raw_files_from=origin",
             *extra,
         ],
     )
@@ -241,6 +248,32 @@ def test_giving_up_names_the_static_mirror_as_the_way_out(tmp_path, monkeypatch)
     message = str(excinfo.value)
     assert "ftp-oceans.ncei.noaa.gov" in message, "name the fallback route at the moment it is needed"
     assert "manual_download_local_file_names" in message, "and how to hand the result back"
+    # This importer runs under raw_files_from=origin: the Hub was asked nothing, and the message must not say it was.
+    assert importer.backup is None
+    assert "The import tries the Hub backup first" not in message
+    assert "huggingface.co" not in message
+
+
+def test_the_notes_say_under_which_setting_each_route_is_tried(tmp_path):
+    """The notes end the error of a failed download in EVERY mode, so they claim no route a mode leaves out.
+
+    They used to open with "The import tries the Hub backup first" and to ask whether
+    huggingface.co is reachable. Under ``raw_files_from=origin`` the backup is never
+    asked, and with no mirror pinned nothing contacts that host at all.
+    """
+    routes = " ".join(_importer(tmp_path).manual_download_notes.split("\n\n", 1)[0].split())
+
+    # Wherever the backup is named, the settings that use it are named in the same sentence.
+    about_the_backup = [sentence for sentence in routes.split(". ") if "Hub backup" in sentence]
+    assert about_the_backup
+    for sentence in about_the_backup:
+        assert "raw_files_from=backup (the default) and backup_only" in sentence
+    assert "except under backup_only" in routes
+    assert "archive_mirrors" in routes and "AMS download endpoint" in routes
+    assert "raw_files_from=origin" in routes
+    # The network is asked about without naming a host that a mode may never have contacted.
+    assert "network problem on this machine" in routes
+    assert "huggingface.co" not in routes
 
 
 # --- The pinned mirror (KI-30): the first route, verified byte for byte ----------------

@@ -32,11 +32,27 @@ from planktonzilla.utils.logger import get_pylogger
 log = get_pylogger(__name__)
 
 
+def build_importer(cfg: DictConfig) -> DatasetImporter:
+    """The importer ``cfg.dataset_import`` describes, on the route the command line asked for.
+
+    ``raw_files_from`` at the top level is the run's spelling of
+    ``dataset_import.raw_files_from``, the one ``pz_planktonzilla`` has. An importer's own
+    messages name the key bare ("Set raw_files_from=origin to skip the backup"), so the
+    bare key must work here too: undeclared, Hydra refuses it and suggests
+    ``+raw_files_from=origin``, which adds a key nothing reads and leaves the import on
+    the route it was on. Given, it wins over the importer's own setting, as it does for
+    every source of a ``pz_planktonzilla`` run; null leaves that setting alone.
+    """
+    route = cfg.get("raw_files_from")
+    overrides = {} if route is None else {"raw_files_from": route}
+    return hydra.utils.instantiate(cfg.dataset_import, **overrides)
+
+
 @task_wrapper
 def import_dataset(cfg: DictConfig) -> None:
     """Instantiate the configured importer and dispatch on ``cfg.action``.
 
-    Builds the ``DatasetImporter`` from ``cfg.dataset_import`` and runs one action:
+    Builds the ``DatasetImporter`` (:func:`build_importer`) and runs one action:
     ``import`` (download/normalize/push the dataset), ``update-metadata`` (refresh the
     Hub dataset card), or ``show`` (print the Hub dataset details). An unknown action is
     logged as an error and performs no work. Wrapped by :func:`task_wrapper` for timing,
@@ -52,7 +68,7 @@ def import_dataset(cfg: DictConfig) -> None:
 
     log.info(f"Instantiating dataset importer «{cfg.dataset_import._target_}».")
 
-    dataset_importer: DatasetImporter = hydra.utils.instantiate(cfg.dataset_import)
+    dataset_importer = build_importer(cfg)
 
     if cfg.get("action") == "import":
         dataset_importer.import_dataset()

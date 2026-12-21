@@ -17,7 +17,9 @@ They pin:
   (f) the manifest and the card: provenance, license and citation per source, and no
       local path in anything published.
 
-All network and Hub access is faked.
+All network and Hub access is faked. Beside them stand the tests of the network guard
+of ``conftest.py``: the requests it lets go ahead are for this machine alone, a server
+on 127.0.0.1 that a test starts itself or a port where nothing need answer.
 """
 
 import pyrootutils
@@ -29,7 +31,9 @@ root = pyrootutils.setup_root(
     dotenv=True,
 )
 
+import asyncio
 import bz2
+import contextlib
 import datetime
 import gzip
 import hashlib
@@ -38,31 +42,52 @@ import json
 import logging
 import lzma
 import os
+import re
+import subprocess
 import sys
 import tarfile
+import threading
 import tomllib
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec
 
+import aiohttp
+import httpx2
 import hydra
 import pytest
 import requests
 from datasets.utils.file_utils import hash_url_to_filename
-from huggingface_hub import CommitOperationAdd, HfApi
-from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_url
+from huggingface_hub import constants as hub_constants
+from huggingface_hub.errors import (
+    GatedRepoError,
+    LocalEntryNotFoundError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
+from huggingface_hub.hf_api import RepoFile, RepoFolder
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
 
 from planktonzilla.dataset_import import dataset_importer as di
-from planktonzilla.dataset_import import ecotaxa_client
+from planktonzilla.dataset_import import ecotaxa_client, source_backup
 from planktonzilla.dataset_import.dataset_importer import ProbeResult
 from planktonzilla.dataset_import.tara_pacific_importer import manifest_paths
 from planktonzilla.planktonzilla_dataset import backup_sources as bs
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
 from planktonzilla.planktonzilla_dataset.frepj_tables import FREPJ_TABLE_MANIFEST
+
+from .backup_doubles import GATED, MISSING
+
+try:
+    import httpx
+except ImportError:  # Guarded by conftest.py where it is installed; nothing of this project needs it.
+    httpx = None
 
 CONTENT = bytes(range(256)) * 64  # 16 KiB that no compression or framing check mistakes for anything
 
@@ -276,7 +301,12 @@ LFS_SUFFIXES = (".zip", ".gz", ".tar")
 
 class FakeApi:
     """The HfApi calls a backup makes, over an in-memory repo. Archives are listed as LFS
-    files (with their sha256), everything else as plain git blobs, as on the Hub."""
+    files (with their sha256), everything else as plain git blobs, as on the Hub.
+
+    The repo has a history: every commit keeps the files it held, so a read AT a commit
+    answers with that commit's files, as the Hub does. ``files`` is the head; a test may
+    also edit it by hand, which stands for a change nobody recorded in the manifest.
+    """
 
     def __init__(self, tmp_path, *, exists=False, private=False, gated=False):
         self.tmp_path = tmp_path
@@ -284,10 +314,26 @@ class FakeApi:
         self.files = {}
         self.commits = []
         self.created = []
+        self.history = {}
+        self.downloads = []
+        self.listings = []
 
     @property
     def head(self):
-        return f"{len(self.commits):040d}"
+        """The head commit's id: 40 hex characters that differ from their first one on, as a short id must."""
+        return hashlib.sha1(f"commit {len(self.commits)}".encode(), usedforsecurity=False).hexdigest()
+
+    def _at(self, revision):
+        """The files at ``revision``; no revision is the branch, i.e. the head."""
+        if revision is None or revision == self.head:
+            return self.files
+        if revision not in self.history:
+            raise _hf_error(RevisionNotFoundError)
+        return self.history[revision]
+
+    def _not_found(self, path, revision):
+        """The error the client raises for a path the repo does not hold, built by the client's own code."""
+        return MISSING.error(hf_hub_url("mofomo/raw-plankton-datasets", path, repo_type="dataset", revision=revision))
 
     def create_repo(self, repo_id, *, repo_type, private, exist_ok, token):
         assert repo_type == "dataset" and exist_ok
@@ -300,25 +346,32 @@ class FakeApi:
             raise _hf_error(RepositoryNotFoundError)
         return SimpleNamespace(private=self.private, gated=self.gated, sha=self.head)
 
-    def list_repo_tree(self, repo_id, path_in_repo=None, *, recursive=False, repo_type=None, token=None):
+    def list_repo_tree(self, repo_id, path_in_repo=None, *, recursive=False, revision=None, repo_type=None, token=None):
+        """Folders and files as the client returns them: ``RepoFolder`` and ``RepoFile`` objects."""
+        self.listings.append((path_in_repo, recursive, revision))
         if not self.exists:
             raise _hf_error(RepositoryNotFoundError)
+        files = self._at(revision)
         prefix = f"{path_in_repo}/" if path_in_repo else ""
-        paths = [
-            path for path in sorted(self.files) if path.startswith(prefix) and (recursive or "/" not in path[len(prefix) :])
-        ]
-        if path_in_repo and not paths:
-            raise EntryNotFoundError(path_in_repo)
-        for path in paths:
-            data = self.files[path]
+        inside = [path for path in sorted(files) if path.startswith(prefix)]
+        if path_in_repo and not inside:
+            raise self._not_found(path_in_repo, revision)
+        folders = sorted({path[: path.index("/", len(prefix))] for path in inside if "/" in path[len(prefix) :]})
+        for folder in folders:
+            yield RepoFolder(path=folder, oid=_git_sha1(folder.encode()))
+        for path in inside:
+            if not recursive and "/" in path[len(prefix) :]:
+                continue
+            data = files[path]
             if path.endswith(LFS_SUFFIXES):
-                lfs = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
-                yield SimpleNamespace(path=path, size=len(data), blob_id=_git_sha1(b"pointer"), lfs=lfs)
+                lfs = {"oid": hashlib.sha256(data).hexdigest(), "size": len(data), "pointerSize": 134}
+                yield RepoFile(path=path, size=len(data), oid=_git_sha1(b"pointer"), lfs=lfs)
             else:
-                yield SimpleNamespace(path=path, size=len(data), blob_id=_git_sha1(data), lfs=None)
+                yield RepoFile(path=path, size=len(data), oid=_git_sha1(data))
 
     def create_commit(self, *, repo_id, repo_type, operations, commit_message, token):
         operations = list(operations)
+        self.history[self.head] = dict(self.files)
         for operation in operations:
             if isinstance(operation, CommitOperationAdd):
                 source = operation.path_or_fileobj
@@ -328,11 +381,16 @@ class FakeApi:
         self.commits.append((commit_message, [(type(operation).__name__, operation.path_in_repo) for operation in operations]))
         return SimpleNamespace(oid=self.head)
 
-    def hf_hub_download(self, repo_id, filename, *, repo_type, token):
-        if filename not in self.files:
-            raise EntryNotFoundError(filename)
-        path = self.tmp_path / f"downloaded-{filename}"
-        path.write_bytes(self.files[filename])
+    def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+        """A download AT a commit. ``revision`` has no default: a read of the branch is a mistake here."""
+        self.downloads.append((filename, revision))
+        assert re.fullmatch(r"[0-9a-f]{40}", revision), f"not a commit id: {revision!r}"
+        files = self._at(revision)
+        if filename not in files:
+            raise self._not_found(filename, revision)
+        path = self.tmp_path / "downloaded" / revision / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(files[filename])
         return str(path)
 
 
@@ -441,11 +499,111 @@ def test_selection_rejects_unknown_names():
         bs.select_backup_sources(OmegaConf.create({"datasets": REGISTRY, "sources": ["whoi-plankton"], "exclude": []}))
 
 
-def test_every_registry_source_has_something_to_back_up(tmp_path):
-    cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
-    importers = dict(
-        (entry["name"], importer) for entry, importer in mk.instantiate_selected(bs.select_backup_sources(cfg), cfg)
+@pytest.mark.parametrize("route", ["backup", "backup_only", "anything-else"])
+def test_a_run_asked_for_another_route_than_the_publishers_is_refused_up_front(tmp_path, monkeypatch, route):
+    monkeypatch.setattr(bs.mk, "instantiate_selected", lambda selected, cfg: pytest.fail("no importer may be built"))
+    api = recording_api()
+    with pytest.raises(ValueError, match=rf"raw_files_from='{route}' cannot be honoured.*never copied from itself"):
+        bs.backup_sources(_cfg(tmp_path, ["zoolake"], raw_files_from=route, push_to_hub=True), api=api)
+    assert api.mock_calls == [] and not (tmp_path / "staging").exists()
+
+
+def test_the_tools_config_has_no_importer_node_of_its_own(tmp_path):
+    # What the refusal below rests on: a `dataset_import` node on this command is always one somebody typed.
+    assert "dataset_import" not in _compose("backup_sources", [f"data_dir={tmp_path}"])
+
+
+# Made up for the test, in the shape of a Hub token: nobody's.
+MADE_UP_TOKEN = "hf_madeUpForThisTestAndNobodys0123"
+
+
+@pytest.mark.parametrize("key, typed", [("raw_files_from", "origin"), ("hf_token", MADE_UP_TOKEN)], ids=["a route", "a token"])
+def test_an_importer_setting_typed_on_the_tools_own_line_is_refused_before_anything_is_built(tmp_path, monkeypatch, key, typed):
+    # `dataset_import.raw_files_from=origin` is refused by Hydra, which suggests the `+`. With it the line
+    # composes into a node the tool never reads: each importer is composed from its own source's block, and
+    # the setting would be dropped without a word.
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}", f"+dataset_import.{key}={typed}"])
+    assert list(cfg.dataset_import) == [key] and cfg.push_to_hub is True
+    monkeypatch.setattr(bs.mk, "instantiate_selected", lambda *args: pytest.fail("no importer may be built"))
+    api = recording_api()
+
+    with pytest.raises(ValueError) as refusal:
+        bs.backup_sources(cfg, api=api)
+
+    assert str(refusal.value) == (
+        f"The configuration of this run holds a `dataset_import` node (dataset_import.{key}), which pz_backup_sources "
+        "does not read: it composes every source's importer from that source's own overrides, so a setting typed as "
+        "+dataset_import.<key>=<value> on its command line changes nothing. There is no route to choose: the importers "
+        "always take their raw files from the publishers (raw_files_from=origin), whatever the configuration says. Any "
+        "other setting of the importers goes, spelled dataset_import.<key>=<value>, inside import_overrides=[...] (for "
+        "every source) or inside the extra_overrides of a registry entry (for that source). The account the run reads "
+        "and writes the Hub with is its hf_token: HF_TOKEN unless the command line sets it, else the login "
+        "`hf auth login` saved."
     )
+    assert MADE_UP_TOKEN not in str(refusal.value), "a setting is named by its key: its value may be a token"
+    assert api.mock_calls == [] and not (tmp_path / "raw_backup").exists()
+
+
+@pytest.mark.parametrize("route", [None, "origin"])
+def test_a_run_that_names_the_publishers_or_nothing_goes_ahead(tmp_path, monkeypatch, route):
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a.jpg": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    outcomes = bs.backup_sources(_cfg(tmp_path, ["zoolake"], raw_files_from=route), api=recording_api())
+    assert outcomes["zoolake"].startswith("staged: 1 file(s)")
+
+
+def test_the_tool_builds_its_importers_on_the_publisher_route_whatever_the_run_says(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(bs.mk, "instantiate_selected", lambda selected, cfg: seen.append((list(selected), cfg)) or "built")
+
+    # A hand-built config without the key, and one that asks for the backup: the same answer.
+    for given in ({}, {"raw_files_from": "backup_only"}):
+        cfg = _cfg(tmp_path, ["zoolake"], import_overrides=["dataset_import.raw_files_from=backup"], **given)
+        before = OmegaConf.to_container(cfg)
+        assert bs.origin_importers(list(cfg.datasets), cfg) == "built"
+        selected, forced = seen.pop()
+        assert [entry["name"] for entry in selected] == ["zoolake"]
+        assert forced.raw_files_from == "origin"
+        # The caller's config is not the one that was changed.
+        assert forced is not cfg and OmegaConf.to_container(cfg) == before
+
+
+def test_the_publisher_route_wins_over_every_override_of_a_composed_run(tmp_path, monkeypatch):
+    # The real thing end to end: a composed (struct) config, a user override that asks
+    # for the backup, real importers. The run-level setting is the last override of each
+    # block, which is the one Hydra keeps.
+    blocks = []
+    compose = mk.hydra.compose
+
+    def recording_compose(*args, **kwargs):
+        blocks.append(list(kwargs["overrides"]))
+        return compose(*args, **kwargs)
+
+    cfg = _compose(
+        "backup_sources",
+        [f"data_dir={tmp_path}", "sources=[whoi,zoolake]", 'import_overrides=["dataset_import.raw_files_from=backup_only"]'],
+    )
+    monkeypatch.setattr(mk.hydra, "compose", recording_compose)
+    importers = bs.origin_importers(bs.select_backup_sources(cfg), cfg)
+
+    assert [entry["name"] for entry, _ in importers] == ["whoi", "zoolake"]
+    for block in blocks:
+        assert block[-2:] == ["dataset_import.raw_files_from=backup_only", "dataset_import.raw_files_from=origin"]
+    for entry, importer in importers:
+        assert importer.raw_files_from == "origin" and importer.backup is None, entry["name"]
+        assert all(kind != "backup" for kind, _ in importer.download_targets()), entry["name"]
+        bs.refuse_backup_route(entry["name"], importer)  # what the tool builds never trips its own guard
+    assert cfg.get("raw_files_from") is None and list(cfg.import_overrides) == ["dataset_import.raw_files_from=backup_only"]
+
+
+def test_every_registry_source_has_something_to_back_up(tmp_path):
+    # From the publishers: what there is to back up is what THEY serve, and an importer
+    # left on its default route would name the copies already in the backup instead. The
+    # tool's own helper is what selects that route, so the registry is built through it.
+    cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
+    importers = dict((entry["name"], importer) for entry, importer in bs.origin_importers(bs.select_backup_sources(cfg), cfg))
     assert len(importers) == 21
     targets = {name: bs.backup_targets(importer) for name, importer in importers.items()}
     for name, found in targets.items():
@@ -911,6 +1069,91 @@ def test_an_unknown_target_kind_is_an_error(tmp_path):
         bs.collect_source({"name": "x"}, FakeImporter(tmp_path, targets=[("weird", "x")]), tmp_path / "s", timeout=5)
 
 
+def _pinned_backup():
+    entry = source_backup.BackupEntry(
+        path="zoolake/data.zip", size=3, sha256="a" * 64, origin="https://example.org/data.zip", route="download"
+    )
+    return source_backup.SourceBackup(repo_id="o/r", revision="1" * 40, source="zoolake", entries=(entry,))
+
+
+def _importers_that_read_the_backup(tmp_path):
+    backup = _pinned_backup()
+    copy_in_backup = ("backup", backup.url(backup.entries[0]))
+    return {
+        "a backup in use": FakeImporter(tmp_path, targets=[("url", "https://example.org/data.zip")], backup=backup),
+        "a backup target": FakeImporter(tmp_path, targets=[copy_in_backup]),
+        "a backup sidecar": FakeImporter(
+            tmp_path, targets=[("url", "https://example.org/data.zip")], sidecars=[copy_in_backup]
+        ),
+        # An importer whose download_targets() does not list its sidecars, as one that overrides it without
+        # super() does (Lensless; the Fairdata base on its PID branch): only sidecar_targets() gives it away.
+        "a backup sidecar only": FakeImporter(
+            tmp_path,
+            targets=[("url", "https://example.org/data.zip")],
+            sidecars=[copy_in_backup],
+            download_targets=lambda: [("url", "https://example.org/data.zip")],
+        ),
+    }
+
+
+# What gives each importer away, in the words of the refusal.
+_READS_THE_BACKUP_BY = {
+    "a backup in use": f"it reads {_pinned_backup().description}",
+    "a backup target": "download_targets() lists 1 file(s) of the backup",
+    "a backup sidecar": "sidecar_targets() lists 1 file(s) of the backup",
+    "a backup sidecar only": "sidecar_targets() lists 1 file(s) of the backup",
+}
+
+
+@pytest.mark.parametrize("case", ["a backup in use", "a backup target", "a backup sidecar", "a backup sidecar only"])
+def test_a_source_whose_importer_reads_the_backup_is_refused_not_staged_without_those_files(tmp_path, monkeypatch, case):
+    importer = _importers_that_read_the_backup(tmp_path)[case]
+    monkeypatch.setattr(bs, "obtain_url", lambda *a, **k: pytest.fail("nothing may be fetched for a refused source"))
+    monkeypatch.setattr(bs, "probe_url", lambda *a, **k: pytest.fail("nothing may be probed for a refused source"))
+
+    with pytest.raises(
+        RuntimeError, match=r"«zoolake».*takes its files from the Hub backup.*never copied from itself"
+    ) as refused:
+        bs.collect_source({"name": "zoolake"}, importer, tmp_path / "staging" / "zoolake", timeout=5)
+    assert _READS_THE_BACKUP_BY[case] in str(refused.value)
+    assert not (tmp_path / "staging").exists()
+
+    # The dry run's probe refuses it the same way, and so the dry run as a whole.
+    cfg = _cfg(tmp_path, ["zoolake"], dry_run=True)
+    with pytest.raises(RuntimeError, match=r"«zoolake».*takes its files from the Hub backup"):
+        bs._probe_source({"name": "zoolake"}, importer, cfg)
+    _with_importers(monkeypatch, {"zoolake": importer})
+    with pytest.raises(RuntimeError, match=r"«zoolake».*takes its files from the Hub backup"):
+        bs.backup_sources(cfg, api=FakeApi(tmp_path))
+
+
+def test_a_refused_source_is_reported_as_failed_and_keeps_what_the_hub_holds_for_it(tmp_path, monkeypatch):
+    # Dropping the backup target instead of refusing the source would stage it without
+    # that file, and the sync would then delete the file from the Hub.
+    good = tmp_path / "manual" / "w.zip"
+    good.parent.mkdir()
+    good.write_bytes(_zip_bytes({"a": b"1"}))
+    importers = {
+        "whoi": FakeImporter(tmp_path, targets=[("file", str(good))]),
+        "zoolake": _importers_that_read_the_backup(tmp_path)["a backup target"],
+    }
+    _with_importers(monkeypatch, importers)
+    api = FakeApi(tmp_path, exists=True)
+    api.files["zoolake/data.zip"] = b"what an earlier run uploaded"
+    with pytest.raises(RuntimeError, match=r"(?s)1 source\(s\) could not be backed up.*zoolake: RuntimeError"):
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], push_to_hub=True), api=api)
+    assert api.files["zoolake/data.zip"] == b"what an earlier run uploaded" and "whoi/w.zip" in api.files
+
+
+def test_the_guard_passes_importers_that_know_nothing_of_a_backup(tmp_path):
+    # The stand-ins the rest of this file is built on, and a mock, whose every attribute
+    # exists and is truthy: none of them is an importer with a backup in use.
+    bs.refuse_backup_route("x", FakeImporter(tmp_path, targets=[("url", "https://example.org/a.zip")]))
+    bs.refuse_backup_route("x", FakeTara(tmp_path, [], class_map={}))
+    bs.refuse_backup_route("x", SimpleNamespace(backup=None))
+    bs.refuse_backup_route("x", SimpleNamespace(backup=MagicMock()))
+
+
 # --- (d) Tara Pacific -------------------------------------------------------------------------
 
 
@@ -954,6 +1197,158 @@ def test_tara_vignettes_are_kept_unmodified_under_their_vault_paths(tmp_path, mo
     assert requested == [] and again[-1].local_path.stat().st_mtime_ns == before
 
 
+def test_redownload_takes_every_vignette_from_the_vault_and_none_from_the_imagefolder(tmp_path, monkeypatch):
+    rows = [
+        {"objid": 1, "classif_id": 10, "img_file_name": "0001/1.jpg"},  # the build holds it
+        {"objid": 2, "classif_id": 99, "img_file_name": "0001/2.png"},  # taxon not imported
+    ]
+    importer = FakeTara(tmp_path, rows, class_map={10: "Copepoda"})
+    built = importer.imagefolder_dir / "Copepoda" / "1.jpg"
+    built.parent.mkdir(parents=True)
+    # What a build on the default route leaves there: the backup's copy, not EcoTaxa's.
+    built.write_bytes(b"vignette one, as the backup has it")
+    # Beside the manifests it was laid out from, which come back the same here: the imagefolder stays (see below).
+    importer.ensure_sidecars()
+    served = {
+        ecotaxa_client.vault_url("0001/1.jpg"): b"vignette one, as EcoTaxa serves it",
+        ecotaxa_client.vault_url("0001/2.png"): b"vignette two",
+    }
+    requested = fake_vault(monkeypatch, served)
+
+    files = bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=True)
+    assert sorted(requested) == sorted(served)
+    [shard] = [f for f in files if f.route == "ecotaxa-vault"]
+    with tarfile.open(shard.local_path) as tar:
+        assert tar.extractfile("0001/1.jpg").read() == b"vignette one, as EcoTaxa serves it"
+
+    # Interrupted and run again, it resumes: what this command already fetched from the vault stays.
+    requested.clear()
+    bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=True)
+    assert requested == []
+
+    # Without it the imagefolder's copy is the one taken, as before.
+    other = tmp_path / "other-staging"
+    bs.collect_ecotaxa_source(importer, other, shard_max_bytes=10**9)
+    assert requested == [ecotaxa_client.vault_url("0001/2.png")]
+
+
+MANIFEST_HEADER = "objid\tclassif_id\timg_file_name\n"
+
+
+@pytest.mark.parametrize(
+    "on_disk, served, vignette, redownload, replaced",
+    [
+        (["a", "b"], ["a", "b"], True, True, None),
+        (["a", "b"], ["a", "B"], True, True, "102"),
+        (["a", None], ["a", "b"], True, True, "102"),
+        (["a", "b"], ["A", "B"], True, True, "101, 102"),
+        (["a", "b"], ["A", RuntimeError("EcoTaxa does not answer")], True, True, "101"),
+        (["a", "b"], ["A", "b"], False, True, None),
+        (["a", "b"], ["A", "b"], True, False, None),
+    ],
+    ids=[
+        "the same manifests",
+        "another manifest for one project",
+        "a manifest that was not on disk",
+        "another manifest for both",
+        "the paging stopped after one was replaced",
+        "no vignette in the imagefolder",
+        "not asked to download again",
+    ],
+)
+def test_redownload_removes_the_builds_imagefolder_exactly_when_a_manifest_it_was_laid_out_from_was_replaced(
+    tmp_path, monkeypatch, caplog, on_disk, served, vignette, redownload, replaced
+):
+    """The manifests are the build's own, beside its imagefolder: one replaced under the other is the next build's labels."""
+    caplog.set_level(logging.INFO, logger=bs.__name__)
+    rows = [{"objid": 1, "classif_id": 99, "img_file_name": "0001/1.jpg"}]
+    importer = FakeTara(tmp_path, rows, class_map={10: "Copepoda"}, projects=(101, 102))
+    paths = manifest_paths(importer.manifests_dir, importer.projects)
+    importer.manifests_dir.mkdir(parents=True)
+    for path, rows_on_disk in zip(paths, on_disk):
+        if rows_on_disk is not None:
+            path.write_text(MANIFEST_HEADER + rows_on_disk, encoding="utf-8")
+    # A class directory alone is what a build interrupted before its first vignette leaves: nothing was laid out yet.
+    built = importer.imagefolder_dir / "Copepoda"
+    built.mkdir(parents=True)
+    if vignette:
+        (built / "7.jpg").write_bytes(b"a vignette the build placed")
+
+    def page_again():
+        # What the importer does under refresh=redownload: every manifest is written anew, in project order.
+        for path, answer in zip(paths, served):
+            if isinstance(answer, Exception):
+                raise answer
+            path.write_text(MANIFEST_HEADER + answer, encoding="utf-8")
+        return {}
+
+    importer.ensure_sidecars = page_again
+    fake_vault(monkeypatch, {ecotaxa_client.vault_url("0001/1.jpg"): b"vignette one"})
+    stopped = any(isinstance(answer, Exception) for answer in served)
+
+    if stopped:
+        with pytest.raises(RuntimeError, match="EcoTaxa does not answer"):
+            bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=redownload)
+    else:
+        bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=redownload)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    if replaced is None:
+        assert built.is_dir() and (built / "7.jpg").exists() == vignette
+        assert warnings == []
+    else:
+        assert not importer.imagefolder_dir.exists()
+        assert warnings == [
+            f"«tara_pacific_test»: refresh=redownload paged the manifest(s) of EcoTaxa project(s) {replaced} again, and "
+            f"what EcoTaxa serves now is not what this run found in «{importer.manifests_dir}». The imagefolder "
+            f"«{importer.imagefolder_dir}» was laid out from what was there, so it was removed: the next build would "
+            "have reused it, with its objects under the class directories of a manifest that is gone. That build now "
+            "lays the imagefolder out again, from the manifests on disk."
+        ]
+
+
+def test_an_imagefolder_that_cannot_be_removed_fails_the_source_and_says_to_remove_it_by_hand(tmp_path, monkeypatch):
+    # Run again, the command would find the new manifest on disk and nothing to tell it the imagefolder is older.
+    importer = FakeTara(tmp_path, [], class_map={10: "Copepoda"})
+    built = importer.imagefolder_dir / "Copepoda" / "7.jpg"
+    built.parent.mkdir(parents=True)
+    built.write_bytes(b"a vignette the build placed")
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(bs.shutil, "rmtree", refuse)
+
+    with pytest.raises(RuntimeError) as failure:
+        bs.collect_ecotaxa_source(importer, tmp_path / "staging", shard_max_bytes=10**9, redownload=True)
+
+    assert str(failure.value) == (
+        f"refresh=redownload replaced the manifest(s) of EcoTaxa project(s) 101 in «{importer.manifests_dir}», and the "
+        f"imagefolder «{importer.imagefolder_dir}», laid out from what was there before, could not be removed "
+        f"(PermissionError: [Errno 13] Permission denied: '{importer.imagefolder_dir}'). Remove it by hand before the "
+        "next build, which would otherwise reuse it."
+    )
+    assert built.exists()
+
+
+@pytest.mark.parametrize(
+    ("attributes", "expected"), [({}, False), ({"force_download": False}, False), ({"force_download": True}, True)]
+)
+def test_collect_source_passes_refresh_redownload_on_to_the_vignettes(tmp_path, monkeypatch, attributes, expected):
+    # `refresh=redownload` reaches an importer as force_download; a stand-in may have no such attribute.
+    seen = {}
+
+    def collect(importer, staging, *, shard_max_bytes, redownload=False):
+        seen.update(redownload=redownload, shard_max_bytes=shard_max_bytes)
+        return []
+
+    monkeypatch.setattr(bs, "TaraPacificDatasetImporter", FakeTara)
+    monkeypatch.setattr(bs, "collect_ecotaxa_source", collect)
+    importer = FakeTara(tmp_path, [], class_map={}, **attributes)
+    assert bs.collect_source({"name": "tara"}, importer, tmp_path / "s", timeout=5, shard_max_bytes=123) == []
+    assert seen == {"redownload": expected, "shard_max_bytes": 123}
+
+
 def test_shards_are_deterministic_and_follow_their_content(tmp_path):
     members = {}
     for index in range(5):
@@ -985,6 +1380,12 @@ def test_unsafe_vault_paths_are_refused(unsafe):
 
 def test_safe_vault_paths_are_kept():
     assert bs.safe_member_name("0001/12345.jpg") == "0001/12345.jpg"
+
+
+def test_the_packer_and_the_reader_share_one_definition_of_a_member_name():
+    # The Tara Pacific importer finds a vignette in a shard under the name this gives its
+    # manifest row; two definitions could drift apart, one cannot.
+    assert bs.safe_member_name is source_backup.shard_member_name
 
 
 def test_missing_vignettes_beyond_the_tolerance_fail_the_source(tmp_path, monkeypatch):
@@ -1093,11 +1494,151 @@ def test_ensure_repo_creates_a_public_repo_and_reports_what_it_will_not_change(t
     assert "is private, not public" in caplog.text and "gated" in caplog.text
 
 
+def test_a_gated_repo_is_reported_as_serving_the_builds_it_admits(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=bs.__name__)
+    bs.ensure_repo(FakeApi(tmp_path, exists=True, gated="manual"), "o/r", private=False, token=None)
+    [record] = caplog.records
+    message = record.getMessage()
+    assert record.levelno == logging.WARNING and message.startswith("o/r is gated (manual)")
+    assert "raw_files_from" in message and "granted access" in message
+    assert message.endswith("any other build falls back to the publishers, or stops under raw_files_from=backup_only.")
+    # A gated repo is not called useless to a build: builds read it, authenticated.
+    assert "archive mirror" not in message and "anonymously" not in message
+
+
 def test_the_remote_manifest_is_empty_until_written(tmp_path):
     assert bs.read_remote_manifest(FakeApi(tmp_path), "o/r", token=None) == {}
     api = FakeApi(tmp_path, exists=True)
     api.files["manifest.json"] = b'{"sources": {"zoolake": {}}}'
     assert bs.read_remote_manifest(api, "o/r", token=None) == {"sources": {"zoolake": {}}}
+
+
+def test_the_remote_manifest_is_read_at_the_head_commit_not_at_the_branch(tmp_path):
+    api = FakeApi(tmp_path, exists=True)
+    api.create_commit(
+        repo_id="o/r",
+        repo_type="dataset",
+        operations=[CommitOperationAdd(path_in_repo="manifest.json", path_or_fileobj=b'{"sources": {"whoi": {}}}')],
+        commit_message="first",
+        token=None,
+    )
+    assert bs.read_remote_manifest(api, "o/r", token=None) == {"sources": {"whoi": {}}}
+    # One request, for the commit `repo_info` reported: a full commit id, never a branch
+    # name, which the client would answer from its cache when the Hub does not answer.
+    [(filename, revision)] = api.downloads
+    assert filename == "manifest.json" and revision == api.head and re.fullmatch(r"[0-9a-f]{40}", revision)
+
+
+def test_a_repo_without_a_manifest_is_told_from_a_manifest_that_could_not_be_asked_for(tmp_path):
+    # The Hub's own "no such file": the client raises RemoteEntryNotFoundError, and there is nothing to merge into.
+    empty = FakeApi(tmp_path, exists=True)
+    with pytest.raises(RemoteEntryNotFoundError):
+        empty.hf_hub_download("o/r", "manifest.json", repo_type="dataset", revision=empty.head, token=None)
+    assert bs.read_remote_manifest(empty, "o/r", token=None) == {}
+
+    # Nobody answering is not that answer, though the client's error for it is an
+    # EntryNotFoundError too: taken for an empty manifest, it would make the run upload
+    # a manifest that holds its own sources only.
+    class Unreachable(FakeApi):
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            raise LocalEntryNotFoundError("An error happened while trying to locate the file on the Hub.")
+
+    with pytest.raises(LocalEntryNotFoundError):
+        bs.read_remote_manifest(Unreachable(tmp_path, exists=True), "o/r", token=None)
+
+    # Neither is a refusal, nor a Hub that fails to say which commit is the head.
+    class Refusing(FakeApi):
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            raise GATED.error(hf_hub_url(repo_id, filename, repo_type="dataset", revision=revision))
+
+    with pytest.raises(GatedRepoError):
+        bs.read_remote_manifest(Refusing(tmp_path, exists=True), "o/r", token=None)
+
+    class HeadUnknown(FakeApi):
+        def repo_info(self, repo_id, *, repo_type, token):
+            raise requests.ConnectionError("no route to host")
+
+    with pytest.raises(requests.ConnectionError):
+        bs.read_remote_manifest(HeadUnknown(tmp_path, exists=True), "o/r", token=None)
+
+    # A gated repo turns the very first question away with an error that IS a
+    # RepositoryNotFoundError to the client: it is not the repo that does not exist yet.
+    class Shut(FakeApi):
+        def repo_info(self, repo_id, *, repo_type, token):
+            raise GATED.error(f"https://huggingface.co/api/datasets/{repo_id}", "GET")
+
+    assert issubclass(GatedRepoError, RepositoryNotFoundError)
+    with pytest.raises(GatedRepoError):
+        bs.read_remote_manifest(Shut(tmp_path, exists=True), "o/r", token=None)
+
+
+def test_a_run_that_cannot_read_the_manifest_stops_before_it_replaces_it(tmp_path, monkeypatch):
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+
+    class Unreachable(FakeApi):
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            raise LocalEntryNotFoundError("An error happened while trying to locate the file on the Hub.")
+
+    api = Unreachable(tmp_path, exists=True)
+    api.files["manifest.json"] = b'{"sources": {"whoi": {"files": []}}}'
+    with pytest.raises(LocalEntryNotFoundError):
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], sources=["zoolake"], push_to_hub=True), api=api)
+    assert api.commits == [] and api.files == {"manifest.json": b'{"sources": {"whoi": {"files": []}}}'}
+
+
+@pytest.mark.parametrize(
+    "held, problem",
+    [
+        (b'{"sources": {"whoi": {"files": [', "it is not valid JSON (Expecting value: line 1 column 33 (char 32))"),
+        (b"[]", "it is valid JSON but not an object"),
+        (
+            b"\xff\xfe{\x00}\x00",
+            "it is not valid JSON ('utf-8' codec can't decode byte 0xff in position 0: invalid start byte)",
+        ),
+        # A hand edit: merged into, a list ends the run in a traceback, and null is read as no source at all.
+        (b'{"sources": [{"whoi": {"files": []}}]}', 'its "sources" is not a JSON object of one record per source'),
+        (b'{"sources": null}', 'its "sources" is not a JSON object of one record per source'),
+    ],
+    ids=["cut short", "not an object", "not UTF-8", "sources a list", "sources null"],
+)
+def test_a_manifest_that_is_there_and_cannot_be_parsed_stops_the_run_before_it_replaces_it(
+    tmp_path, monkeypatch, held, problem
+):
+    # Taken for "no manifest yet", it would be merged into as an empty one: the run over zoolake would
+    # upload a manifest and a card that hold zoolake alone, and whoi's record would be gone.
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    api = FakeApi(tmp_path, exists=True)
+    api.files["manifest.json"] = held
+
+    with pytest.raises(RuntimeError) as failure:
+        bs.backup_sources(_cfg(tmp_path, ["whoi", "zoolake"], sources=["zoolake"], push_to_hub=True), api=api)
+
+    read_from = tmp_path / "downloaded" / api.head / "manifest.json"
+    assert str(failure.value) == (
+        f"The manifest of mofomo/raw-plankton-datasets at commit {api.head} cannot be used: {problem}. It was read from "
+        f"{read_from}. A run merges its sources into that manifest and uploads the result, so with this one the card "
+        "and the manifest would lose every other source: nothing was uploaded. Restore manifest.json on the Hub from "
+        "the repo's history, or delete that local copy if it alone is damaged, and run again."
+    )
+    assert api.commits == [] and api.files == {"manifest.json": held}
+
+
+def test_a_manifest_copy_that_cannot_be_opened_is_not_an_empty_manifest(tmp_path):
+    class Unreadable(FakeApi):
+        def hf_hub_download(self, repo_id, filename, *, repo_type, revision, token):
+            # What the client hands back from its cache without asking the Hub: a path, whatever became of the file.
+            return str(self.tmp_path / "cache" / "gone" / filename)
+
+    api = Unreadable(tmp_path, exists=True)
+    api.files["manifest.json"] = b'{"sources": {"whoi": {"files": []}}}'
+    with pytest.raises(FileNotFoundError):
+        bs.read_remote_manifest(api, "o/r", token=None)
 
 
 # --- (f) Manifest and card ----------------------------------------------------------------
@@ -1290,9 +1831,13 @@ def test_a_run_uploads_and_a_second_run_changes_nothing(tmp_path, monkeypatch, c
     assert "- **planktonset1.0**: Made by hand." in card
     for published in (card, api.files["manifest.json"].decode()):
         assert str(tmp_path) not in published
-    pin = f"https://huggingface.co/datasets/mofomo/raw-plankton-datasets/resolve/{api.head}/planktonset1.0/0127422.2.3.tar.gz"
-    assert f'url: "{pin}"' in caplog.text
-    assert f'sha256: "{hashlib.sha256(archive.read_bytes()).hexdigest()}"' in caplog.text
+    # The run says how the pins a build reads stand against what it just uploaded, and how
+    # to bring them up to date. It prints no `archive_mirrors` entry: the repo is gated,
+    # and an anonymous mirror download from it cannot work.
+    assert f"is at commit {api.head}" in caplog.text
+    assert "The backup pins" in caplog.text and "are STALE" in caplog.text
+    assert "pz_backup_sources 'sources=[]' update_pins=true" in caplog.text
+    assert "archive_mirrors" not in caplog.text
 
     commits = len(api.commits)
     today["day"] = datetime.date(2026, 12, 14)
@@ -1376,3 +1921,440 @@ def test_a_dry_run_probes_what_it_would_download_and_touches_nothing(tmp_path, m
     assert "A real run creates it, public" in caplog.text
 
     assert bs.backup_sources(_cfg(tmp_path, ["zoolake", "sykezooscan2024"], dry_run=True), api=api) == {}
+
+
+# --- No test reaches the network -----------------------------------------------------------------
+
+
+def test_a_run_handed_no_hub_client_fails_the_test_instead_of_building_a_real_one(tmp_path, monkeypatch, real_hub_guard):
+    # Left to itself the tool builds HfApi() for cfg.repo_id, with whatever credentials this machine holds, and a
+    # pushing run deletes from that repo whatever it did not stage: conftest.py refuses the client being built.
+    archive = tmp_path / "manual" / "z.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(_zip_bytes({"a.jpg": b"1"}))
+    _with_importers(monkeypatch, {"zoolake": FakeImporter(tmp_path, targets=[("file", str(archive))])})
+    runs = {
+        "a pushing run": lambda: bs.backup_sources(_cfg(tmp_path, ["zoolake"], push_to_hub=True)),
+        "a dry run": lambda: bs.plan_backup([], _cfg(tmp_path, [], dry_run=True)),
+    }
+
+    for name, run in runs.items():
+        with pytest.raises(pytest.fail.Exception) as refused:
+            run()
+        message = str(refused.value)
+        assert "backup_sources.HfApi() was called" in message and "api=FakeApi(tmp_path)" in message, name
+        assert not isinstance(refused.value, Exception), "no `except Exception` of the tool may take it for a failing Hub"
+    assert len(real_hub_guard) == 2 and not (tmp_path / "staging").exists()
+    real_hub_guard.clear()
+
+
+def test_a_request_sent_through_requests_fails_the_test_and_is_named_without_its_query(no_real_http):
+    with pytest.raises(pytest.fail.Exception) as refused:
+        requests.get("https://publisher.example/data.zip?signature=not-for-any-log", timeout=5)
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert not isinstance(refused.value, Exception)
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+# One GET through each client the guard of conftest.py stands in the way of: the status and the body of the answer.
+# None of them reads the proxy or the credentials of this machine (``trust_env``): a test names its own proxy.
+
+
+def _get_through_requests(url, proxy=None):
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(url, proxies={"http": proxy, "https": proxy} if proxy else None, timeout=5)
+        return response.status_code, response.content
+
+
+def _get_through(client):
+    def get(url, proxy=None):
+        with client.Client(trust_env=False, proxy=proxy) as session:
+            response = session.get(url, timeout=5)
+            return response.status_code, response.content
+
+    return get
+
+
+def _get_asynchronously_through(client):
+    def get(url, proxy=None):
+        async def send():
+            async with client.AsyncClient(trust_env=False, proxy=proxy) as session:
+                response = await session.get(url, timeout=5)
+                return response.status_code, response.content
+
+        return asyncio.run(send())
+
+    return get
+
+
+def _get_through_aiohttp(url, proxy=None):
+    async def send():
+        async with (
+            aiohttp.ClientSession(trust_env=False) as session,
+            session.get(url, proxy=proxy, timeout=aiohttp.ClientTimeout(total=5)) as response,
+        ):
+            return response.status, await response.read()
+
+    return asyncio.run(send())
+
+
+_NO_HTTPX = pytest.mark.skipif(httpx is None, reason="httpx is not installed here, and conftest.py guards it only where it is")
+THE_OTHER_CLIENTS = [
+    pytest.param(_get_through(httpx2), id="httpx2"),
+    pytest.param(_get_asynchronously_through(httpx2), id="httpx2-async"),
+    pytest.param(_get_through(httpx), id="httpx", marks=_NO_HTTPX),
+    pytest.param(_get_asynchronously_through(httpx), id="httpx-async", marks=_NO_HTTPX),
+    pytest.param(_get_through_aiohttp, id="aiohttp"),
+]
+EVERY_CLIENT = [pytest.param(_get_through_requests, id="requests"), *THE_OTHER_CLIENTS]
+
+
+@pytest.mark.parametrize("get", THE_OTHER_CLIENTS)
+def test_a_request_sent_through_httpx2_httpx_or_aiohttp_fails_the_test_and_is_named_without_its_query(no_real_http, get):
+    # httpx2 is what the Hub's client speaks (an HfApi, push_to_hub, load_dataset of a Hub repo), aiohttp what the
+    # importers' DownloadManager does under datasets and fsspec: the same refusal as the one of requests above. Under
+    # the DownloadManager, fsspec drops it on its way back; the probe of the guards below has that case.
+    with pytest.raises(pytest.fail.Exception) as refused:
+        get("https://publisher.example/data.zip?signature=not-for-any-log")
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert not isinstance(refused.value, Exception)
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+def test_a_request_of_the_hubs_own_client_fails_the_test_whichever_http_client_it_speaks(no_real_http, monkeypatch):
+    # The Hub's client speaks httpx2 today, through a client of its own making; the guard stands in httpx2's way. Were
+    # the Hub's client to speak another, its requests would leave unrefused, and this test would say so. Offline mode
+    # would refuse the request itself, before the guard: it is off here whatever the machine running the tests says.
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    with pytest.raises(pytest.fail.Exception) as refused:
+        HfApi(endpoint="https://hub.example", token=False).dataset_info("someorg/somerepo")
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://hub.example/api/datasets/someorg/somerepo. "
+        "No test may use the network."
+    )
+    assert no_real_http == ["https://hub.example/api/datasets/someorg/somerepo"]
+    no_real_http.clear()
+
+
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_is_judged_by_the_host_it_is_for_not_by_a_proxy_on_this_machine_it_would_leave_through(no_real_http, get):
+    # Where HTTPS leaves through a proxy on this machine, every connection goes to a loopback address: a guard that
+    # judged by the connection would let every request out. Nothing listens on port 9 here, so a request let
+    # through fails on its own, and never as a refusal.
+    with pytest.raises(pytest.fail.Exception):
+        get("https://publisher.example/data.zip?signature=not-for-any-log", proxy="http://127.0.0.1:9")
+
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+@pytest.fixture()
+def server_on_this_machine():
+    """A server on 127.0.0.1, in a thread of the test, that answers every GET: yields an address of it, with a query."""
+
+    class Answer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = f"answered here: {self.path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # Not on the test's stderr.
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Answer) as server:
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        yield f"http://127.0.0.1:{server.server_address[1]}/data.zip?signature=local"
+        server.shutdown()
+        serving.join(timeout=10)
+
+
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_to_a_server_on_this_machine_goes_through_and_gets_its_answer(no_real_http, server_on_this_machine, get):
+    # A test may start a server of its own and point a client at it: a Hub client at a stand-in of the Hub, say.
+    assert get(server_on_this_machine) == (200, b"answered here: /data.zip?signature=local")
+    assert no_real_http == []
+
+
+@pytest.mark.parametrize("address", ["http://localhost:9/data.zip", "http://[::1]:9/data.zip"], ids=["localhost", "::1"])
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_for_this_machine_by_its_other_names_goes_ahead_too(no_real_http, get, address):
+    # Whether it gets an answer is no matter here: nothing need listen on port 9, and some machines have no IPv6 at
+    # all. What fails it on its own is an Exception; a refusal is not one, and would fail the test.
+    with contextlib.suppress(Exception):
+        get(address)
+    assert no_real_http == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://someone:not-for-any-log@publisher.example/data.zip?signature=not-for-any-log",
+        "https://not-for-any-log@publisher.example/data.zip?signature=not-for-any-log",
+        "https://publisher.example/data.zip#not-for-any-log",
+    ],
+    ids=["user and password", "user alone", "fragment"],
+)
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_refused_request_is_named_without_the_user_password_or_fragment_of_its_address(no_real_http, get, address):
+    # The refusal is printed, in a CI log among other places: what may be a credential stays out of it, as the query
+    # does. requests and httpx2 keep a user and password in the address the request is for, and a fragment; aiohttp
+    # drops them.
+    with pytest.raises(pytest.fail.Exception) as refused:
+        get(address)
+
+    assert str(refused.value) == (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert no_real_http == ["https://publisher.example/data.zip"]
+    no_real_http.clear()
+
+
+@pytest.mark.parametrize(
+    ("address", "named"),
+    [
+        ("http://localhost.publisher.example/data.zip", "http://localhost.publisher.example/data.zip"),
+        ("http://127.0.0.1.publisher.example/data.zip", "http://127.0.0.1.publisher.example/data.zip"),
+        ("http://localhost:9@publisher.example/data.zip", "http://publisher.example/data.zip"),
+    ],
+    ids=["localhost.publisher.example", "127.0.0.1.publisher.example", "localhost:9@publisher.example"],
+)
+@pytest.mark.parametrize("get", EVERY_CLIENT)
+def test_a_request_for_a_host_that_only_looks_like_this_machine_is_refused(no_real_http, get, address, named):
+    # Judged by the whole host the request is for: this machine's name at the start of another host's, or before the
+    # «@» of a user and password, does not make it this machine.
+    with pytest.raises(pytest.fail.Exception):
+        get(address)
+
+    assert no_real_http == [named]
+    no_real_http.clear()
+
+
+GUARDS_PROBE = """
+import datasets
+import httpx2
+import requests
+from datasets.download import DownloadConfig, DownloadManager
+
+from planktonzilla.planktonzilla_dataset import backup_sources as bs
+
+
+def test_builds_the_tools_hub_client():
+    bs.HfApi()
+
+
+def test_sends_a_request():
+    requests.get("https://publisher.example/data.zip", timeout=5)
+
+
+def test_sends_a_request_and_swallows_the_refusal():
+    try:
+        requests.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+
+
+def test_sends_a_request_through_httpx2():
+    httpx2.get("https://publisher.example/data.zip", timeout=5)
+
+
+def test_sends_a_request_through_httpx2_and_swallows_the_refusal():
+    try:
+        httpx2.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+
+
+class Unprintable(Exception):
+    def __str__(self):
+        raise RuntimeError("this exception cannot be printed")
+
+
+def test_swallows_the_refusal_then_fails_with_an_exception_that_cannot_be_printed():
+    try:
+        requests.get("https://publisher.example/unprintable.zip", timeout=5)
+    except BaseException:
+        pass
+    raise Unprintable()
+
+
+def test_swallows_a_refusal_then_fails_on_one_whose_address_begins_as_the_first_does():
+    try:
+        requests.get("https://publisher.example/data.zip", timeout=5)
+    except BaseException:
+        pass
+    requests.get("https://publisher.example/data.zip.sha256", timeout=5)
+
+
+def download_manager(tmp_path, monkeypatch):
+    # The importers' own: datasets, then fsspec, then aiohttp, in an event loop of fsspec. This run sets HF_HUB_OFFLINE,
+    # and datasets would refuse the download itself, before any request.
+    monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", False)
+    return DownloadManager(download_config=DownloadConfig(cache_dir=str(tmp_path)))
+
+
+def test_downloads_through_the_importers_download_manager(tmp_path, monkeypatch):
+    download_manager(tmp_path, monkeypatch).download("https://publisher.example/archive.zip?signature=not-for-any-log")
+
+
+def test_downloads_through_the_importers_download_manager_and_swallows_what_came_of_the_refusal(tmp_path, monkeypatch):
+    try:
+        download_manager(tmp_path, monkeypatch).download("https://publisher.example/archive.zip?signature=not-for-any-log")
+    except Exception:
+        pass
+"""
+
+# In a file named as one of the two that read the real Hub on purpose: nothing is refused there. Nothing is sent
+# either: the test only looks at what it was left.
+REAL_HUB_GUARDS_PROBE = """
+import aiohttp
+import httpx2
+import huggingface_hub
+import requests
+
+from planktonzilla.planktonzilla_dataset import backup_sources as bs
+
+
+def test_is_left_the_tools_hub_client_and_the_network():
+    assert bs.HfApi is huggingface_hub.HfApi
+    assert requests.adapters.HTTPAdapter.send.__qualname__ == "HTTPAdapter.send"
+    assert httpx2.HTTPTransport.handle_request.__qualname__ == "HTTPTransport.handle_request"
+    assert httpx2.AsyncHTTPTransport.handle_async_request.__qualname__ == "AsyncHTTPTransport.handle_async_request"
+    assert aiohttp.BaseConnector.connect.__qualname__ == "BaseConnector.connect"
+"""
+
+
+def test_the_network_guards_of_conftest_hold_for_every_test_but_those_that_read_the_real_hub(tmp_path):
+    # They are fixtures, so what they do to a test that never asks for them only shows in a run of its own: here, of
+    # files outside this repository's tests. The rule that exempts the files reading the real Hub is the one the
+    # token fixtures of conftest.py go by.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_guards_probe.py").write_text(GUARDS_PROBE, encoding="utf-8")
+    (tmp_path / "test_datasets.py").write_text(REAL_HUB_GUARDS_PROBE, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    environment.update(PYTHONIOENCODING="utf-8", HF_HUB_OFFLINE="1")
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", "-rfE", str(tmp_path)],
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+
+    report = run.stdout + run.stderr
+    verdicts = {
+        (line.split(" ", 1)[0], line.split("::", 1)[1].split(" ", 1)[0])
+        for line in report.splitlines()
+        if line.startswith(("FAILED ", "ERROR ")) and "::" in line
+    }
+    # Each test that reaches out fails where it does so, once, whichever client it sends through; one that swallows the
+    # refusal fails as it ends. Under the importers' DownloadManager, fsspec drops the refusal: the test fails on what
+    # the code made of the None it was handed instead, or as it ends where that was swallowed.
+    assert verdicts == {
+        ("FAILED", "test_builds_the_tools_hub_client"),
+        ("FAILED", "test_sends_a_request"),
+        ("ERROR", "test_sends_a_request_and_swallows_the_refusal"),
+        ("FAILED", "test_sends_a_request_through_httpx2"),
+        ("ERROR", "test_sends_a_request_through_httpx2_and_swallows_the_refusal"),
+        ("FAILED", "test_swallows_the_refusal_then_fails_with_an_exception_that_cannot_be_printed"),
+        ("FAILED", "test_swallows_a_refusal_then_fails_on_one_whose_address_begins_as_the_first_does"),
+        ("FAILED", "test_downloads_through_the_importers_download_manager"),
+        ("ERROR", "test_downloads_through_the_importers_download_manager_and_swallows_what_came_of_the_refusal"),
+    }, report
+    assert "6 failed, 4 passed, 3 errors" in report, report
+    assert "backup_sources.HfApi() was called" in report and "real HTTP request to https://publisher.example/data.zip" in report
+    # The refusal fsspec dropped is in the report all the same, as it would have read, and so is each one a test
+    # swallowed before it failed on something that does not name it: an exception that cannot be printed, which names
+    # nothing, or the refusal of an address that only begins as the swallowed one does. Three times, since no report
+    # repeats a refusal its failure names already. The exception that cannot be printed does not end the run either:
+    # every test above has a verdict.
+    assert report.count("Refused by no_real_http") == 3, report
+    for address in ("https://publisher.example/archive.zip", "https://publisher.example/unprintable.zip"):
+        assert f"This test was about to send a real HTTP request to {address}. No test may use the network." in report, report
+    assert "<exception str() failed>" in report and "INTERNALERROR" not in report, report
+
+
+# A request through each client, for an address that holds a user, a password and a signed query, and a refusal that
+# no test catches. The address is put together from pieces: a traceback quotes the lines of the test that failed.
+PRINTED_REFUSALS_PROBE = """
+import asyncio
+
+import aiohttp
+import httpx2
+import requests
+
+USER, PASSWORD, SIGNATURE = "made" + "-up-user", "made" + "-up-password", "made" + "-up-signature"
+ADDRESS = f"https://{USER}:{PASSWORD}@publisher.example/data.zip?signature={SIGNATURE}"
+
+
+def test_sends_a_request_through_requests():
+    requests.get(ADDRESS, timeout=5)
+
+
+def test_sends_a_request_through_httpx2():
+    httpx2.get(ADDRESS, timeout=5)
+
+
+def test_sends_a_request_through_httpx2_asynchronously():
+    async def send():
+        async with httpx2.AsyncClient() as client:
+            await client.get(ADDRESS, timeout=5)
+
+    asyncio.run(send())
+
+
+def test_sends_a_request_through_aiohttp():
+    async def send():
+        async with aiohttp.ClientSession() as session, session.get(ADDRESS) as response:
+            await response.read()
+
+    asyncio.run(send())
+"""
+
+
+def test_the_report_of_a_refused_request_holds_no_user_password_or_query_of_its_address(tmp_path):
+    # With the traceback of a test that failed, pytest prints the arguments of the frame that raised: the URL of the
+    # request, were that frame handed it. The run is as CI's: -v, and pytest's own way of printing tracebacks.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_printed_refusals_probe.py").write_text(PRINTED_REFUSALS_PROBE, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    environment.update(PYTHONIOENCODING="utf-8", HF_HUB_OFFLINE="1")
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-v", "-rfE", str(tmp_path)],
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+
+    report = run.stdout + run.stderr
+    failed = {line.split("::", 1)[1].split(" ", 1)[0] for line in report.splitlines() if line.startswith("FAILED ")}
+    assert failed == {
+        "test_sends_a_request_through_requests",
+        "test_sends_a_request_through_httpx2",
+        "test_sends_a_request_through_httpx2_asynchronously",
+        "test_sends_a_request_through_aiohttp",
+    }, report
+    assert "4 failed" in report, report
+    named = (
+        "This test was about to send a real HTTP request to https://publisher.example/data.zip. No test may use the network."
+    )
+    assert report.count(named) >= 4, report
+    for piece in ("made" + "-up-user", "made" + "-up-password", "made" + "-up-signature"):
+        assert piece not in report, report

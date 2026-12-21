@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.daplankton_importer.DAPlanktonDatasetImporter
 hf_dataset_name: daplankton
+backup_source: daplankton
 push_to_hub: true
 
 human_readable_name: "DAPlankton: Benchmark Dataset for Multi-instrument Plankton Recognition"

@@ -3,6 +3,8 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.GlobalUVP5NetDatasetImporter
 hf_dataset_name: globaluvp5net
+# The source's folder in the Hub backup is its registry name, not this file's.
+backup_source: global_uvp5
 push_to_hub: true
 
 human_readable_name: A global consistent database of plankton and detritus from in situ imaging by the Underwater Vision Profiler 5

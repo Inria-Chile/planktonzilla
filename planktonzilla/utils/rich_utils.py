@@ -13,8 +13,10 @@ import rich
 import rich.markdown
 import rich.syntax
 import rich.tree
+import yaml
 from hydra.core.hydra_config import HydraConfig
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
+from omegaconf._utils import get_omega_conf_dumper
 
 # from pytorch_lightning.utilities import rank_zero_only
 from rich.prompt import Prompt
@@ -22,6 +24,87 @@ from rich.prompt import Prompt
 from planktonzilla.utils.logger import get_pylogger
 
 log = get_pylogger(__name__)
+
+# What the config tree shows in place of a credential that is set. One fixed text, so
+# that it tells nothing of the value: not its length, not how it starts.
+HIDDEN_CREDENTIAL = "<set, not shown>"
+
+
+def _names_a_credential(key: Any) -> bool:
+    """Whether a configuration keeps a credential under ``key``: ``token``, or a key ending in ``_token``.
+
+    The whole key, lower-cased, and not the word anywhere in it: ``hf_token`` and
+    ``hub_token`` hold a secret, while ``include_tokens_per_second``, ``tokenizer`` and
+    ``max_new_tokens`` are ordinary settings, which the tree must go on showing.
+    """
+    name = str(key).lower()
+    return name == "token" or name.endswith("_token")
+
+
+def _hide_credentials(content: Any) -> bool:
+    """Replace every credential that is set in ``content`` by :data:`HIDDEN_CREDENTIAL`, at any depth.
+
+    ``content`` is a plain container, the copy ``OmegaConf.to_container`` made of a part
+    of the configuration: it is changed in place, and the configuration is not touched.
+    A credential that is null stays null. That none is set is worth seeing, and gives
+    nothing away.
+
+    Returns:
+        Whether anything was replaced.
+    """
+    hidden = False
+    if isinstance(content, dict):
+        for key, value in content.items():
+            if not _names_a_credential(key):
+                hidden = _hide_credentials(value) or hidden
+            elif value is not None:
+                content[key] = HIDDEN_CREDENTIAL
+                hidden = True
+    elif isinstance(content, list):
+        for value in content:
+            hidden = _hide_credentials(value) or hidden
+    return hidden
+
+
+def _field_content(field: Any, value: Any, resolve: bool) -> str:
+    """The text of one top-level field of the config tree, with no credential in it.
+
+    The text is the one the tree always had, a group as ``OmegaConf.to_yaml`` renders it
+    and anything else as ``str`` does, except for the value of a credential that is set.
+
+    Args:
+        field: The key of the field.
+        value: ``cfg[field]``.
+        resolve: Whether the references of a group are resolved.
+    """
+    if _names_a_credential(field):
+        return str(value) if value is None else HIDDEN_CREDENTIAL
+
+    if isinstance(value, DictConfig):
+        # OmegaConf.to_yaml in its two steps, a plain container and then the dumper
+        # to_yaml itself uses, with its options, and the credentials hidden in between:
+        # the text is the one to_yaml gave, less the credentials. to_yaml on the hidden
+        # copy would not do. It makes a config of the copy again, which reads a resolved
+        # text holding "${" as a reference and fails on one that is not a valid
+        # reference, where the tree has always printed such a text as it is.
+        shown = OmegaConf.to_container(value, resolve=resolve, enum_to_str=True)
+        _hide_credentials(shown)
+        return yaml.dump(
+            shown,
+            default_flow_style=False,
+            allow_unicode=True,
+            sort_keys=False,
+            Dumper=get_omega_conf_dumper(),
+        )
+
+    if isinstance(value, ListConfig):
+        # str() shows the items of a list as they are written, whatever `resolve` says,
+        # so nothing is resolved for the copy either.
+        shown = OmegaConf.to_container(value, resolve=False)
+        if _hide_credentials(shown):
+            return str(shown)
+
+    return str(value)
 
 
 # @rank_zero_only
@@ -31,6 +114,15 @@ def print_config_tree(
     save_to_file: bool = False,
 ) -> None:
     """Print a DictConfig as a Rich tree, with fields ordered alphabetically by key.
+
+    A value under a key that names a credential (``token``, or a key ending in
+    ``_token``, whatever its case) is never rendered, at any depth: the tree reads
+    ``null`` where none is set and :data:`HIDDEN_CREDENTIAL` where one is, on the terminal
+    and in the file alike. ``extras`` prints this tree resolved for every command that
+    runs under ``task_wrapper``, and resolved, ``hf_token: ${oc.env:HF_TOKEN, null}`` is
+    the token itself, in two places people paste into an issue or hand to a colleague.
+    Without ``resolve`` a reference under such a key is hidden too: unresolved it is
+    text of the configuration, which can hold a literal. ``cfg`` is not modified.
 
     Args:
         cfg (DictConfig): Configuration composed by Hydra.
@@ -61,13 +153,7 @@ def print_config_tree(
     for field in queue:
         branch = tree.add(field, style=style, guide_style=style)
 
-        config_group = cfg[field]
-        if isinstance(config_group, DictConfig):
-            branch_content = OmegaConf.to_yaml(config_group, resolve=resolve)
-        else:
-            branch_content = str(config_group)
-
-        branch.add(rich.syntax.Syntax(branch_content, "yaml"))
+        branch.add(rich.syntax.Syntax(_field_content(field, cfg[field], resolve), "yaml"))
 
     # print config tree
     rich.print(tree)

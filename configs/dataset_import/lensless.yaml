@@ -3,6 +3,7 @@ defaults:
 
 _target_: planktonzilla.dataset_import.dataset_importer.LenslessDatasetImporter
 hf_dataset_name: lensless
+backup_source: lensless
 push_to_hub: true
 human_readable_name: Lensless Freshwater Plankton Dataset
 description: A mixture of ten freshwater plankton species imaged with a lensless microscope designed for in situ data collection.
