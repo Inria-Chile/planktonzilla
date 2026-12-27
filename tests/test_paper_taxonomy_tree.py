@@ -353,6 +353,11 @@ def test_a_bar_with_nothing_in_its_way_is_where_it_would_be_in_a_tree_without_sp
     columns = layout(build_tree({("a",): 60.0, ("a", "child"): 2.0}))
     (child,) = columns[1]
     assert 0.5 * (child.y0 + child.y1) == pytest.approx(1.0 / 62)
+    # What belongs to the second child is below all that belongs to the first: the 41st and 42nd of 62 labels.
+    columns = layout(build_tree({("a", "elder"): 40.0, ("a", "younger", "grandchild"): 2.0, ("a",): 20.0}))
+    check_layout(columns)
+    (grandchild,) = columns[2]
+    assert 0.5 * (grandchild.y0 + grandchild.y1) == pytest.approx(41.0 / 62)
 
 
 def test_bars_that_would_overlap_are_moved_as_little_as_their_weights_allow():

@@ -181,10 +181,12 @@ def test_encode_classes_without_a_template_encodes_the_lineage_itself(model):
     assert not np.allclose(text.numpy(), with_prompt, atol=1e-3)
 
 
-def test_encode_classes_in_batches_is_the_same(model):
+@pytest.mark.parametrize("batch_size", [1, 4, 5])
+def test_encode_classes_in_batches_is_the_same(model, batch_size):
+    """Batches of 5 leave one class for the last one."""
     whole = encode_classes(model, stub_tokenizer, CLASS_NAMES, device="cpu")
     tokenizer = RecordingTokenizer()
-    in_batches = encode_classes(model, tokenizer, CLASS_NAMES, device="cpu", batch_size=4)
+    in_batches = encode_classes(model, tokenizer, CLASS_NAMES, device="cpu", batch_size=batch_size)
 
     assert len(tokenizer.texts) == len(CLASS_NAMES)
     np.testing.assert_allclose(in_batches.numpy(), whole.numpy(), rtol=1e-5, atol=1e-6)
@@ -284,6 +286,28 @@ def test_the_batch_size_does_not_change_the_result(model, samples):
     np.testing.assert_allclose(small_batches.features, one_batch.features, rtol=1e-5, atol=1e-5)
     assert small_batches.predictions["all"].tolist() == one_batch.predictions["all"].tolist()
     assert small_batches.row_idx.tolist() == one_batch.row_idx.tolist()
+
+
+def test_the_transform_of_a_clip_model_is_given_the_image_as_stored(model, samples):
+    """It converts to RGB itself, after its resizing. A classifier's is given RGB images, as in training."""
+    transform = RecordingTransform()
+
+    clip_embed(model, transform, samples, batch_size=5, num_workers=0, device="cpu", progress=False)
+
+    assert transform.modes == [sample["image"].mode for sample in samples]
+    assert set(transform.modes) == {"L", "RGB"}
+
+
+def test_a_clip_model_left_in_training_mode_is_run_as_for_evaluation(samples):
+    class WithDropout(StubClip):
+        def encode_image(self, pixel_values):
+            return nn.functional.dropout(super().encode_image(pixel_values), 0.5, self.training)
+
+    left_training = WithDropout().train()
+
+    result = clip_embed(left_training, stub_preprocess, samples, num_workers=0, device="cpu", progress=False)
+
+    np.testing.assert_allclose(result.features, direct_features(StubClip(), samples), rtol=1e-5, atol=1e-5)
 
 
 def test_limit_keeps_the_first_samples(model, samples):
@@ -452,6 +476,18 @@ def test_classifier_embed_returns_the_input_of_the_head_and_the_largest_logit(sa
     # As in training (`image.convert("RGB")`), whatever the mode of the stored image.
     assert {sample["image"].mode for sample in samples} == {"L", "RGB"}
     assert set(transform.modes) == {"RGB"}
+
+
+def test_a_classifier_left_in_training_mode_is_run_as_for_evaluation(samples):
+    classifier = tiny_classifier()
+    options = {"num_workers": 0, "device": "cpu", "progress": False}
+    expected = classifier_embed(classifier, centred_preprocess, samples, **options)
+    classifier.model[0].append(nn.Dropout(0.5))
+
+    result = classifier_embed(classifier.train(), centred_preprocess, samples, **options)
+
+    np.testing.assert_allclose(result.features, expected.features, rtol=1e-5, atol=1e-6)
+    assert result.predictions["all"].tolist() == expected.predictions["all"].tolist()
 
 
 def test_classifier_embed_needs_the_feature_before_the_head(samples):
