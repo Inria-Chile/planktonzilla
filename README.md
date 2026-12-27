@@ -931,7 +931,16 @@ uv run pz_train dataset=isiisnet model=resnet50 custom_loss=focal
 
 # Override training parameters
 uv run pz_train dataset=isiisnet model=resnet18 training_arguments.num_train_epochs=10 training_arguments.learning_rate=1e-4
+
+# Resume a run that stopped: its own overrides again, and one of its checkpoints
+uv run pz_train dataset=isiisnet model=resnet18 resume_from_ckpt_path=logs/train/runs/2026-06-01_09-30-00_local/checkpoint-5000
 ```
+
+A resumed run goes on from the step of the checkpoint, in a run directory of its own. The checkpoints
+written by default hold the weights and the step count, but no optimizer, scheduler or RNG state
+(`training_arguments.save_only_model: true`, to save disk space), so the optimizer starts fresh and the
+learning-rate schedule starts again. To be able to resume a run in full, start it with
+`training_arguments.save_only_model=false`; its checkpoints then take about three times the space.
 
 ### Configuration system
 

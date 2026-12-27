@@ -25,6 +25,7 @@ import torch.multiprocessing
 torch.multiprocessing.set_sharing_strategy("file_system")
 
 import os
+from pathlib import Path
 
 import hydra
 import numpy as np
@@ -37,7 +38,8 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from transformers import AutoModelForImageClassification, Trainer, TrainingArguments, set_seed
+from transformers import AutoModelForImageClassification, Trainer, TrainerState, TrainingArguments, set_seed
+from transformers.trainer_utils import get_last_checkpoint
 
 from planktonzilla.clip_model import ClipClassifier
 from planktonzilla.dataset import DatasetWrapper
@@ -282,6 +284,75 @@ def warn_if_label_smoothing_is_ignored(cfg, training_args) -> bool:
     return False
 
 
+def check_resume_checkpoint(cfg) -> str | None:
+    """Check the checkpoint `resume_from_ckpt_path` names, and log what a run resumed from it goes on with.
+
+    `Trainer` opens the checkpoint only when training starts, after the dataset has been prepared, so a path
+    it cannot resume from is refused here.
+
+    Nor does it report what the checkpoint lacks. With `save_only_model: true`, the default here, a checkpoint
+    is the weights and `trainer_state.json`, without optimizer, scheduler or RNG state. `Trainer` then carries
+    on the step count with a fresh optimizer and the learning-rate schedule back at its first step, silently.
+
+    Returns:
+        The absolute path of the checkpoint, or None when nothing is resumed: no key, or no training.
+
+    Raises:
+        FileNotFoundError: if the directory does not exist.
+        ValueError: if it holds no checkpoint that `Trainer` can resume from.
+    """
+    if not cfg.get("resume_from_ckpt_path"):
+        return None
+
+    checkpoint = Path(str(cfg.resume_from_ckpt_path)).absolute()
+    if not checkpoint.is_dir():
+        raise FileNotFoundError(f"resume_from_ckpt_path: there is no directory «{checkpoint}».")
+
+    state_file = checkpoint / "trainer_state.json"
+    if not state_file.is_file():
+        if last_checkpoint := get_last_checkpoint(checkpoint):
+            raise ValueError(
+                f"resume_from_ckpt_path: «{checkpoint}» holds checkpoints but is not one. Name the one to resume "
+                f"from, for example «{last_checkpoint}»."
+            )
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» holds no complete checkpoint: trainer_state.json, which is "
+            f"written last, is missing."
+        )
+    try:
+        state = TrainerState.load_from_json(str(state_file))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"resume_from_ckpt_path: «{state_file}» cannot be read: {error}") from error
+
+    # The weights of the whole model, in one file or in shards. Adapters alone are not enough: `Trainer` loads
+    # them only into a `PeftModel`, and `train` adds them with `model.add_adapter`, which does not make one.
+    if not [*checkpoint.glob("model.safetensors*"), *checkpoint.glob("pytorch_model*")]:
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» holds no model weights (model.safetensors). A run with `peft` "
+            f"saves its adapters alone, and training cannot be resumed from those."
+        )
+
+    if not cfg.training_arguments.get("do_train", False):
+        log.warning(
+            f"⚠️ resume_from_ckpt_path has NO effect with training_arguments.do_train=false: only training loads "
+            f"the checkpoint, so this run works on the base model, not on «{checkpoint}»."
+        )
+        return None
+
+    log.info(f"Resuming from «{checkpoint}», written at step {state.global_step} of {state.max_steps}.")
+    if any(checkpoint.glob("optimizer*")) and (checkpoint / "scheduler.pt").is_file():
+        log.info("The checkpoint holds the optimizer and scheduler state as well: both go on from there.")
+    else:
+        log.warning(
+            f"⚠️ The checkpoint holds the weights and the step count, but no optimizer, scheduler or RNG state "
+            f"(save_only_model=true leaves them out). Training goes on from step {state.global_step} with a fresh "
+            f"optimizer and a learning-rate schedule that starts again, warmup included, and so stops "
+            f"{state.global_step} steps short of its end. The result will differ from that of an uninterrupted "
+            f"run; only checkpoints written with training_arguments.save_only_model=false resume in full."
+        )
+    return str(checkpoint)
+
+
 def should_evaluate_test_split(cfg, training_args) -> bool:
     """Whether this run may read the TEST split. Defaults to False.
 
@@ -393,6 +464,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         Tuple[dict, dict]: Dict with metrics and dict with all instantiated objects.
     """
 
+    # First, so that a checkpoint that cannot be resumed is refused before anything is prepared.
+    resume_checkpoint = check_resume_checkpoint(cfg)
+
     # set seed for random number generators in pytorch, numpy and python.random
 
     validate_environment(cfg)
@@ -498,8 +572,10 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     else:
         training_args.push_to_hub = False
 
-    if cfg.get("resume_from_ckpt_path"):
-        training_args.resume_from_checkpoint = cfg.resume_from_ckpt_path
+    if resume_checkpoint:
+        # For the record: trackers log the training arguments. `Trainer` itself does not read this field, it
+        # resumes from the argument of `train()` below.
+        training_args.resume_from_checkpoint = resume_checkpoint
 
     # Loss function
     custom_loss = None
@@ -574,7 +650,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
 
     if training_args.do_train:
         log.info("Training start.")
-        train_results = trainer.train()
+        train_results = trainer.train(resume_from_checkpoint=resume_checkpoint) if resume_checkpoint else trainer.train()
         train_metrics = train_results.metrics
         log.info("Done training.")
         if training_args.do_eval:
