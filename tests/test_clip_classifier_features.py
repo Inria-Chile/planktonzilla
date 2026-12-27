@@ -46,6 +46,8 @@ def factory(monkeypatch):
     state = SimpleNamespace(tower=vit_tower, calls=[])
 
     def create_model_and_transforms(name, pretrained=None, **options):
+        # Whether a model whose weights are missing is refused is not what these tests are about.
+        options.pop("require_pretrained", None)
         state.calls.append((name, pretrained, options))
         return SimpleNamespace(visual=state.tower()), None, None
 

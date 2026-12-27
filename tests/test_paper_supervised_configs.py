@@ -298,6 +298,8 @@ def tiny_tower(monkeypatch):
     calls: list[tuple] = []
 
     def create_model_and_transforms(name, pretrained=None, **options):
+        # Whether a model whose weights are missing is refused is not what these tests are about.
+        options.pop("require_pretrained", None)
         calls.append((name, pretrained, options))
         visual = VisionTransformer(image_size=32, patch_size=16, width=32, layers=1, heads=2, mlp_ratio=2.0, output_dim=16)
         return SimpleNamespace(visual=visual), None, None

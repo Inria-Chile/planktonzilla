@@ -879,7 +879,7 @@ The presets pin the rest:
 | Activation of the OpenAI tower | QuickGELU | those weights were trained with it, and `ClipClassifier` forces it for the `openai` tag. The CLIP fine-tuning from the same weights does not ([above](#the-clip-models-table-5)). |
 | Head, trained layers | one linear layer on the tower's output before the CLIP projection; nothing frozen | `head_type: linear`, `freeze_backbone: false`, the training defaults |
 | Loss | cross-entropy (`CrossEntropyLossHF`), `label_smoothing` 0, no class weights | "supervised models are trained using a cross-entropy loss" |
-| Numeric precision | `fp16` | the training default when the paper's runs were made (the `precision` key came in August 2026; its default, `auto`, asks for bf16 on an H100). The presets ask for fp16 with the key and in `training_arguments`, and it takes both to change it: with transformers 5.27.1 the `Trainer` runs in the mode `training_arguments` names, whatever the key says |
+| Numeric precision | `fp16` | the training default when the paper's runs were made (the `precision` key came in August 2026; its default, `auto`, asks for bf16 on an H100). The presets ask for fp16 with the key and in `training_arguments`: to train in another precision, change both |
 | Optimizer | AdamW, β 0.9 and 0.999, ε 1e-8 | the `Trainer`'s default |
 | What the weight decay applies to | every weight matrix, the patch embedding and the head included, and the class and position embeddings; not the biases nor the LayerNorm parameters (ViT-B/16: 85,969,152 parameters decayed, 123,261 not) | the `Trainer`'s grouping |
 | Schedule | linear warm-up over the 1,000 steps, then a half cosine to zero at the last step | the `Trainer`'s `cosine` |

@@ -31,6 +31,6 @@ images_per_step: 64
 # The paper does not give the numeric precision. fp16 is what the training defaults said when
 # the paper's runs were made; today's default of this key (`auto`) asks for bf16 on the H100s
 # the paper used. Pinned so that the record of the run does not move with the default. The
-# training arguments of the preset say fp16 as well (`fp16: true`, from default.yaml), and with
-# transformers 5.27.1 that is the mode the Trainer runs in: another precision takes both.
+# training arguments of the preset say fp16 as well (`fp16: true`, from default.yaml): to train in
+# another precision, change both.
 precision: fp16
