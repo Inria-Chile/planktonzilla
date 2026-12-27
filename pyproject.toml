@@ -85,6 +85,10 @@ pz_verify_labels = 'planktonzilla.planktonzilla_dataset.utils.verify_label_consi
 # planktonzilla_taxonomy.csv by four stated rules, copying every other byte. A dry run unless
 # --write. Reading a workbook needs openpyxl, which is in the dev group below.
 pz_apply_curation = 'planktonzilla.planktonzilla_dataset.utils.apply_taxonomy_curation:main'
+# One sub-command per element of the paper (arXiv:2606.00080): dataset statistics, Figures 1-4,
+# the experimental splits, the evaluation protocol and Tables 2, 3 and 7. `pz_paper --help`
+# lists them; docs/REPRODUCING_THE_PAPER.md walks through them.
+pz_paper = 'planktonzilla.paper.cli:main'
 
 [dependency-groups]
 dev = [

@@ -360,6 +360,29 @@ def test_the_paper_members_read_the_directory_the_exporter_writes_by_default(mon
     assert Path(cfg.shards_dir).relative_to(cfg.paths.root_dir) == DEFAULT_CLIP_DIR
 
 
+def test_the_paper_members_follow_the_exporter_to_another_root(monkeypatch, tmp_path):
+    """On a cluster the shards go to a scratch file system through PZ_PAPER_ROOT: the run must look there too."""
+    from planktonzilla.paper.cli import Layout
+
+    monkeypatch.setenv("PZ_PAPER_ROOT", str(tmp_path / "scratch"))
+
+    cfg = _compose("clip_pretrain=paper_vit_b16_openai")
+
+    assert Path(cfg.shards_dir) == Layout().clip == tmp_path / "scratch" / "clip"
+
+
+def test_a_root_set_to_nothing_is_no_root_for_the_run_as_for_the_exporter(monkeypatch):
+    """`export PZ_PAPER_ROOT=` in a job script: the exporter then writes under data/paper, and the run must look there."""
+    from planktonzilla.paper.cli import Layout
+
+    monkeypatch.setenv("PZ_PAPER_ROOT", "")
+
+    cfg = _compose("clip_pretrain=paper_vit_b16_openai")
+
+    assert Path(cfg.shards_dir) == Layout().clip.resolve()
+    assert Path(cfg.shards_dir).name == "clip" and Path(cfg.shards_dir).parent.name == "paper"
+
+
 def test_the_shard_patterns_and_the_sample_counts_come_from_the_directory(export):
     """A pattern written by hand goes stale with the export: one shard short trains on less without a word."""
     args = _upstream_args("clip_pretrain=paper_vit_b16_openai", f"shards_dir={export}")

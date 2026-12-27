@@ -199,6 +199,34 @@ def test_the_dataset_follows_the_directories_of_pz_paper(monkeypatch):
     assert composed("paper_supervised_vit_l14").dataset.name == "/copies/splits"
 
 
+def test_the_training_configuration_and_the_command_line_agree_on_the_directory(monkeypatch, tmp_path):
+    from planktonzilla.paper import cli
+
+    assert (cli.ROOT_ENV, cli.DATA_ENV) == ("PZ_PAPER_ROOT", "PZ_PAPER_DATA")
+    root, data = str(tmp_path / "root"), str(tmp_path / "data")
+    cases = (
+        {},
+        {"PZ_PAPER_ROOT": root},
+        {"PZ_PAPER_DATA": data},
+        {"PZ_PAPER_ROOT": root, "PZ_PAPER_DATA": data},
+        # Set to nothing, as `PZ_PAPER_DATA=${SCRATCH:-}` leaves it in a job script: unset, for both.
+        {"PZ_PAPER_ROOT": ""},
+        {"PZ_PAPER_DATA": ""},
+        {"PZ_PAPER_ROOT": "", "PZ_PAPER_DATA": ""},
+        {"PZ_PAPER_ROOT": root, "PZ_PAPER_DATA": ""},
+        {"PZ_PAPER_ROOT": "", "PZ_PAPER_DATA": data},
+    )
+    seen = set()
+    for variables in cases:
+        with monkeypatch.context() as patch:
+            for variable, value in variables.items():
+                patch.setenv(variable, value)
+            written = cli.Layout(cli.default_root()).experiment
+            assert Path(composed("paper_supervised_vit_b16").dataset.name) == written, variables
+            seen.add(written)
+    assert seen == {REPOSITORY / "data" / "paper" / "experiment", tmp_path / "root" / "experiment", tmp_path / "data"}
+
+
 @pytest.mark.parametrize("name", EXPERIMENTS)
 def test_images_are_resized_and_normalised_with_the_statistics_of_clip(name):
     cfg = composed(name)
