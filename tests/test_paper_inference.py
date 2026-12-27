@@ -188,7 +188,7 @@ def test_encode_classes_in_batches_is_the_same(model):
     in_batches = encode_classes(model, tokenizer, CLASS_NAMES, device="cpu", batch_size=4)
 
     assert len(tokenizer.texts) == len(CLASS_NAMES)
-    np.testing.assert_allclose(in_batches.numpy(), whole.numpy(), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(in_batches.numpy(), whole.numpy(), rtol=1e-5, atol=1e-6)
 
 
 # --------------------------------------------------------------------------------------
@@ -281,7 +281,8 @@ def test_the_batch_size_does_not_change_the_result(model, samples):
     one_batch = clip_embed(model, stub_preprocess, samples, batch_size=64, **options)
     small_batches = clip_embed(model, stub_preprocess, samples, batch_size=5, **options)
 
-    np.testing.assert_allclose(small_batches.features, one_batch.features, rtol=1e-6, atol=1e-6)
+    # Up to the rounding of single precision, which differs between batch sizes on some processors.
+    np.testing.assert_allclose(small_batches.features, one_batch.features, rtol=1e-5, atol=1e-5)
     assert small_batches.predictions["all"].tolist() == one_batch.predictions["all"].tolist()
     assert small_batches.row_idx.tolist() == one_batch.row_idx.tolist()
 
