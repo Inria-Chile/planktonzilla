@@ -20,3 +20,29 @@ defaults:
   - optional local: default.yaml
 
 task_name: "train_clip"
+
+# The three keys below are read by the front-end itself and never rendered into upstream's
+# arguments: only the `clip_pretrain` group is.
+
+# A directory of shards as `pz_paper export-clip` writes it: <shards_dir>/train/shard_00000.tar
+# ... and <shards_dir>/validation/shard_00000.tar ..., each with a sizes.json. When set,
+# clip_pretrain.train_data and clip_pretrain.val_data are derived from what the two directories
+# hold, and the sample counts from their sizes.json, wherever those keys are not given: no
+# brace pattern to write, and none to quote. An export of save_planktonzilla_for_clip.py has
+# the same shards and no sizes.json: give it clip_pretrain.train_num_samples and
+# clip_pretrain.val_num_samples.
+shards_dir: null
+
+# The number of images one optimizer step sees over all GPUs:
+#   processes x clip_pretrain.batch_size x clip_pretrain.accum_freq
+# When set, a launch that gives another number is refused before anything is loaded, with the
+# batch size that fits the allocation. `batch_size` is per GPU, so without this check the
+# same command on another number of GPUs trains another recipe without a word.
+global_batch_size: null
+
+# Print the upstream command this configuration renders to, and what a launch on this machine
+# would meet, then stop: the global batch it gives, a refusal for each check it would not pass
+# (the global batch, TensorBoard asked for and not installed), and for a model named by a Hub
+# repo (hf-hub:...) whether its starting weights are in the Hugging Face cache. Nothing is
+# loaded, downloaded or written.
+dry_run: false

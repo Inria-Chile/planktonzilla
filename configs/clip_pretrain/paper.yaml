@@ -1,0 +1,97 @@
+# @package _global_
+
+# The recipe shared by the four contrastive CLIP fine-tunings of the paper (arXiv:2606.00080,
+# section 3.1 "Training details" and Table 5 of appendix B): the caption of an image is its
+# taxonomic lineage, and the four runs differ by their starting weights only.
+#
+# Not a run by itself: it names no model. Select one of the four members that inherit it,
+#
+#   clip_pretrain=paper_vit_b16_openai      ViT-B/16 from OpenAI's CLIP
+#   clip_pretrain=paper_vit_b16_bioclip     ViT-B/16 from BioCLIP
+#   clip_pretrain=paper_vit_l14_laion2b     ViT-L/14 from the LAION-2B CLIP
+#   clip_pretrain=paper_vit_l14_bioclip2    ViT-L/14 from BioCLIP 2
+#
+# under torchrun, on 64 GPUs (scripts/train_clip_paper.sh is that launch for SLURM):
+#
+#   torchrun ... -m planktonzilla.clip_train.hydra_main clip_pretrain=paper_vit_b16_openai
+#
+# Every value a run depends on is written here, also where it is upstream's default today:
+# this file is the record of the recipe and must not move when a default does. For the same
+# reason it does not inherit default.yaml, and for one more: a `???` cannot take the place of
+# a value an inherited file has set, so a member that forgot its model would silently train
+# default.yaml's.
+#
+# Being `@package _global_`, the file can also set the two keys of the front-end that belong
+# to the recipe; the upstream flags are under `clip_pretrain`, as in default.yaml.
+
+# Table 5 "Batch size": what one optimizer step sees over all GPUs, 64 GPUs x 256 here. The
+# launch is refused when processes x batch_size x accum_freq gives another number, with the
+# batch size that fits the allocation (512 on 32 GPUs; batch_size=512 accum_freq=4 on 8).
+global_batch_size: 16384
+
+# Where `pz_paper export-clip` writes the training and validation shards: like the exporter,
+# under $PZ_PAPER_ROOT when that is set to something (set to nothing, it counts as unset for
+# both). The two patterns and the two sample counts are derived from what the directory holds;
+# clip_pretrain.train_data and clip_pretrain.val_data, given explicitly, win.
+shards_dir: ${nonempty_env:PZ_PAPER_ROOT,${paths.data_dir}paper}/clip
+
+clip_pretrain:
+  model: ???                # the member's
+  pretrained: null          # the member's, for a model named by architecture
+  name: ???                 # the member's: the run directory under paths.log_dir
+
+  train_data: ???           # from shards_dir
+  val_data: ???             # from shards_dir; model selection needs it
+  train_num_samples: null   # from <shards_dir>/train/sizes.json
+  val_num_samples: null     # from <shards_dir>/validation/sizes.json
+  dataset_type: webdataset
+
+  # Table 5. The input size, 224 x 224, is the models' own (vision_cfg.image_size).
+  lr: 1e-4
+  wd: 0.2                   # on weights only: upstream exempts gains, biases and logit_scale
+  warmup: 1000              # optimizer steps
+  lr_scheduler: cosine
+  epochs: 100
+  batch_size: 256           # per GPU
+  accum_freq: 1
+
+  # Not in the paper. The authors' launcher (scripts/train_clip.sh) sets the seed, the workers
+  # and the three switches that end this block; the others it leaves to upstream, and are
+  # written here as open_clip 3.3.0 defaults them.
+  opt: adamw
+  beta1: 0.9
+  beta2: ???                # the member's: upstream derives it from the spelling of `model`
+  eps: ???                  # the member's, likewise
+  precision: amp
+  seed: 0
+  workers: 4                # per GPU; an epoch is rounded up to a multiple of it, in batches
+  local_loss: true
+  gather_with_grad: true
+  grad_checkpointing: true
+
+  # The preprocessing the four released models declare (their open_clip_config.json): pinned,
+  # so that training, the exported config and the evaluation normalise alike. It is what
+  # three of the four starting points use anyway; see paper_vit_l14_laion2b.yaml for the one
+  # it changes.
+  image_mean: [0.48145466, 0.4578275, 0.40821073]
+  image_std: [0.26862954, 0.26130258, 0.27577711]
+  image_interpolation: bicubic
+  image_resize_mode: shortest
+
+  # No QuickGELU, also for the OpenAI weights: the released configs have no `quick_gelu`.
+  force_quick_gelu: false
+  # Upstream's default augmentation, RandomResizedCrop(224, scale=(0.9, 1.0)), and nothing
+  # else. `clip_pretrain.aug_cfg={trivial_augment:true}` adds TrivialAugmentWide.
+  aug_cfg: null
+
+  # "Model selection is based on the highest Macro-F1 score on the validation set": the score
+  # (val_f1) is written to <run>/checkpoints/results.jsonl after every epoch, and a checkpoint
+  # every five, so twenty epochs can be selected. `pz_select_clip_checkpoint <run>` names the
+  # best of them and `pz_export_clip <run>` writes it as the released models are laid out.
+  val_frequency: 1
+  save_frequency: 5
+  log_every_n_steps: 100
+
+  # `clip_pretrain.resume=latest` continues an interrupted run of the same name from its last
+  # checkpoint; without it, a run directory that exists is refused.
+  resume: null

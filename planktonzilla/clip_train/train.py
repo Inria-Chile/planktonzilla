@@ -1,14 +1,19 @@
 """
 (c) Inria
 
-Training-step and evaluation helpers for the CLIP contrastive pretraining path.
+Validation for the CLIP contrastive pretraining path.
 
-This module mirrors ``open_clip_train.train`` but carries the planktonzilla
-overrides that ``planktonzilla.clip_train.main._patch_upstream`` injects into
-the upstream namespace: ``evaluate`` reports classification precision/recall/F1
-(macro) instead of retrieval R@k, and the train loop supports gradient
-accumulation, ``torch.compile`` step strategies, NaFlex loss scaling, and a
-``TrainState`` carrier for checkpoint counters.
+Only ``evaluate`` is used: ``planktonzilla.clip_train.main._patch_upstream`` installs it in
+place of upstream's, so that each epoch is scored by classification precision/recall/F1
+(macro, over the distinct captions of the validation set) instead of retrieval R@k. Its
+``val_f1`` is the score the paper selects a checkpoint by, which
+``planktonzilla.clip_train.select`` reads back.
+
+The training loop of this path is upstream's ``open_clip_train.train.train_one_epoch``. The
+train-step helpers above ``evaluate`` (``TrainState``, ``train_one_epoch`` and what they call)
+are installed nowhere and called by nothing: they are written against a task-based upstream
+API (``task.trainable_module``, ``get_autocast(..., fsdp=...)``) that the pinned
+``open-clip-torch`` 3.x does not have.
 """
 
 import json
@@ -497,9 +502,11 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
 
     This is the planktonzilla override that replaces upstream retrieval R@k metrics:
     it derives per-class predictions by matching image features against the unique
-    text-token classes in the validation set. Runs on the master rank only (other
-    ranks return an empty dict early); the master path uses the unwrapped module to
-    avoid enqueuing unmatched NCCL collectives that would deadlock the post-eval
+    text-token classes in the validation set. A class is therefore one distinct caption
+    of the validation set, a whole lineage in the paper's export, and the three scores
+    are flat over those classes, not per taxonomic rank. Runs on the master rank only
+    (other ranks return an empty dict early); the master path uses the unwrapped module
+    to avoid enqueuing unmatched NCCL collectives that would deadlock the post-eval
     barrier. Side effects on the master rank: logs metrics, optionally writes
     ``results.jsonl`` under ``args.checkpoint_path`` (when ``args.save_logs``), and
     logs to TensorBoard / Weights & Biases.
@@ -516,6 +523,11 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
     Returns:
         A metrics dict (``clip_val_loss``, ``val_precision``, ``val_recall``,
         ``val_f1``, plus zero-shot metrics); empty on non-master ranks.
+
+    Raises:
+        RuntimeError: If the validation loader yields nothing. Upstream skips a shard it
+            cannot read with a warning only, so a wrong ``--val-data`` trains a whole
+            epoch before it shows.
     """
     from sklearn.metrics import f1_score, precision_score, recall_score
 
@@ -581,25 +593,34 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
                         cumulative_gen_loss += gen_loss * batch_size
                         _logger.info(f"Generative Loss: {cumulative_gen_loss / num_samples:.6f}\t")
 
+            if not num_samples:
+                raise RuntimeError(
+                    f"No validation sample was read from --val-data {args.val_data}: no shard of that name could be "
+                    "read. A missing or unreadable shard is skipped with a warning only, so look for one above."
+                )
+            if samples_per_val and num_samples != samples_per_val:
+                _logger.warning(
+                    f"Read {num_samples} validation samples where {samples_per_val} are announced (--val-num-samples): "
+                    "the scores of this epoch are over another set than the one announced. A missing or unreadable "
+                    "shard is skipped with a warning only."
+                )
+
             # Classification metrics
             imgs_features_val = torch.cat(imgs_features_val)
             imgs_features_val /= imgs_features_val.norm(dim=-1, keepdim=True)
 
             txt_tokens_val = torch.cat(txt_tokens_val)
-            txt_unique_tokens_val = torch.unique(txt_tokens_val, dim=0)
+            # The class of a sample is the index of its caption among the distinct ones.
+            # `return_inverse` gives it directly; comparing every sample with every class,
+            # token by token, takes samples x classes x context length bytes, 16 GB for the
+            # paper's validation split.
+            txt_unique_tokens_val, class_targets = torch.unique(txt_tokens_val, dim=0, return_inverse=True)
 
             txt_unique_features_val = model_no_ddp.encode_text(txt_unique_tokens_val.to(device))
             txt_unique_features_val /= txt_unique_features_val.norm(dim=-1, keepdim=True)
             txt_unique_features_val = txt_unique_features_val.cpu()
 
             class_preds = (100.0 * imgs_features_val @ txt_unique_features_val.T).softmax(dim=-1).argmax(1).cpu()
-            class_targets = (
-                (txt_tokens_val.unsqueeze(1) == txt_unique_tokens_val.unsqueeze(0))
-                .all(dim=-1)
-                .to(torch.int64)
-                .argmax(dim=1)
-                .cpu()
-            )
 
             precision = precision_score(class_targets, class_preds, average="macro", zero_division=0)
             recall = recall_score(class_targets, class_preds, average="macro", zero_division=0)

@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -2006,6 +2007,89 @@ def as_a_shell_reads(command: str) -> list[str]:
     """The words a POSIX shell makes of a command line."""
     printed = subprocess.run(["sh", "-c", f"printf '%s\\0' {command}"], capture_output=True, check=True).stdout
     return printed.decode("utf-8").split("\0")[:-1]
+
+
+def test_the_override_points_a_paper_run_at_an_export(world, tmp_path):
+    """The chain as it is run: export, paste the override after ``pz_train_clip``, and the launcher finds the export.
+
+    The directory has spaces, a comma, an equals sign, parentheses and both quotes in its name: the shell
+    stops at some of them and Hydra at others, unless the override is quoted for both.
+    """
+    data = pytest.importorskip("open_clip_train.data")
+    webdataset = pytest.importorskip("webdataset")
+    directory = tmp_path / 'shards of run lr=1e-4, wd=0.2 (it\'s the "final" one)' / "clip"
+    report = experiment_data.export_clip_shards(world.data_dir, directory, shard_size=SHARD_SIZE)
+
+    overrides = experiment_data.clip_overrides(directory)
+    assert len(overrides) == 1
+    words = as_a_shell_reads(f"clip_pretrain=paper_vit_b16_openai {overrides[0]}")
+    assert words == ["clip_pretrain=paper_vit_b16_openai", *shlex.split(overrides[0])] and len(words) == 2
+
+    args = launched_with(*words)
+    assert args.model == "ViT-B-16"  # the paper preset, and nothing else on the command line
+    assert args.train_data == report["train"]["pattern"] == f"{directory.resolve()}/train/shard_{{00000..00004}}.tar"
+    assert args.val_data == report["validation"]["pattern"] == f"{directory.resolve()}/validation/shard_{{00000..00001}}.tar"
+    assert (args.train_num_samples, args.val_num_samples) == (70, 18)
+    assert (report["train"]["samples"], report["validation"]["samples"]) == (70, 18)
+    # Upstream, given what the launcher derived: the size of an epoch, and every caption of the split in its order.
+    assert data.get_dataset_size(args.train_data) == (70, 5)
+    assert data.get_dataset_size(args.val_data) == (18, 2)
+    for split, pattern in (("train", args.train_data), ("validation", args.val_data)):
+        samples = list(data.tarfile_to_samples_nothrow(webdataset.SimpleShardList(pattern)))
+        rows = world.manifest.rows(split)[metadata.ROW_INDEX].to_list()
+        assert [sample["txt"].decode("utf-8") for sample in samples] == [world.published.lineage(row) for row in rows]
+
+    # A relative path is the same directory, named in full: the run need not start where the export did.
+    assert experiment_data.clip_overrides(os.path.relpath(directory)) == overrides
+
+
+def test_a_split_of_one_shard_is_found_by_the_launcher_too(world, tmp_path):
+    """One thousand images a shard make one shard of each split of the miniature: the launcher names the file itself."""
+    braceexpand = pytest.importorskip("braceexpand")
+    directory = tmp_path / "clip"
+    report = experiment_data.export_clip_shards(world.data_dir, directory)
+    args = launched_with("clip_pretrain=paper_vit_l14_bioclip2", *shlex.split(experiment_data.clip_overrides(directory)[0]))
+    assert args.train_data == f"{directory.resolve()}/train/shard_00000.tar"
+    assert args.val_data == f"{directory.resolve()}/validation/shard_00000.tar"
+    assert list(braceexpand.braceexpand(report["train"]["pattern"])) == [args.train_data]
+    assert list(braceexpand.braceexpand(report["validation"]["pattern"])) == [args.val_data]
+    assert (args.train_num_samples, args.val_num_samples) == (70, 18)
+
+
+def test_the_override_is_one_word_for_the_shell_and_one_value_for_hydra(tmp_path):
+    from hydra import compose, initialize_config_dir
+
+    from planktonzilla.clip_train.hydra_main import CONFIG_DIR, CONFIG_NAME
+
+    # A path of plain characters is written as it is; any other is quoted for Hydra, then for the shell.
+    assert experiment_data.clip_overrides("/no-such-root/pz_v1.0/clip") == ["shards_dir=/no-such-root/pz_v1.0/clip"]
+    assert experiment_data.clip_overrides(Path("/no-such-root/my shards/clip")) == [
+        "'shards_dir=\"/no-such-root/my shards/clip\"'"
+    ]
+    assert experiment_data.clip_overrides("/no-such-root/lr=1e-4,wd=0.2") == ["'shards_dir=\"/no-such-root/lr=1e-4,wd=0.2\"'"]
+    assert experiment_data.clip_overrides('/no-such-root/a"b\\') == ['\'shards_dir="/no-such-root/a\\"b\\\\"\'']
+    assert experiment_data.clip_overrides("/no-such-root/${x}") == ["'shards_dir=\"/no-such-root/\\${x}\"'"]
+    assert experiment_data.clip_overrides("~/clip") == experiment_data.clip_overrides(Path.home() / "clip")
+
+    # Every printable character but the slash, and the sequences Hydra and OmegaConf give a meaning to.
+    printable = "".join(chr(code) for code in range(32, 127) if chr(code) != "/")
+    names = [f"a{printable[low : low + 24]}b" for low in range(0, len(printable), 24)]
+    names += ["é «plancton»", "tab\there", "two\nlines", "$HOME", "{a,b}", "a::b", "-x", " a ", "*"]
+    # One character apiece that Hydra does not take unquoted: it refuses the first and reads a sweep in the second.
+    names += ["lr=1e-4", "a,b"]
+    # An interpolation, and backslashes before one, before a quote and at the end.
+    names += ["${oc.env:HOME}", "\\${x}", "\\\\${x}\\", '\\"', '"${']
+    assert set(printable) <= set("".join(names))
+    directories = [tmp_path / name / "clip" for name in names]
+    overrides = [experiment_data.clip_overrides(directory) for directory in directories]
+    assert all(len(found) == 1 for found in overrides)
+    words = [shlex.split(found[0]) for found in overrides]
+    assert all(len(found) == 1 for found in words)
+    assert as_a_shell_reads(" ".join(found[0] for found in overrides)) == [found[0] for found in words]
+    with initialize_config_dir(version_base="1.3", config_dir=CONFIG_DIR, job_name="test_paper_experiment_data"):
+        for directory, (word,) in zip(directories, words, strict=True):
+            composed = compose(config_name=CONFIG_NAME, overrides=["clip_pretrain=paper_vit_b16_openai", word])
+            assert composed.shards_dir == str(directory.resolve()), directory.parent.name
 
 
 def test_the_defaults_are_those_of_the_published_exporter(world, tmp_path):

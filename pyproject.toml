@@ -59,6 +59,11 @@ pz_train = 'planktonzilla.train:main'
 # renders it to upstream open_clip_train CLI args, and launches. Under torchrun invoke the
 # module (`torchrun ... -m planktonzilla.clip_train.hydra_main`) rather than this script.
 pz_train_clip = 'planktonzilla.clip_train.hydra_main:main'
+# Model selection and export of a pz_train_clip run (docs/REPRODUCING_THE_PAPER.md): the saved
+# epoch with the highest validation macro-F1, and that checkpoint as an open_clip folder in the
+# layout of the released models. Nothing is uploaded unless --push-to-hub is given.
+pz_select_clip_checkpoint = 'planktonzilla.clip_train.select:main'
+pz_export_clip = 'planktonzilla.clip_train.export:main'
 pz_planktonzilla = 'planktonzilla.planktonzilla_dataset.make_planktonzilla:main'
 # DEPRECATED, removed in the next minor release: both are subsumed by pz_planktonzilla
 # (full build == the bare command; taxonomy re-sync == base=hub sources=[]).

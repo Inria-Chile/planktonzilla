@@ -6,10 +6,11 @@ Overrides:
 
 Why:
     See planktonzilla/clip_train/__init__.py module docstring.
-    The audit found nothing in open_clip_train/* needs to be re-implemented;
-    we delegate to the upstream PyPI package's open_clip_train.main verbatim.
-    The wrapper exists to apply planktonzilla-specific env setup (currently:
-    tf32 per audit Q6) before invoking the upstream argparse + train loop.
+    Nothing in open_clip_train/* needs to be re-implemented; we delegate to the
+    upstream PyPI package's open_clip_train.main verbatim. The wrapper exists to
+    install the two planktonzilla overrides (the validation metric and the
+    training transform) before invoking the upstream argparse + train loop, and
+    to turn upstream's refusal to start a run into a failing exit status.
 
 Remove when:
     Same condition as the parent subpackage docstring.
@@ -17,18 +18,18 @@ Remove when:
 
 from __future__ import annotations
 
+import sys
+
 
 def _setup_planktonzilla_env() -> None:
     """Apply planktonzilla-specific pre-launch env adjustments.
 
-    Per docs/open_clip_audit.md Q6 (ABSORB-02), the vendored open_clip_train
-    set ``torch.backends.cuda.matmul.allow_tf32 = True`` at startup. This
-    is the only behavioral non-default planktonzilla's pz_train pipeline
-    didn't reproduce. cudnn settings already match HF Trainer defaults.
-
-    For the CLIP-pretraining workflow, opt-in via the PLANKTONZILLA_TF32
-    env var (defaults to off for backward compat). For the pz_train
-    workflow, the field is exposed via cfg.tf32 in planktonzilla.train.
+    ``PLANKTONZILLA_TF32=1`` sets ``torch.backends.cuda.matmul.allow_tf32``. It changes
+    nothing on this path today: upstream ``open_clip_train.main`` sets the same switch
+    itself (with ``cudnn.benchmark``) whenever CUDA is available, so a CLIP pretraining
+    on GPUs always runs with TF32 matmuls, whatever the variable says. The variable is
+    kept as the counterpart of ``cfg.tf32`` in ``planktonzilla.train``, for an upstream
+    that would stop doing it.
 
     Importing torch at function scope keeps module import time minimal
     when this module is used purely as a passthrough.
@@ -65,7 +66,7 @@ def _patch_upstream() -> None:
     _oc_transform.image_transform = image_transform
 
 
-def main(args: list[str] | None = None) -> None:
+def main(args: list[str] | None = None) -> int | None:
     """Thin wrapper around open_clip_train.main from the installed PyPI package.
 
     Sets up planktonzilla-specific env (per ``_setup_planktonzilla_env``) and
@@ -76,6 +77,12 @@ def main(args: list[str] | None = None) -> None:
         args: Optional CLI args list. When None, upstream parses sys.argv
             (the normal CLI / SLURM invocation pattern used by
             scripts/train_clip.sh).
+
+    Returns:
+        What upstream returns: ``None`` once the run is over, ``-1`` when it refused to
+        start one — the run directory already exists and ``--resume latest`` was not
+        given, or its remote-sync options cannot work. Upstream only prints a line then,
+        so a caller that drops the value reports a job that trained nothing as a success.
     """
     _setup_planktonzilla_env()
     _patch_upstream()
@@ -83,8 +90,10 @@ def main(args: list[str] | None = None) -> None:
     # doesn't pay the full open_clip_train import cost just to print usage.
     from open_clip_train.main import main as upstream_main
 
-    upstream_main(args)
+    return upstream_main(args)
 
 
 if __name__ == "__main__":
-    main()
+    # Only rank 0 checks the run directory, and the other ranks go on without it: its failing
+    # status is what lets torchrun stop them.
+    sys.exit(1 if main() else 0)
