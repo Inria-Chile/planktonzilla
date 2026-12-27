@@ -26,7 +26,15 @@ from hydra import compose, initialize
 from omegaconf import OmegaConf
 from PIL import Image as PILImage
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForImageClassification, ResNetConfig, Trainer, TrainerCallback, TrainerState, ViTConfig
+from transformers import (
+    AutoConfig,
+    AutoModelForImageClassification,
+    ResNetConfig,
+    Trainer,
+    TrainerCallback,
+    TrainerState,
+    ViTConfig,
+)
 from transformers.trainer_utils import TrainOutput
 
 from planktonzilla import resume, train
@@ -402,7 +410,7 @@ def test_a_checkpoint_that_lacks_a_weight_is_refused(base_models, tmp_path):
     del weights[next(name for name in weights if ".0." in name)]
     save_file(weights, file, metadata={"format": "pt"})
 
-    with pytest.raises(ValueError, match=r"lacks 1 of the \d+ weights of this model, vit\.\S+ among them"):
+    with pytest.raises(ValueError, match=r"does not hold the weights of this model: 1 are .*, vit\.\S+ for example"):
         resume.load_checkpoint_weights(vit(base_models), file.parent)
 
 
@@ -413,7 +421,17 @@ def test_the_checkpoint_of_another_model_is_refused(base_models, tmp_path, confi
     if not config:
         (checkpoint / "config.json").unlink()
 
-    with pytest.raises(ValueError, match="a checkpoint of another model") as refusal:
+    with pytest.raises(ValueError, match="does not hold the weights of this model") as refusal:
         resume.load_checkpoint_weights(vit(base_models), checkpoint)
 
     assert str(checkpoint) in str(refusal.value)
+
+
+@pytest.mark.parametrize("other", [{"num_hidden_layers": 2}, {"num_labels": 3}], ids=["more layers", "more classes"])
+def test_the_checkpoint_of_a_larger_model_of_the_same_kind_is_refused(base_models, tmp_path, other):
+    """It has a weight for every name in the model."""
+    config = AutoConfig.from_pretrained(base_models["vit"], **other)
+    AutoModelForImageClassification.from_config(config).save_pretrained(tmp_path)
+
+    with pytest.raises(ValueError, match="does not hold the weights of this model"):
+        resume.load_checkpoint_weights(vit(base_models), tmp_path)

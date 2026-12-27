@@ -8,7 +8,7 @@ Resuming a training run from the checkpoint that `resume_from_ckpt_path` names.
 * `Trainer` opens the checkpoint only after the dataset has been prepared. :func:`check_resume_checkpoint` is called
   before that. It refuses a path the run cannot be resumed from, and logs what the checkpoint does not hold.
 * `Trainer` finds the weights by the names of the layers, and leaves a layer it does not find as it is.
-  :func:`load_checkpoint_weights` loads all of them.
+  :func:`load_checkpoint_weights` loads all of them, or refuses the checkpoint.
 * `Trainer` leaves the learning-rate schedule at its first step when the checkpoint does not hold it.
   :class:`MoveScheduleToResumedStep` moves it on.
 """
@@ -95,40 +95,43 @@ def holds_training_state(checkpoint) -> bool:
 
 
 def load_checkpoint_weights(model, checkpoint) -> None:
-    """Load every weight of `model` from `checkpoint`, or refuse the checkpoint.
+    """Load the weights of `checkpoint` into `model`, or refuse a checkpoint that does not hold exactly its weights.
 
-    `Trainer` finds the weights by the names of the layers, and only warns about those it does not find. That is
-    most of a ViT, BEiT, DINOv2 or Swin of transformers: `save_pretrained` writes their layers under the names of
-    earlier versions, which only `from_pretrained` translates. The run would carry on the step count with the
-    pretrained layers in place of the trained ones.
+    `Trainer` looks for the weights by the names of the layers. A layer it does not find keeps the weights it has, the
+    pretrained ones, and there is no more than a warning. That happens when a run is resumed with another model. It
+    also happens to a ViT, BEiT, DINOv2 or Swin of transformers: `save_pretrained` writes some or all of their blocks
+    under the names of earlier versions, which only `from_pretrained` translates.
 
     `Trainer` still loads the checkpoint after this. It skips the same layers, so they keep what they got here.
 
     Raises:
-        ValueError: if the checkpoint lacks a weight of the model, as one of another model does.
+        ValueError: if a weight is in only one of the two, or has another shape.
     """
     checkpoint = Path(checkpoint)
-    missing = set(model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=False).missing_keys)
+    weights = load_file(checkpoint / "model.safetensors")
 
-    translated = {}
+    renamed = model.state_dict().keys() - weights.keys()
     # A `ClipClassifier` is saved without a config.json, and under the names its layers have.
-    if missing and (checkpoint / "config.json").is_file():
+    if renamed and (checkpoint / "config.json").is_file():
         saved, report = AutoModelForImageClassification.from_pretrained(checkpoint, output_loading_info=True)
-        # What `from_pretrained` does not find either, it makes up.
-        found = missing.difference(report["missing_keys"])
-        translated = {name: weight for name, weight in saved.state_dict().items() if name in found}
-        model.load_state_dict(translated, strict=False)
+        # It makes up the weights it does not find, and leaves out those it does not know. With a cosine head, these
+        # are a bias and the scale.
+        weights = {name: weight for name, weight in weights.items() if name in report["unexpected_keys"]}
+        weights |= {name: weight for name, weight in saved.state_dict().items() if name not in report["missing_keys"]}
 
-    if lacking := sorted(missing - translated.keys()):
+    expected = {(name, weight.shape) for name, weight in model.state_dict().items()}
+    held = {(name, weight.shape) for name, weight in weights.items()}
+    if different := sorted({name for name, _ in expected ^ held}):
         raise ValueError(
-            f"resume_from_ckpt_path: «{checkpoint}» lacks {len(lacking)} of the {len(model.state_dict())} weights of "
-            f"this model, {lacking[0]} among them. If it is a checkpoint of another model, repeat the overrides of "
-            f"its run, `model=...` above all."
+            f"resume_from_ckpt_path: «{checkpoint}» does not hold the weights of this model: {len(different)} are in "
+            f"only one of the two or have another shape, {different[0]} for example. Repeat the overrides of the run "
+            f"that wrote it, `model=...` and `dataset=...` above all."
         )
-    if translated:
+    model.load_state_dict(weights)
+    if renamed:
         log.info(
-            f"{len(translated)} weights have other names in the checkpoint, those of earlier versions of transformers. "
-            f"They are loaded: the warnings of `Trainer` about missing and unexpected keys can be ignored."
+            f"{len(renamed)} weights have other names in the checkpoint, those of earlier versions of transformers. "
+            f"They are loaded, whatever transformers reports about missing and unexpected keys before the first step."
         )
 
 
