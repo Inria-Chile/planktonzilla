@@ -33,13 +33,10 @@ shows the islands of the published picture at the same places and in the same co
 The seed alone does not fix the positions: they depend on the number of threads as well (the
 notebook's function takes 96 by default). A run with the same seed and the same number of threads
 gives the same positions again, on the same type of processor and with the same versions of the
-libraries. With another number of threads the islands are the same and the points move, far with
-openTSNE. With scikit-learn that depends on the number of samples: from ten per feature on they
-move by a thousandth of the map or not at all (measured at 20,000 synthetic points of 64 and of 768
-features); with fewer its PCA uses random projections, and they move far (7,000 points of 768
-features by 10 units at the median, on a map 176 units wide). On another type of processor, whose
-sums differ in the last digits, they move with both libraries. The number of threads is in the
-summary of a run and in the embedding it stores.
+libraries. With another number of threads, or on a processor whose sums differ in the last digits,
+the points move. That holds for both libraries: scikit-learn's stay where they were for some
+features on some processors, which is nothing to count on. The number of threads is in the summary
+of a run and in the embedding it stores.
 openTSNE is used when it is installed (it is in the ``dev`` dependency group, next to
 matplotlib) and scikit-learn's implementation otherwise: the same method, another map, and many
 times slower on the 2 x 10^5 samples of the figure.
@@ -371,8 +368,8 @@ def embed(
         seed: Random state.
         backend: ``auto``, ``opentsne`` or ``sklearn``.
         n_jobs: Threads (:func:`resolve_jobs`). ``None`` -> all cores. The positions depend on
-            it as they do on the seed (with scikit-learn hardly, from ten samples per feature on):
-            on the same type of processor the same map comes out of the same two numbers.
+            it as they do on the seed: on the same type of processor the same map comes out of
+            the same two numbers.
 
     Returns:
         ``(samples, 2)`` float64 coordinates.

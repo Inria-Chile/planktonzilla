@@ -906,7 +906,10 @@ code from the preset, the weights are loaded with every key required to match, a
 trained on ("predictions are obtained via softmax over class logits", section 3.1); the feature stored beside
 it is the input of the head, which is what Figure 4 draws. The results are
 `evaluation/supervised-vit-b-16/test.npz`, `embed.json` and `scores.json`. A classifier has the "Standard" row
-of Table 2 and no row in Tables 3 and 7, so neither the hold-out nor the training images are read.
+of Table 2 and no row in Tables 3 and 7, so the hold-out is not read. The training and the validation images
+are not shown to the model either, but they have to be there: the first time, `datasets` converts them together
+with those of `test`. For the test images alone, `pz_paper materialize --splits test --out <directory>` writes a
+directory of their own, which `--data <directory>` evaluates.
 
 Rebuilding the model builds it as training did, starting weights included, before the trained weights replace
 them: the starting weights have to be in the cache, or the Hub reachable. The presets are read from `configs/`
@@ -1118,9 +1121,9 @@ no output of it, so the published picture cannot be had point for point; with a 
 come out at the same places. With the seed kept and four threads in place of two, on the features the authors
 stored, openTSNE keeps the islands and moves the points by 7 units at the median, on a map 200 units wide;
 with two threads and the arithmetic of another type of processor (OpenBLAS told to use its kernels for
-Haswell), by 1.4 units. With scikit-learn the number of threads matters below ten images per feature, where
-its PCA uses random projections: between one thread and two, 7,000 synthetic points of 768 features moved by 10
-units at the median, and 20,000 did not move. On another type of processor they move with it as well.
+Haswell), by 1.4 units. With scikit-learn they move as well, and how far depends on the data, their shape and
+the processor: between one thread and two, 20,000 synthetic points of 768 features moved by 0 to 11 units at
+the median, and 12,000 of 1,024, the width of the ViT-L/14 classifier, by 9 to 15.
 
 ## From the arrays the authors stored
 
