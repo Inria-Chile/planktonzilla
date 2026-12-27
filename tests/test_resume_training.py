@@ -2,17 +2,18 @@
 (c) Inria
 
 Tests of resuming a run: `resume_from_ckpt_path` names a checkpoint, and `train` checks it before it prepares
-anything, gives it to `Trainer.train` and logs what the checkpoint does not restore.
+anything, loads all its weights, gives it to `Trainer.train` and logs what it does not restore.
 
 The key used to be copied to `TrainingArguments.resume_from_checkpoint` and nowhere else. `Trainer` does not read
 that field, so a run that was given a checkpoint started again from step 0, without an error or a warning.
 
-The runs below are real ones, of a ResNet of a few hundred random weights on images made up here. They need
-no network, and they stay on the CPU.
+The runs below are real ones, of models of a few hundred random weights on images made up here. They need no
+network, and they stay on the CPU.
 """
 
 import logging
 import random
+import shutil
 from functools import partial
 
 import numpy as np
@@ -24,16 +25,52 @@ from huggingface_hub import DatasetCard
 from hydra import compose, initialize
 from omegaconf import OmegaConf
 from PIL import Image as PILImage
-from safetensors.torch import load_file
-from transformers import ResNetConfig, ResNetForImageClassification, Trainer, TrainerCallback, TrainerState
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForImageClassification, ResNetConfig, Trainer, TrainerCallback, TrainerState, ViTConfig
 from transformers.trainer_utils import TrainOutput
 
-from planktonzilla import train
+from planktonzilla import resume, train
 from planktonzilla.dataset import DatasetWrapper
+from planktonzilla.heads import replace_head_with_cosine
 
 # The files of a checkpoint that matter here, as `save_only_model` true and false leave them.
 MODEL_ONLY = ("model.safetensors", "trainer_state.json")
 COMPLETE = (*MODEL_ONLY, "optimizer.pt", "scheduler.pt", "rng_state.pth")
+# Those of a run with `peft`, which saves its adapter in place of the whole model.
+ADAPTER = ("adapter_config.json", "adapter_model.safetensors", "trainer_state.json")
+
+
+@pytest.fixture(scope="module")
+def base_models(tmp_path_factory):
+    """Tiny models with random weights, saved where `from_pretrained` can read them."""
+    configs = {
+        "resnet": ResNetConfig(embedding_size=4, hidden_sizes=[4], depths=[1], layer_type="basic", num_labels=2),
+        # One of the models whose layers transformers saves under other names than they have.
+        "vit": ViTConfig(
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=8,
+            image_size=16,
+            patch_size=8,
+            num_labels=2,
+        ),
+    }
+    paths = {name: tmp_path_factory.mktemp(name) for name in configs}
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        for name, config in configs.items():
+            AutoModelForImageClassification.from_config(config).save_pretrained(paths[name])
+    return paths
+
+
+def copied(weights: dict) -> dict:
+    """The weights as they are now: a state dict follows the model."""
+    return {name: tensor.clone() for name, tensor in weights.items()}
+
+
+def same(weights: dict, others: dict) -> bool:
+    return weights.keys() == others.keys() and all(torch.equal(tensor, others[name]) for name, tensor in weights.items())
 
 
 # --------------------------------------------------------------------------------------
@@ -42,14 +79,15 @@ COMPLETE = (*MODEL_ONLY, "optimizer.pt", "scheduler.pt", "rng_state.pth")
 
 
 class Observer(TrainerCallback):
-    """Notes what training starts from, the steps it takes and the learning rate of each."""
+    """Notes what training starts from, the steps it takes, the learning rate of each, and the weights it saves."""
 
     def __init__(self):
         self.steps = []
         self.learning_rates = []
+        self.saved = {}
 
     def on_train_begin(self, args, state, control, model, optimizer, **kwargs):
-        self.weights = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+        self.weights = copied(model.state_dict())
         self.optimizer_state = optimizer.state_dict()["state"]
 
     def on_step_begin(self, args, state, control, optimizer, **kwargs):
@@ -58,16 +96,8 @@ class Observer(TrainerCallback):
     def on_step_end(self, args, state, control, **kwargs):
         self.steps.append(state.global_step)
 
-
-@pytest.fixture(scope="module")
-def base_model(tmp_path_factory):
-    """A tiny model with random weights, saved where `from_pretrained` can read it."""
-    path = tmp_path_factory.mktemp("base_model")
-    config = ResNetConfig(embedding_size=4, hidden_sizes=[4], depths=[1], layer_type="basic", num_labels=2)
-    with torch.random.fork_rng():
-        torch.manual_seed(0)
-        ResNetForImageClassification(config).save_pretrained(path)
-    return path
+    def on_save(self, args, state, control, model, **kwargs):
+        self.saved[state.global_step] = copied(model.state_dict())
 
 
 def made_up_images(per_class: int) -> Dataset:
@@ -81,7 +111,7 @@ def made_up_images(per_class: int) -> Dataset:
 
 
 @pytest.fixture
-def run(monkeypatch, tmp_path, base_model):
+def run(monkeypatch, tmp_path, base_models):
     """`run(name, *overrides)`: what `pz_train` does with these overrides, 2 epochs of 4 steps, as an `Observer` saw it."""
     splits = {"train": made_up_images(8), "validation": made_up_images(2), "test": made_up_images(2)}
     card = DatasetCard("---\ndataset_info:\n  dataset_name: made up\n---\n")
@@ -98,7 +128,7 @@ def run(monkeypatch, tmp_path, base_model):
             cfg = compose(
                 "train",
                 overrides=[
-                    f"model._args_=[{base_model}]",
+                    f"model._args_=[{base_models['resnet']}]",
                     "img_size=16",
                     f"paths.output_dir={observer.output_dir}",
                     "extras.print_config=false",
@@ -131,22 +161,22 @@ def run(monkeypatch, tmp_path, base_model):
 
 
 def logged(caplog, level: int = logging.INFO) -> list[str]:
-    """What `planktonzilla.train` logged at this level or above."""
-    return [r.getMessage() for r in caplog.records if r.name == "planktonzilla.train" and r.levelno >= level]
+    """What `train` and the module it resumes with logged at this level or above."""
+    loggers = {train.log.name, resume.log.name}
+    return [r.getMessage() for r in caplog.records if r.name in loggers and r.levelno >= level]
 
 
-def test_a_resumed_run_goes_on_from_the_step_and_the_weights_of_the_checkpoint(run):
-    first = run("first")
-    checkpoint = first.output_dir / "checkpoint-4"
+@pytest.mark.parametrize("architecture", ["resnet", "vit"])
+def test_a_resumed_run_goes_on_from_the_step_and_the_weights_of_the_checkpoint(run, base_models, architecture):
+    base_model = f"model._args_=[{base_models[architecture]}]"
+    first = run("first", base_model)
 
-    resumed = run("resumed", f"resume_from_ckpt_path={checkpoint}")
+    resumed = run("resumed", base_model, f"resume_from_ckpt_path={first.output_dir / 'checkpoint-4'}")
 
     assert first.steps == [1, 2, 3, 4, 5, 6, 7, 8]
     assert resumed.steps == [5, 6, 7, 8]
-    saved = load_file(checkpoint / "model.safetensors")
-    assert resumed.weights.keys() == saved.keys()
-    assert all(torch.equal(resumed.weights[name], tensor) for name, tensor in saved.items())
-    assert not all(torch.equal(first.weights[name], tensor) for name, tensor in saved.items())
+    assert same(resumed.weights, first.saved[4])
+    assert not same(first.weights, first.saved[4])
 
 
 def test_a_model_only_checkpoint_is_resumed_with_a_fresh_optimizer_and_the_log_says_so(run, caplog):
@@ -206,11 +236,12 @@ def test_a_schedule_that_follows_the_metrics_starts_again_and_the_log_says_so(ru
     assert "schedule starts again: ReduceLROnPlateau" in logged(caplog, logging.WARNING)[-1]
 
 
-def test_the_checkpoint_is_given_to_trainer_train(run, monkeypatch, tmp_path):
+def test_the_checkpoint_is_given_to_trainer_train(run, base_models, monkeypatch, tmp_path):
     """As the argument of `train()`, which is what `Trainer` resumes from, and in the arguments trackers log."""
     calls = []
     monkeypatch.setattr(Trainer, "train", lambda self, *args, **kwargs: calls.append((args, kwargs)) or TrainOutput(8, 0.0, {}))
     checkpoint = made_up_checkpoint(tmp_path / "earlier" / "checkpoint-4", *MODEL_ONLY)
+    shutil.copy(base_models["resnet"] / "model.safetensors", checkpoint)
 
     resumed = run("resumed", f"resume_from_ckpt_path={checkpoint}")
 
@@ -258,13 +289,13 @@ def made_up_checkpoint(path, *names: str):
     return path
 
 
-def key(value, do_train: bool = True):
-    return OmegaConf.create({"resume_from_ckpt_path": value, "training_arguments": {"do_train": do_train}})
+def key(value, do_train: bool = True, **others):
+    return OmegaConf.create({"resume_from_ckpt_path": value, "training_arguments": {"do_train": do_train}, **others})
 
 
 @pytest.mark.parametrize("cfg", [OmegaConf.create({}), key(None), key("")], ids=["no key", "null", "empty"])
 def test_no_path_means_nothing_to_resume_and_nothing_to_log(cfg, caplog):
-    assert train.check_resume_checkpoint(cfg) is None
+    assert resume.check_resume_checkpoint(cfg) is None
     assert logged(caplog) == []
 
 
@@ -273,18 +304,29 @@ def test_no_path_means_nothing_to_resume_and_nothing_to_log(cfg, caplog):
     [
         ((), "trainer_state.json, which is written last, is missing"),
         (("config.json", "model.safetensors"), "trainer_state.json, which is written last, is missing"),
-        (("trainer_state.json",), "holds no model weights"),
-        (("trainer_state.json", "adapter_config.json", "adapter_model.safetensors"), "saves its adapters alone"),
+        (("trainer_state.json",), "holds no model.safetensors"),
+        (ADAPTER, "holds no model.safetensors, the weights that a run without `peft` is resumed from"),
     ],
-    ids=["empty directory", "exported model or interrupted save", "weights deleted", "LoRA adapters"],
+    ids=["empty directory", "exported model or interrupted save", "weights deleted", "LoRA adapter"],
 )
 def test_a_directory_without_a_checkpoint_to_resume_is_refused(tmp_path, names, reason):
     directory = made_up_checkpoint(tmp_path / "checkpoint-4", *names)
 
     with pytest.raises(ValueError, match=reason) as refusal:
-        train.check_resume_checkpoint(key(str(directory)))
+        resume.check_resume_checkpoint(key(str(directory)))
 
     assert str(directory) in str(refusal.value)
+
+
+def test_a_run_with_peft_is_resumed_from_an_adapter_alone(tmp_path):
+    """`Trainer` loads no weight of a whole model into a model with an adapter, and does not fail."""
+    adapter = made_up_checkpoint(tmp_path / "checkpoint-4", *ADAPTER)
+    whole_model = made_up_checkpoint(tmp_path / "checkpoint-8", *MODEL_ONLY)
+    peft = {"lora-1": {"_target_": "peft.LoraConfig"}}
+
+    assert resume.check_resume_checkpoint(key(str(adapter), peft=peft)) == str(adapter)
+    with pytest.raises(ValueError, match=r"holds no adapter_model.safetensors, the weights that a run with `peft`"):
+        resume.check_resume_checkpoint(key(str(whole_model), peft=peft))
 
 
 def test_a_state_that_cannot_be_read_is_refused(tmp_path):
@@ -294,7 +336,7 @@ def test_a_state_that_cannot_be_read_is_refused(tmp_path):
     state_file.write_text(state_file.read_text()[:40])
 
     with pytest.raises(ValueError, match="cannot be read") as refusal:
-        train.check_resume_checkpoint(key(str(checkpoint)))
+        resume.check_resume_checkpoint(key(str(checkpoint)))
 
     assert str(state_file) in str(refusal.value)
 
@@ -304,25 +346,74 @@ def test_the_directory_of_a_run_is_refused_and_its_last_checkpoint_named(tmp_pat
         made_up_checkpoint(tmp_path / f"checkpoint-{step}", *MODEL_ONLY)
 
     with pytest.raises(ValueError, match="holds checkpoints but is not one") as refusal:
-        train.check_resume_checkpoint(key(str(tmp_path)))
+        resume.check_resume_checkpoint(key(str(tmp_path)))
 
     assert f"«{tmp_path / 'checkpoint-12'}»" in str(refusal.value)
 
 
-@pytest.mark.parametrize("weights", ["model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json"])
-def test_weights_in_shards_or_in_the_older_format_are_accepted(tmp_path, monkeypatch, weights):
-    """`Trainer` resumes from these too. A relative path is read from the directory of the launch."""
-    checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", "trainer_state.json", weights)
+def test_a_relative_path_is_read_from_the_directory_of_the_launch(tmp_path, monkeypatch):
+    checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", *MODEL_ONLY)
     monkeypatch.chdir(tmp_path)
 
-    assert train.check_resume_checkpoint(key("checkpoint-4")) == str(checkpoint)
+    assert resume.check_resume_checkpoint(key("checkpoint-4")) == str(checkpoint)
 
 
 def test_without_training_the_checkpoint_is_reported_as_unused(tmp_path, caplog):
     """Only `trainer.train` loads it, so a run with `do_train=false` must not claim to have resumed."""
     checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", *COMPLETE)
 
-    assert train.check_resume_checkpoint(key(str(checkpoint), do_train=False)) is None
+    assert resume.check_resume_checkpoint(key(str(checkpoint), do_train=False)) is None
 
     [warning] = logged(caplog)
     assert "NO effect" in warning and "training_arguments.do_train=false" in warning
+
+
+# --------------------------------------------------------------------------------------
+# The weights
+# --------------------------------------------------------------------------------------
+
+
+def vit(base_models, head: str = "linear"):
+    model = AutoModelForImageClassification.from_pretrained(base_models["vit"])
+    if head == "cosine":
+        replace_head_with_cosine(model)
+    return model
+
+
+@pytest.mark.parametrize("head", ["linear", "cosine"])
+def test_every_weight_of_a_vit_is_loaded(base_models, tmp_path, head):
+    """`from_pretrained` finds the layers with other names in the checkpoint, but not the cosine head."""
+    trained = vit(base_models, head)
+    with torch.no_grad():
+        for weight in trained.parameters():
+            weight += 1
+    trained.save_pretrained(tmp_path)
+
+    model = vit(base_models, head)
+    resume.load_checkpoint_weights(model, tmp_path)
+
+    assert same(model.state_dict(), trained.state_dict())
+
+
+def test_a_checkpoint_that_lacks_a_weight_is_refused(base_models, tmp_path):
+    """`from_pretrained` puts random numbers in its place."""
+    file = shutil.copytree(base_models["vit"], tmp_path / "checkpoint-4") / "model.safetensors"
+    weights = load_file(file)
+    del weights[next(name for name in weights if ".0." in name)]
+    save_file(weights, file, metadata={"format": "pt"})
+
+    with pytest.raises(ValueError, match=r"lacks 1 of the \d+ weights of this model, vit\.\S+ among them"):
+        resume.load_checkpoint_weights(vit(base_models), file.parent)
+
+
+@pytest.mark.parametrize("config", [True, False], ids=["of transformers", "of a ClipClassifier"])
+def test_the_checkpoint_of_another_model_is_refused(base_models, tmp_path, config):
+    """What a forgotten `model=...` leads to. A `ClipClassifier` is saved without a config.json."""
+    checkpoint = shutil.copytree(base_models["resnet"], tmp_path / "checkpoint-4")
+    if not config:
+        (checkpoint / "config.json").unlink()
+
+    with pytest.raises(ValueError, match="a checkpoint of another model") as refusal:
+        resume.load_checkpoint_weights(vit(base_models), checkpoint)
+
+    assert str(checkpoint) in str(refusal.value)

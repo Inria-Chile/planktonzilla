@@ -106,6 +106,7 @@ planktonzilla/                          # repo root
 │   ╰── training_arguments/             # HF TrainingArguments configs
 ├── planktonzilla/                      # main package
 │   ├── train.py                        # pz_train entry point (HF Trainer pipeline)
+│   ├── resume.py                       # resuming a run from one of its checkpoints
 │   ├── dataset.py                      # DatasetWrapper: load/split/transform
 │   ├── loss.py                         # imbalance-aware loss functions
 │   ├── clip_model.py                   # ClipClassifier (open_clip encoder + head)

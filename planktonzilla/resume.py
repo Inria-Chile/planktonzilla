@@ -1,0 +1,155 @@
+"""
+(c) Inria
+
+Resuming a training run from the checkpoint that `resume_from_ckpt_path` names.
+
+`Trainer` does most of it. This module does the rest:
+
+* `Trainer` opens the checkpoint only after the dataset has been prepared. :func:`check_resume_checkpoint` is called
+  before that. It refuses a path the run cannot be resumed from, and logs what the checkpoint does not hold.
+* `Trainer` finds the weights by the names of the layers, and leaves a layer it does not find as it is.
+  :func:`load_checkpoint_weights` loads all of them.
+* `Trainer` leaves the learning-rate schedule at its first step when the checkpoint does not hold it.
+  :class:`MoveScheduleToResumedStep` moves it on.
+"""
+
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+from transformers import AutoModelForImageClassification, TrainerCallback, TrainerState
+from transformers.trainer_utils import get_last_checkpoint
+
+from planktonzilla.utils.logger import get_pylogger
+
+log = get_pylogger(__name__)
+
+
+def check_resume_checkpoint(cfg) -> str | None:
+    """Check the checkpoint `resume_from_ckpt_path` names, and log what a run resumed from it goes on with.
+
+    With `save_only_model: true`, the default here, a checkpoint is the weights and `trainer_state.json`, without
+    optimizer, scheduler or RNG state. `Trainer` then carries on the step count with a fresh optimizer, silently.
+
+    Returns:
+        The absolute path of the checkpoint, or None when nothing is resumed: no key, or no training.
+
+    Raises:
+        FileNotFoundError: if the directory does not exist.
+        ValueError: if it holds no checkpoint that this run can be resumed from.
+    """
+    if not cfg.get("resume_from_ckpt_path"):
+        return None
+
+    checkpoint = Path(str(cfg.resume_from_ckpt_path)).absolute()
+    if not checkpoint.is_dir():
+        raise FileNotFoundError(f"resume_from_ckpt_path: there is no directory «{checkpoint}».")
+
+    state_file = checkpoint / "trainer_state.json"
+    if not state_file.is_file():
+        if last_checkpoint := get_last_checkpoint(checkpoint):
+            raise ValueError(
+                f"resume_from_ckpt_path: «{checkpoint}» holds checkpoints but is not one. Name the one to resume "
+                f"from, for example «{last_checkpoint}»."
+            )
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» holds no complete checkpoint: trainer_state.json, which is "
+            f"written last, is missing."
+        )
+    try:
+        state = TrainerState.load_from_json(str(state_file))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"resume_from_ckpt_path: «{state_file}» cannot be read: {error}") from error
+
+    # What a run saves: the weights of the whole model, or with `peft` those of its adapter alone.
+    weights = "adapter_model.safetensors" if cfg.get("peft") else "model.safetensors"
+    if not (checkpoint / weights).is_file():
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» holds no {weights}, the weights that a run "
+            f"{'with' if cfg.get('peft') else 'without'} `peft` is resumed from."
+        )
+
+    if not cfg.training_arguments.get("do_train", False):
+        log.warning(
+            f"⚠️ resume_from_ckpt_path has NO effect with training_arguments.do_train=false: only training loads "
+            f"the checkpoint, so this run works on the base model, not on «{checkpoint}»."
+        )
+        return None
+
+    log.info(f"Resuming from «{checkpoint}», written at step {state.global_step} of {state.max_steps}.")
+    if holds_training_state(checkpoint):
+        log.info("The checkpoint holds the optimizer and scheduler state as well: both go on from there.")
+    else:
+        log.warning(
+            f"⚠️ The checkpoint holds the weights and the step count, but no optimizer, scheduler or RNG state "
+            f"(save_only_model=true leaves them out). Training goes on from step {state.global_step} with a fresh "
+            f"optimizer, so the result will differ from that of an uninterrupted run; only checkpoints written "
+            f"with training_arguments.save_only_model=false resume in full."
+        )
+    return str(checkpoint)
+
+
+def holds_training_state(checkpoint) -> bool:
+    """Whether `Trainer` restores the optimizer and the learning-rate schedule: it does only when it finds both."""
+    return any(Path(checkpoint).glob("optimizer*")) and Path(checkpoint, "scheduler.pt").is_file()
+
+
+def load_checkpoint_weights(model, checkpoint) -> None:
+    """Load every weight of `model` from `checkpoint`, or refuse the checkpoint.
+
+    `Trainer` finds the weights by the names of the layers, and only warns about those it does not find. That is
+    most of a ViT, BEiT, DINOv2 or Swin of transformers: `save_pretrained` writes their layers under the names of
+    earlier versions, which only `from_pretrained` translates. The run would carry on the step count with the
+    pretrained layers in place of the trained ones.
+
+    `Trainer` still loads the checkpoint after this. It skips the same layers, so they keep what they got here.
+
+    Raises:
+        ValueError: if the checkpoint lacks a weight of the model, as one of another model does.
+    """
+    checkpoint = Path(checkpoint)
+    missing = set(model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=False).missing_keys)
+
+    translated = {}
+    # A `ClipClassifier` is saved without a config.json, and under the names its layers have.
+    if missing and (checkpoint / "config.json").is_file():
+        saved, report = AutoModelForImageClassification.from_pretrained(checkpoint, output_loading_info=True)
+        # What `from_pretrained` does not find either, it makes up.
+        found = missing.difference(report["missing_keys"])
+        translated = {name: weight for name, weight in saved.state_dict().items() if name in found}
+        model.load_state_dict(translated, strict=False)
+
+    if lacking := sorted(missing - translated.keys()):
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» lacks {len(lacking)} of the {len(model.state_dict())} weights of "
+            f"this model, {lacking[0]} among them. If it is a checkpoint of another model, repeat the overrides of "
+            f"its run, `model=...` above all."
+        )
+    if translated:
+        log.info(
+            f"{len(translated)} weights have other names in the checkpoint, those of earlier versions of transformers. "
+            f"They are loaded: the warnings of `Trainer` about missing and unexpected keys can be ignored."
+        )
+
+
+class MoveScheduleToResumedStep(TrainerCallback):
+    """Move the learning-rate schedule to the step training goes on from, when the checkpoint does not hold it.
+
+    `Trainer` leaves the schedule at its first step then, while it carries on the step count. The schedule would
+    start again, warmup included, and training would end before it does: the last steps of a cosine, those with
+    the low learning rates, would never be taken.
+    """
+
+    def on_train_begin(self, args, state, control, lr_scheduler, **kwargs):
+        step = state.global_step
+        if isinstance(lr_scheduler, torch.optim.lr_scheduler.LambdaLR):
+            # The rate of these schedules depends on the step alone. So: the state of the step before, and then
+            # one step, which also gives the rate to the optimizer.
+            lr_scheduler.load_state_dict({**lr_scheduler.state_dict(), "last_epoch": step - 1, "_step_count": step})
+            lr_scheduler.step()
+            log.info(f"The learning-rate schedule goes on from step {step} too, at {lr_scheduler.get_last_lr()[0]:.3g}.")
+        else:
+            log.warning(
+                f"⚠️ The learning-rate schedule starts again: {type(lr_scheduler).__name__} does not compute the rate "
+                f"from the step alone, so without its state it cannot go on from step {step}."
+            )
