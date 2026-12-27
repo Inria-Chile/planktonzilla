@@ -21,7 +21,6 @@ from planktonzilla.paper.taxonomic_metrics import (
     MODES,
     check_class_names,
     f1_row,
-    macro_f1,
     mean_scores,
     per_rank_scores,
     truncation_table,
@@ -206,14 +205,8 @@ def test_published_species_score_is_the_macro_f1_over_the_classes(seed):
     """At the last rank nothing is cut, so the classes themselves are scored."""
     names = random_label_space(seed + 20)
     y_true, y_pred = random_predictions(seed + 300, len(names))
-    assert per_rank_scores(y_true, y_pred, names)["species"]["f1"] == pytest.approx(macro_f1(y_true, y_pred), abs=1e-12)
-
-
-def test_macro_f1_by_hand():
-    # Class 0: precision 1, recall 1/2, F1 2/3. Class 1: precision 1/2, recall 1, F1 2/3.
-    assert macro_f1([0, 0, 1], [0, 1, 1]) == pytest.approx(2 / 3, abs=1e-12)
-    # A class that is predicted and never true counts, with an F1 of zero: (1 + 0) / 2.
-    assert macro_f1([0, 0], [0, 1]) == pytest.approx((2 / 3 + 0) / 2, abs=1e-12)
+    expected = f1_score(y_true, y_pred, average="macro", zero_division=0)
+    assert per_rank_scores(y_true, y_pred, names)["species"]["f1"] == pytest.approx(expected, abs=1e-12)
 
 
 # --------------------------------------------------------------------------------------

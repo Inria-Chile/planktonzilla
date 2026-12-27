@@ -338,7 +338,7 @@ def test_cut_survives_the_librarys_private_helper_changing_its_arguments(monkeyp
 
 
 def test_the_floor_below_which_a_class_is_not_cut_is_the_scripts():
-    assert script.MIN_CLASS_FREQ == 5 == constants.MIN_CLASS_FREQUENCY
+    assert script.MIN_CLASS_FREQ == 5
     assert (script.SEED, script.TEST_FRAC, script.VAL_FRAC) == (42, 0.2, 0.2)
     assert (constants.SPLIT_SEED, constants.TEST_FRACTION, constants.VALIDATION_FRACTION) == (42, 0.2, 0.2)
     assert SplitConfig() == SplitConfig(PAPER_HELD_OUT, 42, 0.2, 0.2, True)

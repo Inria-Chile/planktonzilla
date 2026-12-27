@@ -457,26 +457,6 @@ def clip_embed(
     return _gather(features, labels, rows, predictions, len(dataset))
 
 
-def clip_predictions(
-    model,
-    dataset,
-    tokenizer,
-    preprocess: Callable,
-    class_names: Sequence[str],
-    prompt_template: str | None = None,
-    allowed_indices: Sequence[int] | np.ndarray | None = None,
-    **options,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The notebook's ``clip_preds_and_features``, with its signature and return value.
-
-    Returns:
-        ``(labels, predictions, features)``.
-    """
-    text_features = encode_classes(model, tokenizer, class_names, prompt_template=prompt_template, device=options.get("device"))
-    result = clip_embed(model, preprocess, dataset, text_features=text_features, candidates={"all": allowed_indices}, **options)
-    return result.labels, result.predictions["all"], result.features
-
-
 def classifier_embed(
     model,
     transform: Callable,

@@ -158,13 +158,6 @@ def per_rank_scores(
     return scores
 
 
-def macro_f1(y_true: Sequence[int] | np.ndarray, y_pred: Sequence[int] | np.ndarray) -> float:
-    """Macro-F1 over the classes themselves, no truncation (the notebook's "Original F1")."""
-    from sklearn.metrics import f1_score
-
-    return float(f1_score(np.asarray(y_true).reshape(-1), np.asarray(y_pred).reshape(-1), average="macro", zero_division=0))
-
-
 def f1_row(scores: dict[str, dict[str, float]]) -> tuple[float, ...]:
     """The seven F1 values of :func:`per_rank_scores`, Kingdom to Species: one row of a table."""
     return tuple(scores[name]["f1"] for name in RANK_NAMES)

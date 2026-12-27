@@ -938,10 +938,11 @@ def test_a_directory_without_materialised_splits_is_refused_with_the_command_tha
     assert not list((embedded / "bioclip").glob("scores*.json"))
 
 
-def test_evaluate_model_embeds_then_scores_a_model_of_one_s_own(workspace, loader, tmp_path):
-    scores = evaluation.evaluate_model(
+def test_a_model_of_one_s_own_is_embedded_then_scored(workspace, loader, tmp_path):
+    evaluation.embed_model(
         "my-clip", source="local-dir:/exports/my-clip", kind="clip", data_dir=workspace.data, out_dir=tmp_path, **OPTIONS
     )
+    scores = evaluation.score_model("my-clip", data_dir=workspace.data, out_dir=tmp_path)
 
     assert loader.calls[0]["source"] == "local-dir:/exports/my-clip"
     assert (scores["model"], scores["label"], scores["kind"]) == ("my-clip", "my-clip", "clip")

@@ -50,4 +50,4 @@ for _name, _resolver in (("strip_yaml_suffix", strip_yaml_suffix), ("nonempty_en
     try:
         OmegaConf.register_new_resolver(_name, _resolver)
     except ValueError:
-        pass
+        pass  # registered by an earlier import of this module

@@ -857,12 +857,12 @@ def load_split(data_dir: str | os.PathLike, split: str):
     if not recorded:
         if summary.get("expected", {}).get(split) == 0:
             raise FileNotFoundError(f"The «{split}» split of {data_dir} is empty: the manifest gives it no image.")
-        if recorded == 0:
-            raise FileNotFoundError(
-                f"{data_dir} holds no image of «{split}»: a part of each split was copied (max_shards), and none of "
-                "this one was in it. Run `pz_paper materialize` without that limit."
-            )
-        raise FileNotFoundError(f"{data_dir} has no «{split}» split; add it with `pz_paper materialize --splits {split}`.")
+        if recorded is None:
+            raise FileNotFoundError(f"{data_dir} has no «{split}» split; add it with `pz_paper materialize --splits {split}`.")
+        raise FileNotFoundError(
+            f"{data_dir} holds no image of «{split}»: a part of each split was copied (max_shards), and none of "
+            "this one was in it. Run `pz_paper materialize` without that limit."
+        )
     _check_card(data_dir, summary)
     _check_files(data_dir, split, summary)
     config = HOLDOUT_CONFIG if split == SPLIT_HOLDOUT else "default"

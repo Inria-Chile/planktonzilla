@@ -32,7 +32,6 @@ from planktonzilla.paper.inference import (
     class_prompts,
     classifier_embed,
     clip_embed,
-    clip_predictions,
     encode_classes,
     load_clip,
     load_state,
@@ -305,30 +304,6 @@ def test_a_split_without_positions_has_no_row_idx(model):
 def test_an_empty_split_is_refused(model):
     with pytest.raises(ValueError, match="The split is empty"):
         clip_embed(model, stub_preprocess, [], num_workers=0, device="cpu", progress=False)
-
-
-def test_clip_predictions_has_the_notebook_s_signature_and_defaults(model, samples):
-    """The notebook's `clip_preds_and_features`: five positional arguments, then the prompt and the candidates."""
-    tokenizer = RecordingTokenizer()
-    features = direct_features(model, samples)
-    present = np.unique([sample["label"] for sample in samples])
-
-    labels, predictions, returned = clip_predictions(
-        model, samples, tokenizer, stub_preprocess, CLASS_NAMES, num_workers=0, device="cpu", progress=False
-    )
-    # The notebook's default is the bare class name; the published rows pass the prompt.
-    assert tokenizer.texts == CLASS_NAMES
-    assert labels.tolist() == [sample["label"] for sample in samples]
-    assert predictions.tolist() == direct_predictions(features, direct_text_features(model, CLASS_NAMES)).tolist()
-    np.testing.assert_allclose(returned, features, rtol=1e-5, atol=1e-5)
-
-    prompts = [f"a photo of a {name}" for name in CLASS_NAMES]
-    _, restricted, _ = clip_predictions(
-        model, samples, stub_tokenizer, stub_preprocess, CLASS_NAMES, "a photo of a {label}", present,
-        num_workers=0, device="cpu", progress=False,
-    )  # fmt: skip
-    assert restricted.tolist() == direct_predictions(features, direct_text_features(model, prompts), present).tolist()
-    assert set(restricted.tolist()) <= set(present.tolist())
 
 
 def test_a_real_open_clip_model_runs_on_the_cpu_in_single_precision():

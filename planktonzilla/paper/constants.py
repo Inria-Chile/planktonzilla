@@ -27,7 +27,6 @@ from planktonzilla.planktonzilla_dataset.constants import (
 )
 
 ARXIV_ID = "2606.00080"
-PAPER_TITLE = "Planktonzilla: Multimodal dataset and models for understanding plankton ecosystems"
 PAPER_URL = f"https://arxiv.org/abs/{ARXIV_ID}"
 
 # ── The published dataset ────────────────────────────────────────────────────────────────────
@@ -100,13 +99,12 @@ SOURCE_BY_KEY: dict[str, Source] = {source.key: source for source in SOURCES}
 # reserving them for the external evaluation setting."
 HELD_OUT_DATASETS: tuple[str, ...] = ("global_uvp5", "planktoscope", "planktonset1.0", "syke_ifcb_2022")
 
-# "partitioned into training (60%), validation (20%), and testing (20%) sets". The seed and the
-# floor below which a class of a source stays whole in training are those of the script the
-# published models' data came from (gen_planktonzilla_only_plankton.py).
+# "partitioned into training (60%), validation (20%), and testing (20%) sets". The seed is that of
+# the script the published models' data came from (gen_planktonzilla_only_plankton.py); the floor
+# below which a class of a source stays whole in training is read from that script.
 SPLIT_SEED = 42
 VALIDATION_FRACTION = 0.2
 TEST_FRACTION = 0.2
-MIN_CLASS_FREQUENCY = 5
 
 # Names of the splits of the experimental dataset.
 SPLIT_TRAIN = "train"
@@ -162,7 +160,6 @@ class PaperModel:
             ``hf-hub:`` id. For ``classifier`` the experiment that trains it
             (``pz_train experiment=<source>``): the paper's supervised checkpoints are not
             published, so evaluating one starts with training it.
-        trained_on_planktonzilla: False for the two foundation models used as baselines.
     """
 
     key: str
@@ -170,18 +167,16 @@ class PaperModel:
     backbone: str
     kind: str
     source: str
-    trained_on_planktonzilla: bool
 
 
 MODELS: tuple[PaperModel, ...] = (
-    PaperModel("bioclip", "ViT-B/16 (BioCLIP)", "ViT-B/16", "clip", "hf-hub:imageomics/bioclip", False),
+    PaperModel("bioclip", "ViT-B/16 (BioCLIP)", "ViT-B/16", "clip", "hf-hub:imageomics/bioclip"),
     PaperModel(
         "pz-vit-b-16-bioclip",
         "ViT-B/16 (BioCLIP + Planktonzilla-17M)",
         "ViT-B/16",
         "clip",
         "hf-hub:project-oceania/CLIP-ViT-B-16.bioclip-pt.planktonzilla-pt",
-        True,
     ),
     PaperModel(
         "pz-vit-b-16-openai",
@@ -189,7 +184,6 @@ MODELS: tuple[PaperModel, ...] = (
         "ViT-B/16",
         "clip",
         "hf-hub:project-oceania/CLIP-ViT-B-16.openai-pt.planktonzilla-pt",
-        True,
     ),
     PaperModel(
         "supervised-vit-b-16",
@@ -197,16 +191,14 @@ MODELS: tuple[PaperModel, ...] = (
         "ViT-B/16",
         "classifier",
         "paper_supervised_vit_b16",
-        True,
     ),
-    PaperModel("bioclip2", "ViT-L/14 (BioCLIP2)", "ViT-L/14", "clip", "hf-hub:imageomics/bioclip-2", False),
+    PaperModel("bioclip2", "ViT-L/14 (BioCLIP2)", "ViT-L/14", "clip", "hf-hub:imageomics/bioclip-2"),
     PaperModel(
         "pz-vit-l-14-bioclip2",
         "ViT-L/14 (BioCLIP2 + Planktonzilla-17M)",
         "ViT-L/14",
         "clip",
         "hf-hub:project-oceania/CLIP-ViT-L-14.bioclip2-pt.planktonzilla-pt",
-        True,
     ),
     PaperModel(
         "pz-vit-l-14-laion2b",
@@ -214,7 +206,6 @@ MODELS: tuple[PaperModel, ...] = (
         "ViT-L/14",
         "clip",
         "hf-hub:project-oceania/CLIP-ViT-L-14.laion2b-pt.planktonzilla-pt",
-        True,
     ),
     PaperModel(
         "supervised-vit-l-14",
@@ -222,12 +213,8 @@ MODELS: tuple[PaperModel, ...] = (
         "ViT-L/14",
         "classifier",
         "paper_supervised_vit_l14",
-        True,
     ),
 )
 MODEL_BY_KEY: dict[str, PaperModel] = {model.key: model for model in MODELS}
 CLIP_MODEL_KEYS: tuple[str, ...] = tuple(model.key for model in MODELS if model.kind == "clip")
 CLASSIFIER_MODEL_KEYS: tuple[str, ...] = tuple(model.key for model in MODELS if model.kind == "classifier")
-BASELINE_MODEL_KEYS: tuple[str, ...] = tuple(
-    model.key for model in MODELS if model.kind == "clip" and not model.trained_on_planktonzilla
-)

@@ -333,26 +333,6 @@ def layout(roots: list[Node], *, gap: float = 0.65, room: float | None = None) -
     return columns
 
 
-def tree_summary(columns: list[list[Node]]) -> pl.DataFrame:
-    """Nodes per column: what the figure shows, as numbers.
-
-    ``taxa`` are the bars of the column, ``weight`` the sum of their values (what reaches the
-    rank) and ``leaves`` the bars at which a lineage stops.
-    """
-    return pl.DataFrame(
-        [
-            {
-                "rank": rank,
-                "taxa": len(column),
-                "weight": sum(node.value for node in column),
-                "leaves": sum(1 for node in column if not node.children),
-            }
-            for rank, column in zip(RANKS, columns, strict=True)
-        ],
-        schema={"rank": pl.String, "taxa": pl.Int64, "weight": pl.Float64, "leaves": pl.Int64},
-    )
-
-
 def node_colors(columns: list[list[Node]]) -> dict[tuple[str, ...], str]:
     """The colour of every node of :func:`layout`, by lineage.
 

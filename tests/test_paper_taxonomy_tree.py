@@ -32,7 +32,7 @@ from PIL import Image
 
 from planktonzilla.paper import dataset_stats, metadata, taxonomy_tree
 from planktonzilla.paper.constants import RANKS
-from planktonzilla.paper.taxonomy_tree import Node, build_tree, layout, lineage_weights, node_colors, tree_summary
+from planktonzilla.paper.taxonomy_tree import Node, build_tree, layout, lineage_weights, node_colors
 
 # The ten colours of Plasma10, as bokeh and plotly publish them.
 PLASMA10 = ["#0d0887", "#46039f", "#7201a8", "#9c179e", "#bd3786", "#d8576b", "#ed7953", "#fb9f3a", "#fdca26", "#f0f921"]
@@ -104,6 +104,20 @@ def lineage_of(row: dict) -> tuple[str, ...]:
 
 def spans(column) -> list[tuple[str, float, float]]:
     return [(node.label, node.y0, node.y1) for node in column]
+
+
+def count_bars(columns) -> list[int]:
+    return [len(column) for column in columns]
+
+
+def sum_weights(columns) -> list[float]:
+    """The sum of the values of each column: what reaches the rank."""
+    return [sum(node.value for node in column) for column in columns]
+
+
+def count_leaves(columns) -> list[int]:
+    """The bars of each column at which a lineage stops."""
+    return [sum(not node.children for node in column) for column in columns]
 
 
 # ----------------------------------------------------------------------------------------
@@ -225,14 +239,10 @@ def test_kingdoms_and_children_keep_the_order_in_which_they_are_first_named():
 
 def test_the_numbers_of_the_tree(by_hand):
     columns = layout(build_tree(lineage_weights(by_hand)))
-    table = tree_summary(columns)
-    assert table.columns == ["rank", "taxa", "weight", "leaves"]
-    assert table["rank"].to_list() == list(RANKS)
-    assert table["taxa"].to_list() == [2, 2, 1, 1, 1, 1, 1]
-    assert table["weight"].to_list() == [6.0, 4.0, 3.0, 1.0, 1.0, 1.0, 1.0]  # what reaches each rank
-    assert table["leaves"].to_list() == [0, 1, 0, 0, 0, 0, 1]  # ochrophyta and the species have nothing below
-    empty = tree_summary(layout([]))
-    assert empty["taxa"].to_list() == [0] * 7 and empty["weight"].to_list() == [0.0] * 7
+    assert count_bars(columns) == [2, 2, 1, 1, 1, 1, 1]
+    assert sum_weights(columns) == [6.0, 4.0, 3.0, 1.0, 1.0, 1.0, 1.0]  # what reaches each rank
+    assert count_leaves(columns) == [0, 1, 0, 0, 0, 0, 1]  # ochrophyta and the species have nothing below
+    assert layout([]) == [[] for _ in RANKS]
 
 
 # ----------------------------------------------------------------------------------------
@@ -427,19 +437,21 @@ def test_the_tree_of_the_published_composite_against_counts_made_here(published)
     assert [root.value for root in roots] == [543, 620, 10, 41, 14]
     assert sum(root.value for root in roots) == len(mappings) == 1_228
 
-    table = tree_summary(layout(roots))
+    columns = layout(roots)
     lineages = {lineage for _, _, lineage in mappings}
-    for depth, measured in enumerate(table.iter_rows(named=True), start=1):
-        taxa = {lineage[:depth] for lineage in lineages if len(lineage) >= depth}
-        assert measured["taxa"] == len(taxa), measured["rank"]
-        assert measured["weight"] == sum(1 for _, _, lineage in mappings if len(lineage) >= depth), measured["rank"]
-        assert measured["leaves"] == len(taxa & lineages) - sum(
-            1 for taxon in taxa & lineages if any(other[:depth] == taxon and len(other) > depth for other in lineages)
+    for depth, (rank, taxa, weight, ends) in enumerate(
+        zip(RANKS, count_bars(columns), sum_weights(columns), count_leaves(columns), strict=True), start=1
+    ):
+        expected = {lineage[:depth] for lineage in lineages if len(lineage) >= depth}
+        assert taxa == len(expected), rank
+        assert weight == sum(1 for _, _, lineage in mappings if len(lineage) >= depth), rank
+        assert ends == len(expected & lineages) - sum(
+            1 for taxon in expected & lineages if any(other[:depth] == taxon and len(other) > depth for other in lineages)
         )
-    assert table["taxa"].to_list() == [5, 29, 61, 151, 235, 284, 198]
-    assert table["weight"].to_list() == [1228, 1202, 1103, 928, 760, 632, 239]
+    assert count_bars(columns) == [5, 29, 61, 151, 235, 284, 198]
+    assert sum_weights(columns) == [1228, 1202, 1103, 928, 760, 632, 239]
     # The columns of the figure are the taxa per rank of the statistics.
-    assert table["taxa"].to_list() == dataset_stats.taxa_per_rank(published)["taxa"].to_list()
+    assert count_bars(columns) == dataset_stats.taxa_per_rank(published)["taxa"].to_list()
 
 
 # The names of Figure 3 as they stand in the paper, from the top of a column to its bottom, read on its raster.
@@ -634,8 +646,7 @@ def test_the_tree_of_the_table_weighs_its_1231_mappings(published):
     assert in_table - in_dataset == {("planktoscope", "Dinobryon"), ("planktoscope", "Podon"), ("planktoscope", "Ptychocylis")}
     assert in_dataset - in_table == set()
     # They add a family and a genus that no image has.
-    table = tree_summary(layout(roots))
-    assert table["taxa"].to_list() == [5, 29, 61, 151, 236, 285, 198]
+    assert count_bars(layout(roots)) == [5, 29, 61, 151, 236, 285, 198]
 
 
 def test_a_table_has_no_images_to_weigh_and_a_file_that_is_not_one_is_refused(tmp_path):
@@ -990,7 +1001,6 @@ def test_the_functions_the_command_line_calls_keep_their_parameters():
     assert parameters(lineage_weights) == {"counts": positional, "weight": keyword, "plankton_only": keyword}
     assert parameters(build_tree) == {"weights": positional}
     assert parameters(layout) == {"roots": positional, "gap": keyword, "room": keyword}
-    assert parameters(tree_summary) == {"columns": positional}
     assert parameters(taxonomy_tree.plot_figure3) == {
         "counts": positional,
         "path": positional,

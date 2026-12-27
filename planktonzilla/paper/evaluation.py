@@ -46,6 +46,7 @@ order they were embedded in: the supports SimpleShot draws depend on it.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from collections.abc import Sequence
@@ -135,14 +136,10 @@ def resolve_model(key: str, *, source: str | None = None, kind: str | None = Non
                 f"«{key}» is not a model of the paper ({', '.join(MODEL_BY_KEY)}); to evaluate another model "
                 "give its source and its kind (clip or classifier)."
             )
-        return PaperModel(key, key, "", kind, source, True)
+        return PaperModel(key, key, "", kind, source)
     if kind and kind != known.kind:
         raise ValueError(f"«{key}» is a {known.kind} model, not a {kind}.")
-    return (
-        known
-        if not source
-        else PaperModel(known.key, known.label, known.backbone, known.kind, source, known.trained_on_planktonzilla)
-    )
+    return dataclasses.replace(known, source=source) if source else known
 
 
 def load_classifier(
@@ -170,10 +167,10 @@ def load_classifier(
         ``(model, transform)``: the model with its weights, and the evaluation transform of
         the run (RGB image -> tensor).
     """
-    import hydra
     import pyrootutils
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
+    from hydra.utils import instantiate
 
     from planktonzilla.train import build_model
     from planktonzilla.utils import resolvers  # noqa: F401  (registers the config resolvers)
@@ -187,7 +184,7 @@ def load_classifier(
     names = list(class_names)
     model = build_model(cfg, dict(enumerate(names)), {name: index for index, name in enumerate(names)})
     load_state(model, _weights_location(checkpoint))
-    transform = hydra.utils.instantiate(cfg.dataset.transform)
+    transform = instantiate(cfg.dataset.transform)
     return model, transform
 
 
@@ -585,21 +582,6 @@ def score_model(
 def scores_file(mode: str = "published", average: str = "pooled") -> str:
     """Name of the scores file of a (mode, average) combination; the default one is ``scores.json``."""
     return SCORES_FILE if (mode, average) == ("published", "pooled") else f"scores_{mode}_{average}.json"
-
-
-def evaluate_model(key: str, *, mode: str = "published", average: str = "pooled", **options) -> dict:
-    """:func:`embed_model` then :func:`score_model`.
-
-    ``options`` are those of :func:`embed_model`.
-    """
-    embed_model(key, **options)
-    return score_model(
-        resolve_model(key, source=options.get("source"), kind=options.get("kind")).key,
-        data_dir=options.get("data_dir", DEFAULT_DATA_DIR),
-        out_dir=options.get("out_dir", DEFAULT_EVALUATION_DIR),
-        mode=mode,
-        average=average,
-    )
 
 
 # ----------------------------------------------------------------------------------------
