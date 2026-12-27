@@ -26,9 +26,6 @@ from planktonzilla.planktonzilla_dataset.constants import (
     TAXONOMY_RANKS,
 )
 
-ARXIV_ID = "2606.00080"
-PAPER_URL = f"https://arxiv.org/abs/{ARXIV_ID}"
-
 # ── The published dataset ────────────────────────────────────────────────────────────────────
 DATASET_REPO_ID = DEFAULT_PLANKTONZILLA_DATASET_REPO_ID
 

@@ -504,7 +504,8 @@ flag and lineage are compared with the manifest's before it is written, so a man
 cannot be applied by mistake.
 
 The copy reads 37.0 GB of the 91.2 GB of the dataset and writes about 29.7 GB; without the hold-out
-(`--splits train validation test`), 30.1 GB and about 24.4 GB. A row group of a published shard is read in
+(`--splits train validation test`), 30.1 GB and about 24.4 GB. One of these three alone also reads 30.1 GB:
+their images lie in the same row groups. A row group of a published shard is read in
 parts, never whole, so memory does not follow the largest one, which holds 1.55 GiB of images. From the Hub,
 one worker peaked at 1.0 to 1.2 GiB on three published shards, the one with that row group among them, and
 the default four (`--workers`) at 1.9 GiB on four of the most demanding shards read together. Of this,
@@ -909,7 +910,8 @@ it is the input of the head, which is what Figure 4 draws. The results are
 of Table 2 and no row in Tables 3 and 7, so the hold-out is not read. The training and the validation images
 are not shown to the model either, but they have to be there: the first time, `datasets` converts them together
 with those of `test`. For the test images alone, `pz_paper materialize --splits test --out <directory>` writes a
-directory of their own, which `--data <directory>` evaluates.
+directory of their own, which `--data <directory>` evaluates; that copy takes a fifth of the disk and
+[reads as much](#the-images) of the published dataset as the one of the three splits.
 
 Rebuilding the model builds it as training did, starting weights included, before the trained weights replace
 them: the starting weights have to be in the cache, or the Hub reachable. The presets are read from `configs/`
