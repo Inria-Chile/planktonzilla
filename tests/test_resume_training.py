@@ -42,15 +42,18 @@ COMPLETE = (*MODEL_ONLY, "optimizer.pt", "scheduler.pt", "rng_state.pth")
 
 
 class Observer(TrainerCallback):
-    """Notes what training starts from, and the steps it takes."""
+    """Notes what training starts from, the steps it takes and the learning rate of each."""
 
     def __init__(self):
         self.steps = []
+        self.learning_rates = []
 
-    def on_train_begin(self, args, state, control, model, optimizer, lr_scheduler, **kwargs):
+    def on_train_begin(self, args, state, control, model, optimizer, **kwargs):
         self.weights = {name: tensor.clone() for name, tensor in model.state_dict().items()}
         self.optimizer_state = optimizer.state_dict()["state"]
-        self.schedule_step = lr_scheduler.state_dict()["last_epoch"]
+
+    def on_step_begin(self, args, state, control, optimizer, **kwargs):
+        self.learning_rates.append(optimizer.param_groups[0]["lr"])
 
     def on_step_end(self, args, state, control, **kwargs):
         self.steps.append(state.global_step)
@@ -146,7 +149,7 @@ def test_a_resumed_run_goes_on_from_the_step_and_the_weights_of_the_checkpoint(r
     assert not all(torch.equal(first.weights[name], tensor) for name, tensor in saved.items())
 
 
-def test_a_model_only_checkpoint_is_resumed_without_the_optimizer_and_the_schedule_and_the_log_says_so(run, caplog):
+def test_a_model_only_checkpoint_is_resumed_with_a_fresh_optimizer_and_the_log_says_so(run, caplog):
     """What `Trainer` does with the checkpoints of the default configuration, and does not report."""
     checkpoint = run("first").output_dir / "checkpoint-4"
     assert not (checkpoint / "optimizer.pt").exists()
@@ -155,20 +158,17 @@ def test_a_model_only_checkpoint_is_resumed_without_the_optimizer_and_the_schedu
     resumed = run("resumed", f"resume_from_ckpt_path={checkpoint}")
 
     assert resumed.optimizer_state == {}
-    assert resumed.schedule_step == 0
     assert f"Resuming from «{checkpoint}», written at step 4 of 8." in logged(caplog)
     [warning] = logged(caplog, logging.WARNING)
     for words in (
         "no optimizer, scheduler or RNG state",
         "goes on from step 4 with a fresh optimizer",
-        "schedule that starts again",
-        "4 steps short of its end",
         "training_arguments.save_only_model=false",
     ):
         assert words in warning
 
 
-def test_a_complete_checkpoint_is_resumed_with_the_optimizer_and_the_schedule_and_without_a_warning(run, caplog):
+def test_a_complete_checkpoint_is_resumed_with_its_optimizer_and_without_a_warning(run, caplog):
     checkpoint = run("first", "training_arguments.save_only_model=false").output_dir / "checkpoint-4"
     caplog.clear()
 
@@ -176,9 +176,34 @@ def test_a_complete_checkpoint_is_resumed_with_the_optimizer_and_the_schedule_an
 
     assert resumed.steps == [5, 6, 7, 8]
     assert resumed.optimizer_state
-    assert resumed.schedule_step == 4
     assert f"Resuming from «{checkpoint}», written at step 4 of 8." in logged(caplog)
     assert logged(caplog, logging.WARNING) == []
+
+
+@pytest.mark.parametrize("save_only_model", ["true", "false"])
+def test_a_resumed_run_takes_every_step_at_the_learning_rate_of_an_uninterrupted_one(run, caplog, save_only_model):
+    """`Trainer` restores the schedule of a complete checkpoint only. For the others `train` moves it to the step."""
+    first = run("first", f"training_arguments.save_only_model={save_only_model}")
+    caplog.clear()
+
+    resumed = run("resumed", f"resume_from_ckpt_path={first.output_dir / 'checkpoint-4'}")
+
+    assert len(set(first.learning_rates)) == 8, "a schedule on which every step has a rate of its own"
+    assert resumed.learning_rates == first.learning_rates[4:]
+    moved = [line for line in logged(caplog) if line.startswith("The learning-rate schedule goes on from step 4 too")]
+    assert len(moved) == (1 if save_only_model == "true" else 0)
+
+
+def test_a_schedule_that_follows_the_metrics_starts_again_and_the_log_says_so(run, caplog):
+    """Its rate cannot be worked out from the step, and a model-only checkpoint does not hold it."""
+    plateau = "training_arguments.lr_scheduler_type=reduce_lr_on_plateau"
+    checkpoint = run("first", plateau).output_dir / "checkpoint-4"
+    caplog.clear()
+
+    resumed = run("resumed", plateau, f"resume_from_ckpt_path={checkpoint}")
+
+    assert resumed.steps == [5, 6, 7, 8]
+    assert "schedule starts again: ReduceLROnPlateau" in logged(caplog, logging.WARNING)[-1]
 
 
 def test_the_checkpoint_is_given_to_trainer_train(run, monkeypatch, tmp_path):

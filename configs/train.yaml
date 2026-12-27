@@ -44,8 +44,8 @@ tags: ["dev"]
 # overrides of that run as well; they are in its .hydra/overrides.yaml.
 # The checkpoints written by default hold the weights and the step count, but no optimizer, scheduler or RNG
 # state (save_only_model: true in training_arguments/default.yaml, to save disk space). Training then goes on
-# from that step with a fresh optimizer and a learning-rate schedule that starts again. Only a run started with
-# training_arguments.save_only_model=false can be resumed in full.
+# from that step, and from that point of the learning-rate schedule, with a fresh optimizer. Only a run started
+# with training_arguments.save_only_model=false can be resumed in full.
 resume_from_ckpt_path: null
 
 # Hugging Face hub config

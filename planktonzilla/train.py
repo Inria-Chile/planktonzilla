@@ -38,7 +38,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from transformers import AutoModelForImageClassification, Trainer, TrainerState, TrainingArguments, set_seed
+from transformers import AutoModelForImageClassification, Trainer, TrainerCallback, TrainerState, TrainingArguments, set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
 from planktonzilla.clip_model import ClipClassifier
@@ -292,7 +292,7 @@ def check_resume_checkpoint(cfg) -> str | None:
 
     Nor does it report what the checkpoint lacks. With `save_only_model: true`, the default here, a checkpoint
     is the weights and `trainer_state.json`, without optimizer, scheduler or RNG state. `Trainer` then carries
-    on the step count with a fresh optimizer and the learning-rate schedule back at its first step, silently.
+    on the step count with a fresh optimizer, silently. `MoveScheduleToResumedStep` sees to the schedule.
 
     Returns:
         The absolute path of the checkpoint, or None when nothing is resumed: no key, or no training.
@@ -340,17 +340,44 @@ def check_resume_checkpoint(cfg) -> str | None:
         return None
 
     log.info(f"Resuming from «{checkpoint}», written at step {state.global_step} of {state.max_steps}.")
-    if any(checkpoint.glob("optimizer*")) and (checkpoint / "scheduler.pt").is_file():
+    if holds_training_state(checkpoint):
         log.info("The checkpoint holds the optimizer and scheduler state as well: both go on from there.")
     else:
         log.warning(
             f"⚠️ The checkpoint holds the weights and the step count, but no optimizer, scheduler or RNG state "
             f"(save_only_model=true leaves them out). Training goes on from step {state.global_step} with a fresh "
-            f"optimizer and a learning-rate schedule that starts again, warmup included, and so stops "
-            f"{state.global_step} steps short of its end. The result will differ from that of an uninterrupted "
-            f"run; only checkpoints written with training_arguments.save_only_model=false resume in full."
+            f"optimizer, so the result will differ from that of an uninterrupted run; only checkpoints written "
+            f"with training_arguments.save_only_model=false resume in full."
         )
     return str(checkpoint)
+
+
+def holds_training_state(checkpoint) -> bool:
+    """Whether `Trainer` restores the optimizer and the learning-rate schedule: it does only when it finds both."""
+    return any(Path(checkpoint).glob("optimizer*")) and Path(checkpoint, "scheduler.pt").is_file()
+
+
+class MoveScheduleToResumedStep(TrainerCallback):
+    """Move the learning-rate schedule to the step training goes on from, when the checkpoint does not hold it.
+
+    `Trainer` leaves the schedule at its first step then, while it carries on the step count. The schedule would
+    start again, warmup included, and training would end before it does: the last steps of a cosine, those with
+    the low learning rates, would never be taken.
+    """
+
+    def on_train_begin(self, args, state, control, lr_scheduler, **kwargs):
+        step = state.global_step
+        if isinstance(lr_scheduler, torch.optim.lr_scheduler.LambdaLR):
+            # The rate of these schedules depends on the step alone. So: the state of the step before, and then
+            # one step, which also gives the rate to the optimizer.
+            lr_scheduler.load_state_dict({**lr_scheduler.state_dict(), "last_epoch": step - 1, "_step_count": step})
+            lr_scheduler.step()
+            log.info(f"The learning-rate schedule goes on from step {step} too, at {lr_scheduler.get_last_lr()[0]:.3g}.")
+        else:
+            log.warning(
+                f"⚠️ The learning-rate schedule starts again: {type(lr_scheduler).__name__} does not compute the rate "
+                f"from the step alone, so without its state it cannot go on from step {step}."
+            )
 
 
 def should_evaluate_test_split(cfg, training_args) -> bool:
@@ -647,6 +674,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     train_metrics = {}
     val_metrics = {}
     test_metrics = {}
+
+    if resume_checkpoint and not holds_training_state(resume_checkpoint):
+        trainer.add_callback(MoveScheduleToResumedStep())
 
     if training_args.do_train:
         log.info("Training start.")
