@@ -43,8 +43,11 @@ Examples
     # No image counts at all: ribbons are weighted by label mappings only
     pz_sankey --no-samples
 
-    # Scan the published dataset for fresh per-class counts and cache them
+    # Scan the published dataset for fresh per-class counts and cache them (no image is downloaded)
     pz_sankey --dataset-repo project-oceania/planktonzilla-17M --save-samples samples.json
+
+    # Scan one revision of it — a commit, a tag or a branch — which is then the version the page reports
+    pz_sankey --dataset-repo project-oceania/planktonzilla-17M --revision 7fd542ef9fc99e6e850bed06bbd8884f43192347
 
     # Name a different dataset on the page, with its version pinned instead of read from the Hub
     pz_sankey --dataset-name org/plankton-9K --dataset-version v1.2
@@ -67,6 +70,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from html import escape  # ``html`` itself is a local name throughout this module
 from pathlib import Path
+from typing import BinaryIO
 
 from planktonzilla.planktonzilla_dataset.constants import (
     DEFAULT_PLANKTONZILLA_DATASET_REPO_ID,
@@ -264,58 +268,153 @@ def build_ribbons(rows: list[dict], counts: Counter) -> dict:
 
 
 # --------------------------------------------------------------- dataset scan
-def scan_dataset(repo_id: str, workers: int, retries: int = 4) -> Counter:
-    """Aggregate per-(dataset, proposed_label_lower, root_class) image counts from the HF dataset.
+# The columns a count is made of, and with the footers all a scan asks of a shard: 6 MB of the
+# 91 GB of the published dataset, the rest of which is images.
+SCAN_COLUMNS = ("dataset", "proposed_label", "root_class")
 
-    Driven by the HuggingFace ``datasets`` library in streaming mode with column projection, so only
-    the three metadata columns are read — the image bytes are never downloaded. Each shard is handled
-    as its own task: ``split_dataset_by_node(rank=i, world_size=num_shards)`` assigns exactly one
-    whole, disjoint shard per rank, and the shards are read concurrently through a thread pool. The
-    shard count is discovered from the dataset itself, so a new version with a different number of
-    shards still works, and ``--workers`` keeps its "how many shards are read at once" meaning.
 
-    ``datasets``/``huggingface_hub`` already auto-retry transient HTTP failures internally; the outer
-    ``retries`` loop here only re-runs a shard whose stream still fails after those retries.
+class _UncountableShardError(ValueError):
+    """A shard no retry can count: it is not a Parquet file, or it lacks one of ``SCAN_COLUMNS``."""
+
+
+def _train_shards(repo_id: str, revision: str | None) -> list[str]:
+    """Return the Parquet files of the train split of ``repo_id``, as ``datasets.load_dataset`` would read them.
+
+    Only the list is resolved, on the Hub or in the local directory ``repo_id`` names: no data file is opened.
+    """
+    from datasets import load_dataset_builder
+
+    builder = load_dataset_builder(repo_id, revision=revision)
+    files = (builder.config.data_files or {}).get("train")
+    if builder.name != "parquet" or not files:
+        raise ValueError(
+            f"{repo_id!r} has no train split stored as Parquet, the only format a scan reads (it loads as {builder.name!r})."
+        )
+    return [str(file) for file in files]
+
+
+def _open_shard(url: str) -> BinaryIO:
+    """Open one shard so that each read asks the store for exactly the bytes it names.
+
+    fsspec otherwise reads 5 MiB ahead of every request to a remote file, and what follows a small
+    metadata column in a shard is the image column of the next row group.
+    """
+    import fsspec
+
+    fs, path = fsspec.core.url_to_fs(url)
+    return fs.open(path, "rb", cache_type="none")
+
+
+def _count_shard(url: str) -> tuple[Counter, int, int]:
+    """Count the rows of one Parquet shard per (dataset, proposed_label lowercased, root_class).
+
+    Reads the footer, then the ``SCAN_COLUMNS`` one column chunk at a time, and nothing else. One chunk
+    per call on purpose: asked for several columns at once, pyarrow also reads whatever lies between
+    their chunks when the gap is small, and the footer it would fetch by itself is the last 64 KiB of
+    the file whatever they hold. Neither is a risk for a shard of the published dataset, whose image
+    chunks are tens of megabytes; read this way, the claim holds for any file.
+
+    Returns:
+        The counts, the number of bytes read, and the size of the shard in bytes.
+
+    Raises:
+        _UncountableShardError: If the file is not Parquet, or lacks one of ``SCAN_COLUMNS``.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with _open_shard(url) as handle:
+        size = handle.seek(0, 2)
+        handle.seek(size - 8)
+        tail = handle.read(8)
+        if tail[4:] != b"PAR1":  # without it the four bytes before are no length, and the next read could be anything
+            raise _UncountableShardError(f"{url} is not a Parquet file")
+        footer_size = int.from_bytes(tail[:4], "little")
+        handle.seek(size - 8 - footer_size)
+        metadata = pq.read_metadata(pa.BufferReader(handle.read(footer_size) + tail))
+
+        leaves = {metadata.schema.column(index).path: index for index in range(metadata.num_columns)}
+        missing = [name for name in SCAN_COLUMNS if name not in leaves]
+        if missing:
+            raise _UncountableShardError(f"{url} has no column {missing}: a scan counts the rows by {list(SCAN_COLUMNS)}")
+
+        reader = pq.ParquetFile(handle, metadata=metadata)
+        counts: Counter = Counter()
+        read = 8 + footer_size
+        for group in range(metadata.num_row_groups):
+            ds, pl, rc = (reader.read_row_group(group, columns=[name]).column(0).to_pylist() for name in SCAN_COLUMNS)
+            counts.update(
+                zip(
+                    ((x or "").strip() for x in ds),
+                    ((x or "").strip().lower() for x in pl),
+                    ((x or "").strip() for x in rc),
+                )
+            )
+            read += sum(metadata.row_group(group).column(leaves[name]).total_compressed_size for name in SCAN_COLUMNS)
+    return counts, read, size
+
+
+def scan_dataset(repo_id: str, workers: int, retries: int = 4, revision: str | None = None) -> Counter:
+    """Aggregate per-(dataset, proposed_label_lower, root_class) image counts from a dataset stored as Parquet.
+
+    ``datasets`` resolves the shards of the train split, exactly as ``load_dataset`` would; each shard is
+    then read with pyarrow through byte-range requests for its footer and for the three columns of
+    ``SCAN_COLUMNS`` (see ``_count_shard``). No byte of an image is asked of the store, and the last log
+    line says how much was read. The shards are read concurrently through a thread pool, one task per
+    shard, so ``--workers`` is "how many shards are read at once" whatever their number.
+
+    ``huggingface_hub`` already retries transient HTTP failures; the outer ``retries`` loop here only
+    re-reads a shard that still fails after those.
+
+    Args:
+        repo_id: A dataset repo on the HuggingFace Hub, or a local directory of Parquet files.
+        workers: How many shards are read at once.
+        retries: How many times one shard is tried before the scan gives up.
+        revision: The commit, tag or branch of the Hub repo to scan; its default branch when ``None``.
+
+    Returns:
+        The number of rows per ``(dataset, proposed_label lowercased, root_class)``.
+
+    Raises:
+        ValueError: If the dataset has no train split stored as Parquet, or a shard without one of the three columns.
+        RuntimeError: If a shard cannot be read in ``retries`` tries.
     """
     import concurrent.futures as cf
 
-    from datasets import load_dataset
-    from datasets.distributed import split_dataset_by_node
+    shards = _train_shards(repo_id, revision)
+    n_shards = len(shards)
+    pinned = f" at revision {revision}" if revision else ""
+    logger.info("Scanning %d dataset shards of %s%s for per-class image counts…", n_shards, repo_id, pinned)
 
-    base = (
-        load_dataset(repo_id, split="train", streaming=True)
-        .select_columns(["dataset", "proposed_label", "root_class"])
-        .with_format("arrow")
-    )
-    n_shards = base.num_shards
-    logger.info("Scanning %d dataset shards of %s for per-class image counts…", n_shards, repo_id)
-
-    def read_shard(rank: int) -> Counter:
+    def read_shard(rank: int) -> tuple[Counter, int, int]:
         last: Exception | None = None
         for k in range(retries):
             try:
-                node = split_dataset_by_node(base, rank=rank, world_size=n_shards)
-                part: Counter = Counter()
-                for tbl in node.iter(batch_size=50_000):
-                    ds = [(x or "").strip() for x in tbl.column("dataset").to_pylist()]
-                    pl = [(x or "").strip().lower() for x in tbl.column("proposed_label").to_pylist()]
-                    rc = [(x or "").strip() for x in tbl.column("root_class").to_pylist()]
-                    part.update(zip(ds, pl, rc))
-                return part
+                return _count_shard(shards[rank])
+            except _UncountableShardError:
+                raise
             except Exception as exc:
                 last = exc
                 time.sleep(2 * (k + 1))
         raise RuntimeError(f"failed to read shard {rank} of {repo_id!r}: {last}")
 
     agg: Counter = Counter()
-    done = 0
+    done = read = stored = 0
     with cf.ThreadPoolExecutor(max_workers=max(1, min(workers, n_shards))) as ex:
-        for part in ex.map(read_shard, range(n_shards)):
+        for part, part_read, part_size in ex.map(read_shard, range(n_shards)):
             agg.update(part)
+            read += part_read
+            stored += part_size
             done += 1
             if done % 20 == 0 or done == n_shards:
                 logger.info("  %d/%d shards scanned (%d rows so far)", done, n_shards, sum(agg.values()))
-    logger.info("Scan done: %d images across %d (dataset, label, root_class) classes.", sum(agg.values()), len(agg))
+    logger.info(
+        "Scan done: %d images across %d (dataset, label, root_class) classes; read %s bytes of the %s the shards hold.",
+        sum(agg.values()),
+        len(agg),
+        f"{read:,}",
+        f"{stored:,}",
+    )
     return agg
 
 
@@ -403,19 +502,21 @@ def fetch_logo(url: str) -> str:
         return ""
 
 
-def fetch_dataset_metadata(repo_id: str) -> dict:
+def fetch_dataset_metadata(repo_id: str, revision: str | None = None) -> dict:
     """Return ``{'version', 'revision', 'modified'}`` for a Hub dataset, or ``{}`` if unreachable.
 
     A Hub dataset is versioned by commit, so the version reported here is the first of: an
     explicit ``version:`` in the dataset card, a tag pointing at the current commit, and
     otherwise the short commit sha. ``revision`` is always the full sha and ``modified`` the
-    date the dataset was last written, both of which the page shows as the tile's tooltip.
+    date that commit was written, both of which the page shows as the tile's tooltip. The commit
+    is the one ``revision`` names (a commit, a tag or a branch), and the head of the default
+    branch when it is ``None``.
     """
     try:
         from huggingface_hub import HfApi
 
         api = HfApi()
-        info = api.dataset_info(repo_id)
+        info = api.dataset_info(repo_id, revision=revision)
     except Exception as exc:
         logger.warning("Hub metadata for %s is unavailable (%s); the page will omit the dataset version.", repo_id, exc)
         return {}
@@ -455,19 +556,23 @@ def dataset_name(dataset: str) -> str:
     return dataset.rstrip("/").rsplit("/", 1)[-1]
 
 
-def provenance(dataset_repo: str, *, version: str = "", offline: bool = False) -> dict:
+def provenance(dataset_repo: str, *, version: str = "", offline: bool = False, revision: str | None = None) -> dict:
     """Return the build-provenance block the page shows in its ``Dataset version`` / ``Generated`` tiles.
 
     ``generated_at`` is stamped locally in UTC to the second, so it is always present. The dataset
     version is resolved from the Hub (see ``fetch_dataset_metadata``) *unless* it is pinned with an
     explicit ``version`` or the build is ``offline`` — in both of those cases the Hub is never
     consulted, and the revision/last-modified detail is simply absent rather than guessed.
+
+    ``revision`` is the revision of the dataset the page is built from, when it is not the head of
+    the default branch: the Hub is then asked about that one, so that a page whose counts were
+    scanned at one commit does not report the version of another.
     """
     stamp = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     meta = {"generated_at": stamp, "dataset_version": version, "dataset_revision": "", "dataset_modified": ""}
     if version or offline:
         return meta
-    hub = fetch_dataset_metadata(dataset_repo)
+    hub = fetch_dataset_metadata(dataset_repo, revision) if revision else fetch_dataset_metadata(dataset_repo)
     meta["dataset_version"] = hub.get("version", "")
     meta["dataset_revision"] = hub.get("revision", "")
     meta["dataset_modified"] = hub.get("modified", "")
@@ -520,6 +625,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="scan this HF dataset for fresh image counts instead of reading a JSON "
         f"(e.g. {DEFAULT_PLANKTONZILLA_DATASET_REPO_ID})",
     )
+    ap.add_argument(
+        "--revision",
+        default=None,
+        help="commit, tag or branch of the dataset on the Hub: what a --dataset-repo scan reads and the version "
+        "the page reports (default: the head of the default branch)",
+    )
     ap.add_argument("--save-samples", type=Path, default=None, help="write the scanned counts to this JSON for reuse")
     ap.add_argument("--workers", type=int, default=16, help="how many dataset shards are read concurrently in a scan")
     ap.add_argument("--no-samples", action="store_true", help="skip image counts entirely; weight ribbons by label mappings")
@@ -563,7 +674,7 @@ def resolve_counts(args: argparse.Namespace) -> Counter:
             raise SystemExit(f"error: samples JSON not found: {args.samples_json}")
         return load_sample_counts(args.samples_json)
     if args.dataset_repo:
-        return scan_dataset(args.dataset_repo, args.workers)
+        return scan_dataset(args.dataset_repo, args.workers, revision=args.revision)
     fallback = Path("samples.json")
     if fallback.exists():
         logger.info("Using %s for image counts (pass --no-samples to ignore it).", fallback)
@@ -591,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dataset = resolve_dataset_name(args)
     payload = build_ribbons(rows, counts)
-    payload["meta"].update(provenance(dataset, version=args.dataset_version, offline=args.no_assets))
+    payload["meta"].update(provenance(dataset, version=args.dataset_version, offline=args.no_assets, revision=args.revision))
     meta = payload["meta"]
 
     fonts_css = "" if args.no_assets else fetch_fonts()
