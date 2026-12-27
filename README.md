@@ -61,6 +61,30 @@ doi: [10.48550/arXiv.2606.00080](https://doi.org/10.48550/arXiv.2606.00080), arX
 }
 ```
 
+## Reproduce the paper
+
+Every table, figure and equation of the paper has a command, and so have its splits, training
+recipes and evaluation. [`docs/REPRODUCING_THE_PAPER.md`](docs/REPRODUCING_THE_PAPER.md) walks through them,
+with what each one needs and where the published dataset gives other numbers than the paper prints.
+
+```bash
+pz_paper stats         # counts of sections 2.1 and 2.2, Tables 1 and 8: no download (Table 4 with the metadata copy)
+pz_paper diversity     # equations 1-5 and Figure 2: no download
+pz_paper figure3       # the taxonomy tree: no download
+pz_paper figure1       # the sampling map: reads the metadata of the dataset (0.25 GB)
+pz_paper splits        # section 3.1: training, validation, test, hold-out, unseen classes
+pz_paper materialize   # the images of those splits (reads 37 GB of the 91 GB, writes about 30 GB)
+pz_paper export-clip   # the shards the contrastive runs train from
+
+pz_train experiment=paper_supervised_vit_b16                              # Table 6, one of two runs (one GPU)
+sbatch scripts/train_clip_paper.sh clip_pretrain=paper_vit_b16_openai     # Table 5, one of four runs (64 GPUs)
+
+pz_paper evaluate --model clip    # features, predictions and scores of the six CLIP models
+pz_paper evaluate --model supervised-vit-b-16 --checkpoint <output directory of its pz_train run>
+pz_paper tables                   # Tables 2, 3 and 7 beside the paper's numbers
+pz_paper figure4                  # the t-SNE map of the supervised ViT-B/16's features
+```
+
 ## Load a pre-trained model
 
 ```python
@@ -84,12 +108,15 @@ print(model.config.id2label[predicted_idx])
 planktonzilla/                          # repo root
 ├── configs/                            # Hydra configuration tree (bundled into wheel)
 │   ├── train.yaml                      # root config for pz_train
+│   ├── train_clip.yaml                 # root config for pz_train_clip (contrastive CLIP training)
 │   ├── import_dataset.yaml             # root config for pz_import_dataset
 │   ├── planktonzilla.yaml              # root config for pz_planktonzilla (create or update)
+│   ├── planktonzilla_paper.yaml        # the same, preset to the paper's fifteen sources and taxonomy table
 │   ├── generate_planktonzilla.yaml     # deprecated; still owns the `datasets` registry
 │   ├── backup_sources.yaml             # root config for pz_backup_sources (raw-source backup)
 │   ├── update_planktonzilla.yaml       # deprecated root config for dataset update
 │   ├── augmentation/                   # data augmentation strategies
+│   ├── clip_pretrain/                  # open_clip training recipes (paper*.yaml: the paper's four runs)
 │   ├── custom_loss/                    # imbalance-aware loss configs
 │   ├── dataset/                        # dataset-specific configs
 │   ├── dataset_import/                 # per-source import configs
@@ -112,7 +139,10 @@ planktonzilla/                          # repo root
 │   ├── dataset_import/                 # pz_import_dataset entry point + DatasetImporter subclasses
 │   │   ├── raw_backup_pins.json        # the files of the raw-source backup that a build reads (repo, commit, sha256)
 │   │   ╰── public_data/                # bundled source-dataset metadata
-│   ├── clip_train/                     # SLURM contrastive CLIP pretraining (main.py, train.py)
+│   ├── clip_train/                     # contrastive CLIP training: hydra_main.py (pz_train_clip), main.py, train.py,
+│   │                                   #   select.py (pz_select_clip_checkpoint), export.py (pz_export_clip)
+│   ├── paper/                          # pz_paper: the statistics, figures, splits, evaluation and tables of the paper
+│   │   ╰── data/                       # label counts of the pinned dataset revision, the paper's taxonomy table
 │   ├── open_clip_ext/                  # forward-compat seam around open_clip factory/transform
 │   │   ╰── model_configs/              # open_clip model JSON configs
 │   ├── planktonzilla_dataset/          # builds the master composite dataset from external sources
@@ -128,9 +158,9 @@ planktonzilla/                          # repo root
 │   │   ├── planktonzilla_taxonomy.csv       # taxonomy mapping table
 │   │   ╰── utils/                           # apply_taxonomy_curation.py, extract_*.py, KNOWN_ISSUES.md, RESOLVED_ISSUES.md
 │   ╰── utils/                           # hydra.py, resolvers.py, logger.py, rich_utils.py
-├── scripts/                            # train.sh, train_clip.sh, push_dataset.sh (SLURM launchers)
+├── scripts/                            # train.sh, train_clip.sh, train_clip_paper.sh, push_dataset.sh (SLURM launchers)
 ├── notebooks/                          # exploratory analysis (metrics paper, sampling map)
-├── docs/                               # banner + figures used by this README
+├── docs/                               # REPRODUCING_THE_PAPER.md, design notes, banner + figures used by this README
 ├── .devcontainer/                      # CUDA 12.5 + cuDNN dev container
 ├── .github/workflows/ci.yml            # CI: lint · test · dependency-isolation guard
 ╰── tests/                              # pytest suite (mocks all network)
@@ -434,6 +464,27 @@ from.
   leaves those metadata fields empty and the build goes on. `backup_only` does not stop these
   requests. The other redefiners (`none`, `jedi`, `frepj`, `tara_pacific`) read local
   files only.
+
+  The requests are counted by outcome (answered, not found, another status, transport error).
+  Each source ends its metadata step with one line of those counts, a warning when a request
+  was not answered. A service that answers none of the first 100 requests of a source is named
+  at once, so that the build can be stopped then and not days later. The build ends with the
+  same lines and saves the counts beside the dataset, in
+  `<output_dir>.metadata_fetch_report.json`. The counts stop nothing and change no value.
+
+  That file reports on the dataset beside it, not on the last run. A source that a run rebuilds
+  has the counts of that run, and no entry when it asked no service. A source carried over from
+  a `base` keeps what the report beside that base says of it, so splicing one source into a
+  dataset (`base=local sources=[whoi]`) or re-syncing its taxonomy (`base=local sources=[]`)
+  leaves in the file the counts of every source the run does not rebuild. When the base brings
+  no report (`base=hub`, or a directory with no readable report beside it), what the services
+  answered for the rows carried over is not known: their sources are listed under
+  `carried_over_without_counts`, whether or not they ask a service, until a run rebuilds or
+  drops them. A dropped source leaves the file, and a file with nothing left to say is removed.
+  A report that cannot be read or written costs a warning, and the run goes on. The two deprecated
+  commands below keep the file up to date in the same way. With `output_dir='${data_dir}'` it lies
+  beside the data folder, as `data.metadata_fetch_report.json` at the root of the repository, which
+  git ignores.
 
 ### Pre-flight: would this run work?
 
@@ -758,7 +809,9 @@ api.create_tag("project-oceania/planktonzilla-17M", tag="v1.0", revision="main",
 <details>
 <summary>Deprecated: <code>pz_generate_planktonzilla</code> and <code>pz_update_planktonzilla</code></summary>
 
-Both still work and behave exactly as before, but are removed in the next minor release:
+Both still work and build the dataset exactly as before, but are removed in the next minor release.
+One thing is new: each brings the metadata fetch report beside its output up to date, as
+`pz_planktonzilla` does, so that the file never describes a dataset the command has replaced:
 
 ```bash
 uv run pz_generate_planktonzilla   # == uv run pz_planktonzilla
@@ -841,7 +894,10 @@ rows it rebuilds always take the current table. A run that only lands a pending 
 well, and pushing it (`push_to_hub=true`; the default is `false`) publishes it. With
 `sync_taxonomy=false`, the same run mixes the two tables instead: the rebuilt source takes the
 curated values while the carried rows keep the published ones, so one `proposed_label` can end
-up under two class names. Nothing in the build records or checks which table it used
+up under two class names. A build records which table it used: the plan prints the table's
+path and sha256, and the saved dataset keeps them in `DatasetInfo.description`
+(`dataset_info.json`), with the rows the table was applied to. Nothing checks it, and
+`push_to_hub` does not carry the line to the Hub
 ([KI-33](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md)).
 
 The same holds for FREPJ-Z, published on its own as `project-oceania/planktonzilla-frepj` and
@@ -877,8 +933,12 @@ uv run pz_sankey --samples-json samples.json --out flow.html --open
 # No image counts: ribbons are weighted by label mappings instead
 uv run pz_sankey --no-samples
 
-# Rescan the published dataset for fresh per-class counts and cache them
+# Rescan the published dataset for fresh per-class counts and cache them (no image is read)
 uv run pz_sankey --dataset-repo project-oceania/planktonzilla-17M --save-samples samples.json
+
+# The same for one commit of the dataset, which is then the version the page reports
+uv run pz_sankey --dataset-repo project-oceania/planktonzilla-17M \
+    --revision 7fd542ef9fc99e6e850bed06bbd8884f43192347 --save-samples samples.json
 
 # Name a different dataset on the page, with its version pinned instead of read from the Hub
 uv run pz_sankey --dataset-name org/plankton-9K --dataset-version v1.2
