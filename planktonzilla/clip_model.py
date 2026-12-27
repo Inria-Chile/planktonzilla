@@ -14,6 +14,10 @@ from transformers.modeling_outputs import ImageClassifierOutput
 
 from planktonzilla import open_clip_ext
 
+# How open_clip names a model that comes with its weights: a Hub repo, or a local folder in the
+# same layout. It ignores `pretrained` for these names.
+SCHEMA_PREFIXES = ("hf-hub:", "local-dir:")
+
 
 class ClipClassifier(nn.Module):
     """An `open_clip` visual encoder wrapped with a linear classification head.
@@ -46,16 +50,24 @@ class ClipClassifier(nn.Module):
         """Build the CLIP backbone and attach a `num_labels`-way linear head.
 
         Args:
-            name: open_clip model name (e.g. `"ViT-B-16"`).
+            name: open_clip model name (e.g. `"ViT-B-16"`), or a model that comes with
+                its weights: `"hf-hub:<org>/<repo>"`, `"local-dir:<folder>"`.
             pretrained: open_clip pretrained tag (e.g. `"openai"`); an `"openai"`
                 tag forces QuickGELU to match the original CLIP weights (see the
-                compat-shim comment below).
+                compat-shim comment below). Empty, beside an architecture name, it
+                asks for random weights (tests, smoke runs).
             repo_path: Keyword-only. When given, the model is created from this
-                local/remote repo path instead of the `(name, pretrained)` pair.
+                local/remote repo path (`"local-dir:..."`, `"hf-hub:..."`) instead of
+                the `(name, pretrained)` pair.
             num_features: Feature dimension feeding the linear head.
             num_labels: Number of output classes (linear head width).
             id2label: Optional label-id → name mapping, stored for downstream use.
             label2id: Optional name → label-id mapping, stored for downstream use.
+
+        Raises:
+            RuntimeError: If weights were asked for and could not be loaded, e.g. a
+                folder that holds a config alone, or a Hub repo whose weights file is
+                not in an offline cache. The message names the model.
         """
         super().__init__()
 
@@ -68,6 +80,13 @@ class ClipClassifier(nn.Module):
         extra_kwargs = {}
         if pretrained and "openai" in pretrained:
             extra_kwargs["force_quick_gelu"] = True
+
+        # When a Hub repo or a folder has a config and no weights file, open_clip only logs a
+        # warning and returns the architecture with random weights: the run would train from
+        # those under the name of a pretrained model. So wherever weights are asked for, they
+        # are required.
+        if repo_path or pretrained or name.startswith(SCHEMA_PREFIXES):
+            extra_kwargs["require_pretrained"] = True
 
         if repo_path:
             clip_model, _, _ = open_clip_ext.create_model_and_transforms(repo_path, **extra_kwargs)
