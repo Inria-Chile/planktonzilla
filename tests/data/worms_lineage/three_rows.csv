@@ -1,0 +1,4 @@
+Dataset,Raw_Labels,Kingdom,Phylum,Class,Order,Family,Genus,Species,proposed_label,plankton,living,root_class,qualifier,wikidata_ID,aphia_ID,NCBI_ID,BOLD_ID,ecotaxa_ID
+syke_ifcb_2022,Heterocapsa_triquetra,chromista,myzozoa,dinophyceae,peridiniales,heterocapsaceae,heterocapsa,triquetra,heterocapsa triquetra,True,True,living,full_body,Q110558775,110153.0,66468.0,317225.0,240
+zooscan,Metridinidae,animalia,arthropoda,copepoda,calanoida,metridinidae,pleuromamma,abdominalis,pleuromamma abdominalis,True,True,living,full_body,Q6554994,104637.0,503033.0,152211.0,369
+flowcamnet,detritus,,,,,,,,detritus,False,False,detritus,,,,,,207;666;717

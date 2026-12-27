@@ -1,0 +1,1282 @@
+{
+ "_about": "Answers of the WoRMS REST service (AphiaRecordsByAphiaIDs, AphiaClassificationByAphiaID, AphiaRecordsByMatchNames) on 2026-12-27, trimmed: records to the fields the tool reads, classification nodes to three fields, matches to the AphiaID and match type of each candidate. A candidate the tool does not retain has no classification here, as it never asks for one.",
+ "records": {
+  "1066": {
+   "AphiaID": 1066,
+   "scientificname": "Crustacea",
+   "rank": "Subphylum",
+   "status": "accepted",
+   "valid_AphiaID": 1066
+  },
+  "1082": {
+   "AphiaID": 1082,
+   "scientificname": "Cirripedia",
+   "rank": "Subclass",
+   "status": "accepted",
+   "valid_AphiaID": 1082
+  },
+  "1248": {
+   "AphiaID": 1248,
+   "scientificname": "Ctenophora",
+   "rank": "Phylum",
+   "status": "accepted",
+   "valid_AphiaID": 1248
+  },
+  "13703": {
+   "AphiaID": 13703,
+   "scientificname": "Thecosomata",
+   "rank": "Order",
+   "status": "unaccepted",
+   "valid_AphiaID": null
+  },
+  "104092": {
+   "AphiaID": 104092,
+   "scientificname": "Metridinidae",
+   "rank": "Family",
+   "status": "accepted",
+   "valid_AphiaID": 104092
+  },
+  "104637": {
+   "AphiaID": 104637,
+   "scientificname": "Pleuromamma abdominalis",
+   "rank": "Species",
+   "status": "alternative representation",
+   "valid_AphiaID": 596242
+  },
+  "106485": {
+   "AphiaID": 106485,
+   "scientificname": "Oithona",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 106485
+  },
+  "110153": {
+   "AphiaID": 110153,
+   "scientificname": "Heterocapsa triquetra",
+   "rank": "Species",
+   "status": "unaccepted",
+   "valid_AphiaID": 1346683
+  },
+  "135403": {
+   "AphiaID": 135403,
+   "scientificname": "Abylopsis tetragona",
+   "rank": "Species",
+   "status": "accepted",
+   "valid_AphiaID": 135403
+  },
+  "138007": {
+   "AphiaID": 138007,
+   "scientificname": "Fiona",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 138007
+  },
+  "148985": {
+   "AphiaID": 148985,
+   "scientificname": "Chaetoceros",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 148985
+  },
+  "163921": {
+   "AphiaID": 163921,
+   "scientificname": "Ctenophora",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 163921
+  },
+  "426754": {
+   "AphiaID": 426754,
+   "scientificname": "Paramecium bursaria",
+   "rank": "Species",
+   "status": "accepted",
+   "valid_AphiaID": 426754
+  },
+  "534090": {
+   "AphiaID": 534090,
+   "scientificname": "Oithona",
+   "rank": "Genus",
+   "status": "unaccepted",
+   "valid_AphiaID": 138007
+  },
+  "596242": {
+   "AphiaID": 596242,
+   "scientificname": "Pleuromamma abdominalis abdominalis",
+   "rank": "Subspecies",
+   "status": "accepted",
+   "valid_AphiaID": 596242
+  },
+  "820000": {
+   "AphiaID": 820000,
+   "scientificname": "Cornu aspersum",
+   "rank": "Species",
+   "status": "accepted",
+   "valid_AphiaID": 820000
+  },
+  "956054": {
+   "AphiaID": 956054,
+   "scientificname": "Ctenophora",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 956054
+  },
+  "956065": {
+   "AphiaID": 956065,
+   "scientificname": "Ctenophora",
+   "rank": "Genus",
+   "status": "accepted",
+   "valid_AphiaID": 956065
+  },
+  "1306482": {
+   "AphiaID": 1306482,
+   "scientificname": "Helix (Cornu) aspersa",
+   "rank": "Species",
+   "status": "superseded combination",
+   "valid_AphiaID": 820000
+  },
+  "1346683": {
+   "AphiaID": 1346683,
+   "scientificname": "Kryptoperidinium triquetrum",
+   "rank": "Species",
+   "status": "accepted",
+   "valid_AphiaID": 1346683
+  }
+ },
+ "classifications": {
+  "1066": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1065,
+     "rank": "Phylum",
+     "scientificname": "Arthropoda",
+     "child": {
+      "AphiaID": 1066,
+      "rank": "Subphylum",
+      "scientificname": "Crustacea",
+      "child": null
+     }
+    }
+   }
+  },
+  "1248": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1248,
+     "rank": "Phylum",
+     "scientificname": "Ctenophora",
+     "child": null
+    }
+   }
+  },
+  "13703": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 51,
+     "rank": "Phylum",
+     "scientificname": "Mollusca",
+     "child": {
+      "AphiaID": 101,
+      "rank": "Class",
+      "scientificname": "Gastropoda",
+      "child": {
+       "AphiaID": 14712,
+       "rank": "Subclass",
+       "scientificname": "Heterobranchia",
+       "child": {
+        "AphiaID": 1057247,
+        "rank": "Infraclass",
+        "scientificname": "Euthyneura",
+        "child": {
+         "AphiaID": 1057250,
+         "rank": "Subterclass",
+         "scientificname": "Tectipleura",
+         "child": {
+          "AphiaID": 13703,
+          "rank": "Order",
+          "scientificname": "Thecosomata",
+          "child": null
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "104092": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1065,
+     "rank": "Phylum",
+     "scientificname": "Arthropoda",
+     "child": {
+      "AphiaID": 1066,
+      "rank": "Subphylum",
+      "scientificname": "Crustacea",
+      "child": {
+       "AphiaID": 845959,
+       "rank": "Superclass",
+       "scientificname": "Multicrustacea",
+       "child": {
+        "AphiaID": 1080,
+        "rank": "Class",
+        "scientificname": "Copepoda",
+        "child": {
+         "AphiaID": 155876,
+         "rank": "Infraclass",
+         "scientificname": "Neocopepoda",
+         "child": {
+          "AphiaID": 155877,
+          "rank": "Superorder",
+          "scientificname": "Gymnoplea",
+          "child": {
+           "AphiaID": 1100,
+           "rank": "Order",
+           "scientificname": "Calanoida",
+           "child": {
+            "AphiaID": 104092,
+            "rank": "Family",
+            "scientificname": "Metridinidae",
+            "child": null
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "104637": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1065,
+     "rank": "Phylum",
+     "scientificname": "Arthropoda",
+     "child": {
+      "AphiaID": 1066,
+      "rank": "Subphylum",
+      "scientificname": "Crustacea",
+      "child": {
+       "AphiaID": 845959,
+       "rank": "Superclass",
+       "scientificname": "Multicrustacea",
+       "child": {
+        "AphiaID": 1080,
+        "rank": "Class",
+        "scientificname": "Copepoda",
+        "child": {
+         "AphiaID": 155876,
+         "rank": "Infraclass",
+         "scientificname": "Neocopepoda",
+         "child": {
+          "AphiaID": 155877,
+          "rank": "Superorder",
+          "scientificname": "Gymnoplea",
+          "child": {
+           "AphiaID": 1100,
+           "rank": "Order",
+           "scientificname": "Calanoida",
+           "child": {
+            "AphiaID": 104092,
+            "rank": "Family",
+            "scientificname": "Metridinidae",
+            "child": {
+             "AphiaID": 104191,
+             "rank": "Genus",
+             "scientificname": "Pleuromamma",
+             "child": {
+              "AphiaID": 104637,
+              "rank": "Species",
+              "scientificname": "Pleuromamma abdominalis",
+              "child": null
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "106485": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1065,
+     "rank": "Phylum",
+     "scientificname": "Arthropoda",
+     "child": {
+      "AphiaID": 1066,
+      "rank": "Subphylum",
+      "scientificname": "Crustacea",
+      "child": {
+       "AphiaID": 845959,
+       "rank": "Superclass",
+       "scientificname": "Multicrustacea",
+       "child": {
+        "AphiaID": 1080,
+        "rank": "Class",
+        "scientificname": "Copepoda",
+        "child": {
+         "AphiaID": 155876,
+         "rank": "Infraclass",
+         "scientificname": "Neocopepoda",
+         "child": {
+          "AphiaID": 155879,
+          "rank": "Superorder",
+          "scientificname": "Podoplea",
+          "child": {
+           "AphiaID": 1101,
+           "rank": "Order",
+           "scientificname": "Cyclopoida",
+           "child": {
+            "AphiaID": 1381346,
+            "rank": "Suborder",
+            "scientificname": "Oithonida",
+            "child": {
+             "AphiaID": 106422,
+             "rank": "Family",
+             "scientificname": "Oithonidae",
+             "child": {
+              "AphiaID": 106485,
+              "rank": "Genus",
+              "scientificname": "Oithona",
+              "child": null
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "110153": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 582419,
+     "rank": "Subkingdom",
+     "scientificname": "Harosa",
+     "child": {
+      "AphiaID": 536209,
+      "rank": "Infrakingdom",
+      "scientificname": "Alveolata",
+      "child": {
+       "AphiaID": 450030,
+       "rank": "Phylum",
+       "scientificname": "Myzozoa",
+       "child": {
+        "AphiaID": 562620,
+        "rank": "Subphylum",
+        "scientificname": "Dinozoa",
+        "child": {
+         "AphiaID": 146203,
+         "rank": "Infraphylum",
+         "scientificname": "Dinoflagellata",
+         "child": {
+          "AphiaID": 19542,
+          "rank": "Class",
+          "scientificname": "Dinophyceae",
+          "child": {
+           "AphiaID": 493845,
+           "rank": "Subclass",
+           "scientificname": "Peridiniphycidae",
+           "child": {
+            "AphiaID": 109394,
+            "rank": "Order",
+            "scientificname": "Peridiniales",
+            "child": {
+             "AphiaID": 231800,
+             "rank": "Family",
+             "scientificname": "Heterocapsaceae",
+             "child": {
+              "AphiaID": 109540,
+              "rank": "Genus",
+              "scientificname": "Heterocapsa",
+              "child": {
+               "AphiaID": 110153,
+               "rank": "Species",
+               "scientificname": "Heterocapsa triquetra",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "135403": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1267,
+     "rank": "Phylum",
+     "scientificname": "Cnidaria",
+     "child": {
+      "AphiaID": 1740301,
+      "rank": "Subphylum",
+      "scientificname": "Medusozoa",
+      "child": {
+       "AphiaID": 1337,
+       "rank": "Class",
+       "scientificname": "Hydrozoa",
+       "child": {
+        "AphiaID": 19494,
+        "rank": "Subclass",
+        "scientificname": "Hydroidolina",
+        "child": {
+         "AphiaID": 1371,
+         "rank": "Order",
+         "scientificname": "Siphonophorae",
+         "child": {
+          "AphiaID": 135333,
+          "rank": "Suborder",
+          "scientificname": "Calycophorae",
+          "child": {
+           "AphiaID": 135336,
+           "rank": "Family",
+           "scientificname": "Abylidae",
+           "child": {
+            "AphiaID": 709061,
+            "rank": "Subfamily",
+            "scientificname": "Abylopsinae",
+            "child": {
+             "AphiaID": 135352,
+             "rank": "Genus",
+             "scientificname": "Abylopsis",
+             "child": {
+              "AphiaID": 135403,
+              "rank": "Species",
+              "scientificname": "Abylopsis tetragona",
+              "child": null
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "138007": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 51,
+     "rank": "Phylum",
+     "scientificname": "Mollusca",
+     "child": {
+      "AphiaID": 101,
+      "rank": "Class",
+      "scientificname": "Gastropoda",
+      "child": {
+       "AphiaID": 14712,
+       "rank": "Subclass",
+       "scientificname": "Heterobranchia",
+       "child": {
+        "AphiaID": 1057247,
+        "rank": "Infraclass",
+        "scientificname": "Euthyneura",
+        "child": {
+         "AphiaID": 1057249,
+         "rank": "Subterclass",
+         "scientificname": "Ringipleura",
+         "child": {
+          "AphiaID": 411966,
+          "rank": "Superorder",
+          "scientificname": "Nudipleura",
+          "child": {
+           "AphiaID": 1762,
+           "rank": "Order",
+           "scientificname": "Nudibranchia",
+           "child": {
+            "AphiaID": 827889,
+            "rank": "Suborder",
+            "scientificname": "Cladobranchia",
+            "child": {
+             "AphiaID": 412646,
+             "rank": "Superfamily",
+             "scientificname": "Fionoidea",
+             "child": {
+              "AphiaID": 23039,
+              "rank": "Family",
+              "scientificname": "Fionidae",
+              "child": {
+               "AphiaID": 138007,
+               "rank": "Genus",
+               "scientificname": "Fiona",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "148985": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 370437,
+     "rank": "Phylum",
+     "scientificname": "Heterokontophyta",
+     "child": {
+      "AphiaID": 493822,
+      "rank": "Subphylum",
+      "scientificname": "Bacillariophytina",
+      "child": {
+       "AphiaID": 148899,
+       "rank": "Class",
+       "scientificname": "Bacillariophyceae",
+       "child": {
+        "AphiaID": 148971,
+        "rank": "Subclass",
+        "scientificname": "Coscinodiscophycidae",
+        "child": {
+         "AphiaID": 591197,
+         "rank": "Superorder",
+         "scientificname": "Chaetocerotanae",
+         "child": {
+          "AphiaID": 593505,
+          "rank": "Order",
+          "scientificname": "Chaetocerotanae incertae sedis",
+          "child": {
+           "AphiaID": 148984,
+           "rank": "Family",
+           "scientificname": "Chaetocerotaceae",
+           "child": {
+            "AphiaID": 148985,
+            "rank": "Genus",
+            "scientificname": "Chaetoceros",
+            "child": null
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "163921": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 370437,
+     "rank": "Phylum",
+     "scientificname": "Heterokontophyta",
+     "child": {
+      "AphiaID": 493822,
+      "rank": "Subphylum",
+      "scientificname": "Bacillariophytina",
+      "child": {
+       "AphiaID": 148899,
+       "rank": "Class",
+       "scientificname": "Bacillariophyceae",
+       "child": {
+        "AphiaID": 148978,
+        "rank": "Subclass",
+        "scientificname": "Fragilariophycidae",
+        "child": {
+         "AphiaID": 591199,
+         "rank": "Superorder",
+         "scientificname": "Fragilariophycanae",
+         "child": {
+          "AphiaID": 148951,
+          "rank": "Order",
+          "scientificname": "Fragilariales",
+          "child": {
+           "AphiaID": 148952,
+           "rank": "Family",
+           "scientificname": "Fragilariaceae",
+           "child": {
+            "AphiaID": 163921,
+            "rank": "Genus",
+            "scientificname": "Ctenophora",
+            "child": null
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "426754": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 582419,
+     "rank": "Subkingdom",
+     "scientificname": "Harosa",
+     "child": {
+      "AphiaID": 536209,
+      "rank": "Infrakingdom",
+      "scientificname": "Alveolata",
+      "child": {
+       "AphiaID": 11,
+       "rank": "Phylum",
+       "scientificname": "Ciliophora",
+       "child": {
+        "AphiaID": 425401,
+        "rank": "Subphylum",
+        "scientificname": "Intramacronucleata",
+        "child": {
+         "AphiaID": 582434,
+         "rank": "Infraphylum",
+         "scientificname": "Ventrata",
+         "child": {
+          "AphiaID": 162991,
+          "rank": "Class",
+          "scientificname": "Oligohymenophorea",
+          "child": {
+           "AphiaID": 425443,
+           "rank": "Subclass",
+           "scientificname": "Peniculia",
+           "child": {
+            "AphiaID": 414714,
+            "rank": "Order",
+            "scientificname": "Peniculida",
+            "child": {
+             "AphiaID": 414856,
+             "rank": "Family",
+             "scientificname": "Parameciidae",
+             "child": {
+              "AphiaID": 415756,
+              "rank": "Genus",
+              "scientificname": "Paramecium",
+              "child": {
+               "AphiaID": 426754,
+               "rank": "Species",
+               "scientificname": "Paramecium bursaria",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "534090": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 51,
+     "rank": "Phylum",
+     "scientificname": "Mollusca",
+     "child": {
+      "AphiaID": 101,
+      "rank": "Class",
+      "scientificname": "Gastropoda",
+      "child": {
+       "AphiaID": 14712,
+       "rank": "Subclass",
+       "scientificname": "Heterobranchia",
+       "child": {
+        "AphiaID": 1057247,
+        "rank": "Infraclass",
+        "scientificname": "Euthyneura",
+        "child": {
+         "AphiaID": 1057249,
+         "rank": "Subterclass",
+         "scientificname": "Ringipleura",
+         "child": {
+          "AphiaID": 411966,
+          "rank": "Superorder",
+          "scientificname": "Nudipleura",
+          "child": {
+           "AphiaID": 1762,
+           "rank": "Order",
+           "scientificname": "Nudibranchia",
+           "child": {
+            "AphiaID": 827889,
+            "rank": "Suborder",
+            "scientificname": "Cladobranchia",
+            "child": {
+             "AphiaID": 412646,
+             "rank": "Superfamily",
+             "scientificname": "Fionoidea",
+             "child": {
+              "AphiaID": 23039,
+              "rank": "Family",
+              "scientificname": "Fionidae",
+              "child": {
+               "AphiaID": 534090,
+               "rank": "Genus",
+               "scientificname": "Oithona",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "596242": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 1065,
+     "rank": "Phylum",
+     "scientificname": "Arthropoda",
+     "child": {
+      "AphiaID": 1066,
+      "rank": "Subphylum",
+      "scientificname": "Crustacea",
+      "child": {
+       "AphiaID": 845959,
+       "rank": "Superclass",
+       "scientificname": "Multicrustacea",
+       "child": {
+        "AphiaID": 1080,
+        "rank": "Class",
+        "scientificname": "Copepoda",
+        "child": {
+         "AphiaID": 155876,
+         "rank": "Infraclass",
+         "scientificname": "Neocopepoda",
+         "child": {
+          "AphiaID": 155877,
+          "rank": "Superorder",
+          "scientificname": "Gymnoplea",
+          "child": {
+           "AphiaID": 1100,
+           "rank": "Order",
+           "scientificname": "Calanoida",
+           "child": {
+            "AphiaID": 104092,
+            "rank": "Family",
+            "scientificname": "Metridinidae",
+            "child": {
+             "AphiaID": 104191,
+             "rank": "Genus",
+             "scientificname": "Pleuromamma",
+             "child": {
+              "AphiaID": 104637,
+              "rank": "Species",
+              "scientificname": "Pleuromamma abdominalis",
+              "child": {
+               "AphiaID": 596242,
+               "rank": "Subspecies",
+               "scientificname": "Pleuromamma abdominalis abdominalis",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "820000": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 51,
+     "rank": "Phylum",
+     "scientificname": "Mollusca",
+     "child": {
+      "AphiaID": 101,
+      "rank": "Class",
+      "scientificname": "Gastropoda",
+      "child": {
+       "AphiaID": 14712,
+       "rank": "Subclass",
+       "scientificname": "Heterobranchia",
+       "child": {
+        "AphiaID": 1057247,
+        "rank": "Infraclass",
+        "scientificname": "Euthyneura",
+        "child": {
+         "AphiaID": 1057250,
+         "rank": "Subterclass",
+         "scientificname": "Tectipleura",
+         "child": {
+          "AphiaID": 412657,
+          "rank": "Superorder",
+          "scientificname": "Eupulmonata",
+          "child": {
+           "AphiaID": 447,
+           "rank": "Order",
+           "scientificname": "Stylommatophora",
+           "child": {
+            "AphiaID": 994701,
+            "rank": "Suborder",
+            "scientificname": "Helicina",
+            "child": {
+             "AphiaID": 1057261,
+             "rank": "Infraorder",
+             "scientificname": "Helicoidei",
+             "child": {
+              "AphiaID": 153966,
+              "rank": "Superfamily",
+              "scientificname": "Helicoidea",
+              "child": {
+               "AphiaID": 153968,
+               "rank": "Family",
+               "scientificname": "Helicidae",
+               "child": {
+                "AphiaID": 934235,
+                "rank": "Subfamily",
+                "scientificname": "Helicinae",
+                "child": {
+                 "AphiaID": 994952,
+                 "rank": "Tribe",
+                 "scientificname": "Thebini",
+                 "child": {
+                  "AphiaID": 819999,
+                  "rank": "Genus",
+                  "scientificname": "Cornu",
+                  "child": {
+                   "AphiaID": 820000,
+                   "rank": "Species",
+                   "scientificname": "Cornu aspersum",
+                   "child": null
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "956054": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 370437,
+     "rank": "Phylum",
+     "scientificname": "Heterokontophyta",
+     "child": {
+      "AphiaID": 493822,
+      "rank": "Subphylum",
+      "scientificname": "Bacillariophytina",
+      "child": {
+       "AphiaID": 148899,
+       "rank": "Class",
+       "scientificname": "Bacillariophyceae",
+       "child": {
+        "AphiaID": 148978,
+        "rank": "Subclass",
+        "scientificname": "Fragilariophycidae",
+        "child": {
+         "AphiaID": 591199,
+         "rank": "Superorder",
+         "scientificname": "Fragilariophycanae",
+         "child": {
+          "AphiaID": 148951,
+          "rank": "Order",
+          "scientificname": "Fragilariales",
+          "child": {
+           "AphiaID": 148952,
+           "rank": "Family",
+           "scientificname": "Fragilariaceae",
+           "child": {
+            "AphiaID": 956054,
+            "rank": "Genus",
+            "scientificname": "Ctenophora",
+            "child": null
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "956065": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 370437,
+     "rank": "Phylum",
+     "scientificname": "Heterokontophyta",
+     "child": {
+      "AphiaID": 493822,
+      "rank": "Subphylum",
+      "scientificname": "Bacillariophytina",
+      "child": {
+       "AphiaID": 148899,
+       "rank": "Class",
+       "scientificname": "Bacillariophyceae",
+       "child": {
+        "AphiaID": 595704,
+        "rank": "Subclass",
+        "scientificname": "Bacillariophyceae incertae sedis",
+        "child": {
+         "AphiaID": 956065,
+         "rank": "Genus",
+         "scientificname": "Ctenophora",
+         "child": null
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "1306482": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 2,
+    "rank": "Kingdom",
+    "scientificname": "Animalia",
+    "child": {
+     "AphiaID": 51,
+     "rank": "Phylum",
+     "scientificname": "Mollusca",
+     "child": {
+      "AphiaID": 101,
+      "rank": "Class",
+      "scientificname": "Gastropoda",
+      "child": {
+       "AphiaID": 14712,
+       "rank": "Subclass",
+       "scientificname": "Heterobranchia",
+       "child": {
+        "AphiaID": 1057247,
+        "rank": "Infraclass",
+        "scientificname": "Euthyneura",
+        "child": {
+         "AphiaID": 1057250,
+         "rank": "Subterclass",
+         "scientificname": "Tectipleura",
+         "child": {
+          "AphiaID": 412657,
+          "rank": "Superorder",
+          "scientificname": "Eupulmonata",
+          "child": {
+           "AphiaID": 447,
+           "rank": "Order",
+           "scientificname": "Stylommatophora",
+           "child": {
+            "AphiaID": 994701,
+            "rank": "Suborder",
+            "scientificname": "Helicina",
+            "child": {
+             "AphiaID": 1057261,
+             "rank": "Infraorder",
+             "scientificname": "Helicoidei",
+             "child": {
+              "AphiaID": 153966,
+              "rank": "Superfamily",
+              "scientificname": "Helicoidea",
+              "child": {
+               "AphiaID": 153968,
+               "rank": "Family",
+               "scientificname": "Helicidae",
+               "child": {
+                "AphiaID": 934235,
+                "rank": "Subfamily",
+                "scientificname": "Helicinae",
+                "child": {
+                 "AphiaID": 994950,
+                 "rank": "Tribe",
+                 "scientificname": "Helicini",
+                 "child": {
+                  "AphiaID": 153970,
+                  "rank": "Genus",
+                  "scientificname": "Helix",
+                  "child": {
+                   "AphiaID": 1306480,
+                   "rank": "Subgenus",
+                   "scientificname": "Helix (Cornu)",
+                   "child": {
+                    "AphiaID": 1306482,
+                    "rank": "Species",
+                    "scientificname": "Helix (Cornu) aspersa",
+                    "child": null
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "1346683": {
+   "AphiaID": 1,
+   "rank": "Superdomain",
+   "scientificname": "Biota",
+   "child": {
+    "AphiaID": 7,
+    "rank": "Kingdom",
+    "scientificname": "Chromista",
+    "child": {
+     "AphiaID": 582419,
+     "rank": "Subkingdom",
+     "scientificname": "Harosa",
+     "child": {
+      "AphiaID": 536209,
+      "rank": "Infrakingdom",
+      "scientificname": "Alveolata",
+      "child": {
+       "AphiaID": 450030,
+       "rank": "Phylum",
+       "scientificname": "Myzozoa",
+       "child": {
+        "AphiaID": 562620,
+        "rank": "Subphylum",
+        "scientificname": "Dinozoa",
+        "child": {
+         "AphiaID": 146203,
+         "rank": "Infraphylum",
+         "scientificname": "Dinoflagellata",
+         "child": {
+          "AphiaID": 19542,
+          "rank": "Class",
+          "scientificname": "Dinophyceae",
+          "child": {
+           "AphiaID": 493845,
+           "rank": "Subclass",
+           "scientificname": "Peridiniphycidae",
+           "child": {
+            "AphiaID": 109394,
+            "rank": "Order",
+            "scientificname": "Peridiniales",
+            "child": {
+             "AphiaID": 109433,
+             "rank": "Family",
+             "scientificname": "Peridiniaceae",
+             "child": {
+              "AphiaID": 109541,
+              "rank": "Genus",
+              "scientificname": "Kryptoperidinium",
+              "child": {
+               "AphiaID": 1346683,
+               "rank": "Species",
+               "scientificname": "Kryptoperidinium triquetrum",
+               "child": null
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "matches": {
+  "Heterocapsa_triquetra": [
+   [
+    110153,
+    "exact"
+   ]
+  ],
+  "Metridinidae": [
+   [
+    104092,
+    "exact"
+   ]
+  ],
+  "Thecosomata": [
+   [
+    13703,
+    "exact"
+   ]
+  ],
+  "Ctenophora": [
+   [
+    1248,
+    "exact"
+   ],
+   [
+    956054,
+    "exact"
+   ],
+   [
+    956065,
+    "exact"
+   ],
+   [
+    163921,
+    "exact"
+   ]
+  ],
+  "Oithona": [
+   [
+    106485,
+    "exact"
+   ],
+   [
+    534090,
+    "exact"
+   ]
+  ],
+  "Ciripedia": [
+   [
+    1082,
+    "phonetic"
+   ]
+  ],
+  "detritus": [],
+  "PARAMECIUM BURSARIA": [
+   [
+    426754,
+    "exact"
+   ]
+  ]
+ }
+}
