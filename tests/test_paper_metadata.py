@@ -889,6 +889,32 @@ def test_a_hidden_file_beside_the_shards_of_a_local_source_is_no_shard(published
     assert metadata.scan_metadata(copied).collect().equals(metadata.scan_metadata(copy).collect())
 
 
+def test_what_a_hidden_directory_of_a_local_source_holds_is_no_shard(published, copy, tmp_path):
+    """rsync keeps in «.~tmp~» the files that are not in their place yet. The source may lie under a hidden directory."""
+    source = Path(shutil.copytree(published.root, tmp_path / ".downloads" / "source"))
+    shard = next(source.rglob("train-00001-of-00003.parquet"))
+    held = shard.parent / ".~tmp~" / shard.name
+    held.parent.mkdir()
+
+    shutil.copy(shard, held)  # a second copy: no second shard
+    copied = metadata.fetch_metadata(tmp_path / "copied", str(source))
+    assert metadata.scan_metadata(copied).collect().equals(metadata.scan_metadata(copy).collect())
+
+    shard.unlink()  # the only one: the shard is not there, where it would have been taken for the first of the three
+    with pytest.raises(FileNotFoundError, match=r"train-00001-of-00003\.parquet"):
+        metadata.fetch_metadata(tmp_path / "again", str(source))
+
+
+def test_a_source_spread_over_several_directories_is_numbered_by_the_names_of_its_shards(published, copy, tmp_path):
+    """By their paths the third shard would come first, and every row, and with it the splits, would be another one."""
+    source = Path(shutil.copytree(published.root, tmp_path / "source"))
+    shard = next(source.rglob("train-00002-of-00003.parquet"))
+    (source / "another").mkdir()
+    shard.rename(source / "another" / shard.name)
+    copied = metadata.fetch_metadata(tmp_path / "copied", str(source))
+    assert metadata.scan_metadata(copied).collect().equals(metadata.scan_metadata(copy).collect())
+
+
 def test_scan_numbers_the_rows_as_the_dataset_does(published, copy):
     """``row_idx`` is the position over the shards in the order of their names."""
     frame = metadata.scan_metadata(copy).collect()

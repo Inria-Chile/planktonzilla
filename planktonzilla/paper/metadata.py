@@ -107,16 +107,22 @@ def default_metadata_dir(source: str = DATASET_REPO_ID, revision: str | None = D
 
 
 def _list_shards(source: str, revision: str | None):
-    """Return ``(filesystem, [paths])`` of the parquet shards of ``source``, sorted by path.
+    """Return ``(filesystem, [paths])`` of the parquet shards of ``source``, in the order of their names.
 
     ``source`` is a local directory when one exists under that name, a Hub dataset repo id
-    otherwise. Sorting by path is the order ``datasets.load_dataset`` reads the shards in.
+    otherwise. The order is the one ``datasets.load_dataset`` reads the published shards in. It
+    is taken from the names alone, so that a download spread over several directories is
+    numbered as the dataset is.
     """
     if os.path.isdir(source):
         import fsspec
 
         filesystem = fsspec.filesystem("file")
-        paths = sorted(str(path) for path in Path(source).rglob("*.parquet") if not is_hidden(path))
+        # A directory whose name starts with a dot holds no shard either, as `datasets` has it: a tool
+        # that synchronises the download keeps there what is not in its place yet.
+        top = Path(source)
+        found = (path for path in top.rglob("*.parquet") if not any(map(is_hidden, path.relative_to(top).parts)))
+        paths = [str(path) for path in found]
     elif os.path.isabs(source):
         # No repo id starts with a separator: this names a directory, and asking the Hub for it
         # would only turn "not there" into a network error.
@@ -128,14 +134,14 @@ def _list_shards(source: str, revision: str | None):
         # it is never taken as an argument here, so it cannot end up in a log line.
         filesystem = HfFileSystem()
         root = f"datasets/{source}@{revision}" if revision else f"datasets/{source}"
-        paths = sorted(filesystem.glob(f"{root}/**/*.parquet"))
+        paths = filesystem.glob(f"{root}/**/*.parquet")
     if not paths:
         raise FileNotFoundError(
             f"No parquet shard found in «{source}»"
             + (f" at revision {revision}" if revision and not os.path.isdir(source) else "")
             + ". Give a Hub dataset repo id or a directory that holds the dataset's parquet files."
         )
-    return filesystem, paths
+    return filesystem, sorted(paths, key=os.path.basename)
 
 
 # The name `datasets` gives the shards of a split: its position among them and how many there are.
