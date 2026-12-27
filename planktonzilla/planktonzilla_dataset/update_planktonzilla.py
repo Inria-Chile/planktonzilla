@@ -270,6 +270,12 @@ def main(cfg: DictConfig) -> None:
 
     logger.info(f"Saving dataset to disk ({output_dir})...")
     dataset_final.save_to_disk(output_dir)
+    # As `pz_planktonzilla base=hub sources=[]` does: every row comes from the Hub, which holds no count of what the
+    # metadata services answered when it was built, and a report an earlier build left beside this directory was
+    # about another dataset. Imported here because that module imports this one.
+    from planktonzilla.planktonzilla_dataset.make_planktonzilla import report_metadata_fetches, source_names
+
+    report_metadata_fetches({}, Path(output_dir), carried=source_names(dataset_final))
 
     if cfg.get("push_to_hub", False):
         # revision is only forwarded when set, so the default call stays byte-identical.

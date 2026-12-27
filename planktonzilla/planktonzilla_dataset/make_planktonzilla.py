@@ -62,6 +62,7 @@ Prerequisites:
 
 import concurrent.futures
 import csv
+import hashlib
 import json
 import os
 import re
@@ -240,6 +241,18 @@ def source_row_indices(ds: Dataset) -> dict:
     return indices
 
 
+def source_names(ds: Dataset) -> list:
+    """Return the sources ``ds`` holds, in the order of their first row.
+
+    Reads the ``dataset`` column only, through Arrow, as :func:`source_row_indices` does. A
+    dataset without that column names no source.
+    """
+    if "dataset" not in ds.column_names:
+        return []
+    column = ds.select_columns("dataset").with_format("arrow")[:]["dataset"]
+    return [name for name in pc.unique(column).to_pylist() if name is not None]
+
+
 def ensure_license_columns(ds: Dataset, *, where: str) -> Dataset:
     """Derive the ``license`` / ``license_url`` columns when a base predates them.
 
@@ -409,6 +422,69 @@ def apply_version(ds: Dataset, version: str, embeddable: bool) -> Dataset:
     return ds
 
 
+def resolve_taxonomy_csv(cfg) -> str:
+    """Return the taxonomy table the run applies: ``taxonomy_csv_path``, or the bundled table when that is null."""
+    return cfg.taxonomy_csv_path if cfg.get("taxonomy_csv_path") is not None else str(constants.DEFAULT_TAXONOMY_CSV_FILENAME)
+
+
+def taxonomy_table_sha256(csv_path) -> str:
+    """Return the sha256 of the taxonomy table at ``csv_path``, which is what identifies a table.
+
+    Its name does not: the table the published dataset was built with and the curated one
+    that followed it are both "the taxonomy CSV", and on 2026-12-27 they gave 364 of the 1,482
+    published classes a different taxonomy.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    return hashlib.sha256(Path(csv_path).read_bytes()).hexdigest()
+
+
+# How a line of ``DatasetInfo.description`` that names a taxonomy table starts.
+TAXONOMY_STAMP = "Taxonomy table: "
+
+
+def stamp_taxonomy_table(ds: Dataset, table: str, *, rebuilt, carried: bool, sync_unmatched: str | None) -> Dataset:
+    """Record in the dataset's ``DatasetInfo`` which taxonomy table this build applied, and to which rows.
+
+    One line of the description, next to the version: the table and the rows it was applied
+    to. The rows themselves are untouched; ``save_to_disk`` writes the line to
+    ``dataset_info.json``. A build that applied the table to every row replaces the lines of
+    earlier builds. One that rebuilt some sources and left the carried rows as they were adds
+    its line to theirs, which still describe those rows; one that read no table changes nothing.
+
+    Args:
+        ds: The assembled dataset.
+        table: The table of the run: its file name and its sha256.
+        rebuilt: Names of the sources this run rebuilt.
+        carried: Whether the run carried rows over from a base.
+        sync_unmatched: The ``sync_unmatched`` policy when the carried rows were re-synced
+            from the table, ``None`` when they were not.
+
+    Returns:
+        ``ds``, its description updated.
+    """
+    fresh = f"the rebuilt sources ({', '.join(rebuilt)})" if rebuilt else ""
+    if not carried:
+        scope = "every row"
+    elif sync_unmatched is not None:
+        resynced = f"the rows carried over from the base, re-synced with sync_unmatched={sync_unmatched}"
+        scope = f"{fresh} and {resynced}" if fresh else resynced
+    elif fresh:
+        scope = f"{fresh} only: the rows carried over from the base keep the taxonomy they had"
+    else:
+        return ds
+
+    stamp = f"{TAXONOMY_STAMP}{table}, applied to {scope}."
+    lines = (ds.info.description or "").splitlines()
+    keeps_earlier = carried and sync_unmatched is None
+    stamps = [line for line in lines if line.startswith(TAXONOMY_STAMP)] if keeps_earlier else []
+    other = "\n".join(line for line in lines if not line.startswith(TAXONOMY_STAMP)).strip()
+    ds.info.description = "\n\n".join(part for part in (other, "\n".join(dict.fromkeys([*stamps, stamp]))) if part)
+    logger.info(f"Recorded in the dataset info: {stamp}")
+    return ds
+
+
 def tag_hub_release(repo_id: str, version: str, *, token, message=None, overwrite=False, revision=None) -> None:
     """Create (or move) a git tag on the Hub dataset repo for this version.
 
@@ -515,6 +591,13 @@ def log_plan(*, selected, registry, base_location, output_dir, cfg, dropped) -> 
     if cfg.get("raw_files_from"):
         logger.info(f"Raw files from: {cfg.get('raw_files_from')} (for every source of this run)")
     logger.info(f"Dropping      : {', '.join(sorted(dropped)) if dropped else '(nothing)'}")
+    taxonomy_csv = resolve_taxonomy_csv(cfg)
+    try:
+        table = f"sha256 {taxonomy_table_sha256(taxonomy_csv)}"
+    except OSError:
+        # Said and not raised: a table that is missing is the pre-flight's to report, with the rest.
+        table = "cannot be read"
+    logger.info(f"Taxonomy table: {taxonomy_csv} ({table})")
     logger.info(f"Taxonomy sync : {'carried-over rows, unmatched=' + cfg.sync_unmatched if cfg.sync_taxonomy else 'off'}")
     logger.info(f"Corrupt scan  : {cfg.clean}")
     logger.info(f"Version       : {cfg.get('version') or '(unversioned)'}")
@@ -1216,6 +1299,147 @@ def log_preflight(checks) -> None:
     logger.info("=" * 78)
 
 
+# The key under which a metadata fetch report names the sources that a run carried over from a base without counts.
+CARRIED_WITHOUT_COUNTS = "carried_over_without_counts"
+
+
+def fetch_report_path(dataset_dir: Path) -> Path:
+    """Return where the metadata fetch report of the dataset saved at ``dataset_dir`` is kept.
+
+    Beside that directory and not inside, where the next run's swap of it would take the report away.
+    """
+    return dataset_dir.with_name(f"{dataset_dir.name}.metadata_fetch_report.json")
+
+
+def read_fetch_report(dataset_dir: Path) -> tuple[dict, list] | None:
+    """Read the metadata fetch report kept beside the dataset at ``dataset_dir``.
+
+    A report that cannot be read costs a warning and nothing else: a run reads the report of
+    its base once its own dataset is saved, and what follows that, the push, must not be lost
+    to this file.
+
+    Returns:
+        ``(counts, without_counts)``: the entry of each source that has one, and the names of
+        the sources the report lists as carried over without counts. ``None`` when there is no
+        report beside ``dataset_dir``, or none that can be read.
+    """
+    try:
+        # Resolved first: a base given as `.` has no name to put the suffix after, and the report of a base named
+        # through a link lies beside the directory the link leads to (a run never saves its output as a link).
+        saved = json.loads(fetch_report_path(Path(os.path.realpath(dataset_dir))).read_text(encoding="utf-8"))
+        counts = saved.get("sources") if isinstance(saved, dict) else None
+        if not isinstance(counts, dict) or not all(isinstance(entry, dict) for entry in counts.values()):
+            raise ValueError("it does not hold the counts of each source under 'sources'")
+        without_counts = saved.get(CARRIED_WITHOUT_COUNTS, [])
+        if not isinstance(without_counts, list) or not all(isinstance(name, str) for name in without_counts):
+            raise ValueError(f"its {CARRIED_WITHOUT_COUNTS!r} is not a list of source names")
+    except FileNotFoundError:
+        return None
+    # RecursionError is what the JSON parser answers to a file nested too deep.
+    except (OSError, ValueError, RecursionError) as e:
+        logger.warning(
+            f"The metadata fetch report beside {dataset_dir} cannot be read ({type(e).__name__}: {e}). "
+            "The run goes on as it does for a base that has none."
+        )
+        return None
+    return counts, without_counts
+
+
+def report_metadata_fetches(
+    reports: dict, output_dir: Path, *, carried: list | tuple = (), carried_from: Path | None = None
+) -> Path | None:
+    """Log what the metadata services answered to each rebuilt source, and save the counts beside the output.
+
+    The file reports on the dataset beside it and not on one run, so it follows the rows:
+
+    * a source this run rebuilt has the counts of this run, and no entry when it asked no
+      service anything, which is the case of most sources;
+    * a source carried over from the base keeps what the report of that base says of it: its
+      counts, or no entry;
+    * a source carried over from a base that has no counts to give is named under
+      ``CARRIED_WITHOUT_COUNTS``. That is every carried source when the base brings no
+      report (it was read from the Hub, or no readable report lies beside it), and otherwise
+      the carried sources its report names there itself. Nothing is known of what the
+      services answered when those rows were built, and an absent entry would say that they
+      were asked nothing.
+
+    When that leaves nothing to say, no file is written, and the one an earlier run left there
+    is removed: the dataset it reported on has just been replaced.
+
+    Nothing here stops the run, whose dataset is saved and whose push may follow: a report
+    that cannot be read, or cannot be brought up to date, costs a warning.
+
+    Args:
+        reports: ``{source name: FetchReport}`` for the sources this run rebuilt.
+        output_dir: Where the dataset was saved. The report goes next to it
+            (:func:`fetch_report_path`).
+        carried: The sources whose rows this run carried over from its base.
+        carried_from: The directory of that base, beside which its own report is looked for.
+            ``None`` for a base that brings none: it was read from the Hub.
+
+    Returns:
+        The path of the saved report, or ``None`` when none was saved.
+    """
+    path = fetch_report_path(output_dir)
+    asked = {name: report for name, report in reports.items() if report.requests}
+    # As text, whatever the `dataset` column of the base holds: the names go into a log line and
+    # into a JSON file, where the next run looks them up as text.
+    carried = [str(name) for name in carried]
+
+    # Read before `path` is written: with base=local the report of the base is that very file.
+    kept, without_counts = {}, []
+    if carried:
+        earlier = read_fetch_report(carried_from) if carried_from is not None else None
+        if earlier is None:
+            without_counts = carried
+        else:
+            counts_of_the_base, named_by_the_base = earlier
+            kept = {name: counts_of_the_base[name] for name in carried if name in counts_of_the_base}
+            without_counts = [name for name in carried if name in named_by_the_base and name not in kept]
+
+    if asked:
+        logger.info("Metadata fetch report, one count per request to EcoTaxa or WHOI:")
+        for name, report in asked.items():
+            report.log(name)
+
+    content = {"sources": kept | {name: report.as_dict() for name, report in asked.items()}}
+    if without_counts:
+        content[CARRIED_WITHOUT_COUNTS] = without_counts
+    try:
+        if not content["sources"] and not without_counts:
+            if path.exists():
+                path.unlink()
+                logger.info(
+                    f"Removed {path}: it reported on a dataset saved there earlier, and there is nothing to report on the "
+                    "one this run saved."
+                )
+            return None
+        path.write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
+    except OSError as e:
+        # What that path holds now, if anything, reports on the dataset this run replaced. It is taken away when
+        # that can be done, so that the next run does not read it as the report of its base.
+        try:
+            path.unlink(missing_ok=True)
+            left_there = "no report is left at that path"
+        except OSError:
+            left_there = "what is at that path is not to be read as its report"
+        logger.warning(
+            f"The metadata fetch report could not be brought up to date at {path} ({type(e).__name__}: {e}). The run goes "
+            f"on: the dataset is saved, and {left_there}."
+        )
+        return None
+
+    logger.info(f"Saved the metadata fetch report to {path}.")
+    if kept:
+        logger.info(f"It keeps the counts the report of the base gave for the sources carried over: {', '.join(kept)}.")
+    if without_counts:
+        logger.info(
+            f"It names under {CARRIED_WITHOUT_COUNTS!r} the sources carried over from a base that has no counts for them: "
+            f"{', '.join(without_counts)}."
+        )
+    return path
+
+
 def _refuse_empty_result(*, dropped, fresh_names, base_source_names=None) -> None:
     """Raise a clear error when the assembled dataset would have no rows at all.
 
@@ -1369,9 +1593,7 @@ def main(cfg: DictConfig) -> None:
     registry order, saves to ``output_dir`` and — when ``push_to_hub`` is set —
     pushes to ``repo_id``.
     """
-    taxo_csv_path = (
-        cfg.taxonomy_csv_path if cfg.get("taxonomy_csv_path") is not None else str(constants.DEFAULT_TAXONOMY_CSV_FILENAME)
-    )
+    taxo_csv_path = resolve_taxonomy_csv(cfg)
     num_proc_arg = cfg.num_proc if cfg.get("num_proc") is not None else constants.default_num_proc()
     output_dir = (
         Path(cfg.output_dir)
@@ -1509,6 +1731,9 @@ def main(cfg: DictConfig) -> None:
 
     lookup = build_taxonomy_lookup(taxo_csv_path)
     sync_dict = build_sync_dict(taxo_csv_path) if (base_location is not None and cfg.sync_taxonomy) else None
+    # Taken now, beside the reads above: the build that follows can last days, and the dataset
+    # must name the table that was applied, not one put in its place meanwhile.
+    taxonomy_table = f"{Path(taxo_csv_path).name} (sha256 {taxonomy_table_sha256(taxo_csv_path)})"
 
     # Every selected importer and redefiner, built BEFORE the first import. Construction
     # is free (compose + dataclass; the CSV lookup is cached) and it is where a source's
@@ -1545,6 +1770,7 @@ def main(cfg: DictConfig) -> None:
         fresh[name] = part
 
     base = None
+    carried_sources = []
     if base_location is not None:
         base = load_base(base_location)
         # Before the schema check, so a base that predates per-image licensing can still
@@ -1552,6 +1778,10 @@ def main(cfg: DictConfig) -> None:
         base = ensure_license_columns(base, where="the base dataset")
         base = ensure_custom_metadata(base, where="the base dataset")
         assert_consolidated_schema(base, where="the base dataset")
+        # The sources whose rows the output takes from the base: those this run neither rebuilds
+        # nor drops. Their metadata is what their own build was answered, so the metadata fetch
+        # report written after the save has to follow them.
+        carried_sources = [name for name in source_names(base) if name not in fresh and name not in dropped]
 
     ds = assemble(
         base=base,
@@ -1568,9 +1798,23 @@ def main(cfg: DictConfig) -> None:
         ds = clean_corrupt_examples_optimized(ds, batch_size=1000, n_jobs=-1)
 
     ds = apply_version(ds, version, version_embeddable)
+    ds = stamp_taxonomy_table(
+        ds,
+        taxonomy_table,
+        rebuilt=list(fresh),
+        carried=base is not None,
+        sync_unmatched=cfg.sync_unmatched if sync_dict is not None else None,
+    )
 
     logger.info(f"Saving consolidated Planktonzilla dataset ({len(ds)} rows) to {output_dir}.")
     atomic_replace(ds, output_dir)
+    report_metadata_fetches(
+        {name: redefiner.fetch_report for name, redefiner in redefiners.items()},
+        output_dir,
+        carried=carried_sources,
+        # A base read from the Hub brings no report: the Hub holds the dataset and not the file beside it.
+        carried_from=base_location[1] if base_location is not None and base_location[0] == "disk" else None,
+    )
 
     if cfg.get("push_to_hub", False):
         # A schema change (adding the license columns, say) belongs on its own branch,

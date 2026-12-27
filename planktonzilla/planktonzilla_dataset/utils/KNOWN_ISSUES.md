@@ -138,6 +138,16 @@ PIL/decode errors).
 runs that previously completed with NaN/empty rows — or, conversely, changes which rows the
 corrupt-image filter drops — altering metadata columns and **row counts**. → `HARDEN-01`.
 
+**Since:** the requests of `retrieve_whoi_metadata` and `retrieve_ecotaxa_metadata` are counted
+by outcome (answered, not found, another status, transport error) and reported: one line per
+source, a warning when a service answers none of a source's first 100 requests, and
+`<output_dir>.metadata_fetch_report.json` beside the dataset. What is caught, and the value
+written for any answer, are unchanged. The file reports on the dataset beside it and not on one
+run: a source carried over from a `base` keeps what the report beside that base says of it, a
+source carried over from a base that brings no report (`base=hub`, or no readable file beside
+the base) is listed under `carried_over_without_counts`, because what its rows were answered is
+not known, and a dropped source leaves the file.
+
 ## KI-2 — Add retry/backoff + socket timeouts to the external fetchers
 
 **Where:** `extract_cox.py` NCBI Entrez `esearch`/`efetch` (currently no retry, no timeout — a
@@ -150,6 +160,12 @@ failed batch is silently dropped or truncated); `generate_planktonzilla.py` WHOI
 **Frozen-output risk: HIGH.** Retrying can **recover records the original run dropped**, changing
 the produced FASTA / `summary.csv` / metadata columns and row counts versus the frozen
 reference. → `HARDEN-01`.
+
+**Since:** the WHOI and EcoTaxa requests of a build are counted and reported (see KI-1), so a
+build that lost records to a failing service says so; it still does not retry. A later run that
+carries those rows over from a `base` on disk keeps their counts, read from the report beside that
+base, and so goes on saying it; the sources of rows carried over from a base that brings no
+report (`base=hub` among them) are listed in the report as having no counts.
 
 ## KI-3 — Bound the Wikidata 429 recursion and tighten taxon disambiguation
 
@@ -1091,7 +1107,9 @@ under two class names in the plankton-only training set. Rebuilding only `medpla
 `planktoscope` splits 4 labels over two class names, only `flowcamnet` 3, any one of eight other
 published sources 1, and `jedioceans`, `lensless`, `sykezooscan2024` or `zoolake` none; rebuilding
 only `planktoscope` also gives `ctenophora` two lineages, through its non-plankton row
-`part_Ctenophora`. Nothing in the build records or checks which table it used.
+`part_Ctenophora`. A build records which table it used (the plan prints the table's path and
+sha256, and the saved dataset keeps them in `DatasetInfo.description`, with the rows the table was
+applied to); nothing checks it, and `push_to_hub` does not carry that line to the Hub.
 
 `project-oceania/planktonzilla-frepj`, the FREPJ-Z dataset published on its own, was built from the
 table before the curation, which changed 189 of its 229 rows; checked against the curated table,
