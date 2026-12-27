@@ -77,17 +77,28 @@ def read_json(path: str | os.PathLike, *, missing_ok: bool = False) -> Any:
         raise not_whole(path, "JSON", error) from error
 
 
+def is_hidden(path: str | os.PathLike) -> bool:
+    """Whether the name starts with a dot, which ``datasets`` takes for no file of a dataset.
+
+    macOS can leave such a file, ``._part-00000.parquet``, beside one it copies to a disk of
+    another kind or puts in an archive: it holds attributes of that file, and no rows.
+    """
+    return Path(path).name.startswith(".")
+
+
 def parquet_footer(path: str | os.PathLike) -> pq.FileMetaData:
     """The footer of a Parquet file of this machine: its columns and its rows, without reading them.
 
     Raises:
         ValueError: It is not whole (:func:`not_whole`): the footer is the end of the file.
-        OSError: The system refused it: there is no such file, or it may not be read.
+        OSError: The system refused it: there is no such file, it may not be read, or the disk failed.
     """
     try:
         return pq.read_metadata(path)
     except (pa.ArrowInvalid, OSError) as error:
-        # pyarrow's for a footer that is there and damaged is an OSError too, and one without a number.
-        if getattr(error, "errno", None) is not None:
-            raise
+        # pyarrow's for a footer that is there and damaged is an OSError too, and one without a number. Of a
+        # read that failed it says why, and not of which file.
+        number = getattr(error, "errno", None)
+        if number is not None:
+            raise OSError(number, os.strerror(number), str(path)) from error
         raise not_whole(path, "Parquet", error) from error

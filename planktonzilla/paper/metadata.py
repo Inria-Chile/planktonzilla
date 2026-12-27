@@ -35,7 +35,7 @@ import polars as pl
 import pyarrow.parquet as pq
 
 from planktonzilla.paper.constants import DATASET_REPO_ID, DATASET_REVISION, RANKS
-from planktonzilla.paper.files import parquet_footer, read_json, whole_file, write_whole
+from planktonzilla.paper.files import is_hidden, parquet_footer, read_json, whole_file, write_whole
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -116,7 +116,7 @@ def _list_shards(source: str, revision: str | None):
         import fsspec
 
         filesystem = fsspec.filesystem("file")
-        paths = sorted(str(path) for path in Path(source).rglob("*.parquet"))
+        paths = sorted(str(path) for path in Path(source).rglob("*.parquet") if not is_hidden(path))
     elif os.path.isabs(source):
         # No repo id starts with a separator: this names a directory, and asking the Hub for it
         # would only turn "not there" into a network error.

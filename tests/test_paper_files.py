@@ -7,13 +7,15 @@ reads one that is not whole says which it is.
 
 from __future__ import annotations
 
+import errno
 import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from planktonzilla.paper.files import not_whole, parquet_footer, read_json, whole_file, write_whole
+from planktonzilla.paper import files
+from planktonzilla.paper.files import is_hidden, not_whole, parquet_footer, read_json, whole_file, write_whole
 
 
 def test_a_file_gets_its_name_when_the_block_ends(tmp_path):
@@ -92,6 +94,21 @@ def test_a_footer_that_is_there_and_damaged_is_named_as_one_that_is_cut_off(tmp_
         parquet_footer(tmp_path / "absent.parquet")
 
 
+@pytest.mark.parametrize("number", [errno.EIO, errno.ESTALE, errno.EACCES])
+def test_a_footer_that_the_system_does_not_read_is_named(tmp_path, monkeypatch, number):
+    """A disk that fails, a network file system: pyarrow says "Error reading bytes from file", and not from which."""
+
+    def refuse(path):
+        raise OSError(number, "Error reading bytes from file. Detail: [errno]")
+
+    monkeypatch.setattr(files.pq, "read_metadata", refuse)
+    with pytest.raises(OSError, match=r"train-00100-of-00189\.parquet") as refused:
+        parquet_footer(tmp_path / "train-00100-of-00189.parquet")
+    assert refused.value.errno == number
+    assert isinstance(refused.value, PermissionError) == (number == errno.EACCES)
+    assert "Error reading bytes" in str(refused.value.__cause__)
+
+
 @pytest.mark.parametrize(
     ("cause", "said"),
     [
@@ -106,6 +123,11 @@ def test_a_footer_that_is_there_and_damaged_is_named_as_one_that_is_cut_off(tmp_
 )
 def test_what_was_said_of_a_file_is_repeated_in_one_line(cause, said):
     assert str(not_whole("a.npz", ".npz", cause)).startswith(f"a.npz is not a whole .npz {said} that did not finish")
+
+
+def test_a_hidden_file_is_known_by_its_own_name():
+    assert is_hidden("data/test/._part-00000.parquet") and is_hidden(".DS_Store")
+    assert not is_hidden(".cache/data/part-00000.parquet")  # the directory may be anywhere
 
 
 def test_a_record_is_read_as_it_was_written(tmp_path):

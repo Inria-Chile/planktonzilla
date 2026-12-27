@@ -852,8 +852,9 @@ def test_a_shard_that_was_not_copied_whole_is_named(published, tmp_path, left):
     copied = metadata.fetch_metadata(tmp_path / "copied", str(published.root))
     cut = copied / "train-00001-of-00003.parquet"
     whole = cut.read_bytes()
-    # A download that reserves the file first can leave a block of zeros in it: here, before the 8 bytes of its end.
-    cut.write_bytes(whole[:-608] + bytes(600) + whole[-8:] if left is None else whole[:left])
+    # A download that reserves the file first can leave a block of zeros in it: here, where the footer begins.
+    footer = len(whole) - 8 - int.from_bytes(whole[-8:-4], "little")
+    cut.write_bytes(whole[:footer] + bytes(600) + whole[footer + 600 :] if left is None else whole[:left])
     message = rf"^{re.escape(str(cut))} is not a whole Parquet file \(\S.+\): a copy that did not finish, or a file of "
     with pytest.raises(ValueError, match=message):
         metadata.scan_metadata(copied)
@@ -865,6 +866,15 @@ def test_a_shard_that_was_not_copied_whole_is_named(published, tmp_path, left):
 # ----------------------------------------------------------------------------------------
 # scan_metadata, class_counts
 # ----------------------------------------------------------------------------------------
+
+
+def test_a_hidden_file_beside_the_shards_of_a_local_source_is_no_shard(published, copy, tmp_path):
+    """macOS can leave «._train-00000-of-00003.parquet» beside a shard it copies to a disk of another kind."""
+    source = Path(shutil.copytree(published.root, tmp_path / "source"))
+    for shard in list(source.rglob("*.parquet")):
+        shard.with_name("._" + shard.name).write_bytes(b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ")
+    copied = metadata.fetch_metadata(tmp_path / "copied", str(source))
+    assert metadata.scan_metadata(copied).collect().equals(metadata.scan_metadata(copy).collect())
 
 
 def test_scan_numbers_the_rows_as_the_dataset_does(published, copy):

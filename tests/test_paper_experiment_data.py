@@ -513,6 +513,20 @@ def test_datasets_counts_the_images_against_the_card(world, tmp_path):
     assert len(experiment_data.load_split(out, "holdout")) == 27  # the other configuration is as it was written
 
 
+def test_hidden_files_beside_the_images_are_no_images(world, tmp_path):
+    """macOS can leave «._part-00000.parquet» beside a file it copies to a disk of another kind; `datasets` skips it."""
+    out = Path(shutil.copytree(world.data_dir, tmp_path / "elsewhere"))
+    images = list(out.rglob("*.parquet"))
+    assert images
+    for path in images:
+        path.with_name("._" + path.name).write_bytes(b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ")
+    for split in SPLITS:
+        assert row_numbers(experiment_data.load_split(out, split)) == world.rows(split)
+    card, summary = (out / "README.md").read_bytes(), (out / "materialize.json").read_bytes()
+    experiment_data.materialize(world.manifest_dir, out)  # nothing is left to copy, and the record stays what it was
+    assert (out / "README.md").read_bytes() == card and (out / "materialize.json").read_bytes() == summary
+
+
 def test_a_file_of_a_split_the_card_does_not_name_is_no_reason_to_refuse(world, tmp_path):
     """A run that was killed can leave one of a split that no run has finished; `datasets` does not read it."""
     out = experiment_data.materialize(world.manifest_dir, tmp_path / "data", splits=("test",))
@@ -537,7 +551,7 @@ def test_a_directory_that_was_not_copied_whole_is_named(world, tmp_path, damage)
         refusal = RuntimeError
         message = (
             rf"^{re.escape(str(out / 'train'))} holds {70 - rows} images in \d files, and materialize\.json records 70 for "
-            r"«train»: files are missing, of a copy of the directory that did not finish, or were added\. Copy the directory"
+            r"«train».*: files are missing, of a copy of the directory that did not finish, or were added\. Copy the directory"
         )
     for split in ("train", "test"):  # `datasets` reads the files of the one to prepare the other
         with pytest.raises(refusal, match=message):
@@ -546,6 +560,29 @@ def test_a_directory_that_was_not_copied_whole_is_named(world, tmp_path, damage)
         experiment_data.export_clip_shards(out, tmp_path / "clip", splits="validation")
     assert not (tmp_path / "clip").exists()
     assert row_numbers(experiment_data.load_split(out, "holdout")) == world.rows("holdout")
+
+
+@pytest.mark.parametrize("absent", [("train",), ("validation",), ("train", "validation", "test")], ids="-".join)
+def test_a_split_that_datasets_looks_for_is_named_when_none_of_its_files_is_there(world, tmp_path, absent):
+    """The images of the hold-out copied alone, to embed them elsewhere: "No (supported) data files found", it said."""
+    out = Path(shutil.copytree(world.data_dir, tmp_path / "elsewhere"))
+    for name in absent:
+        shutil.rmtree(out / name)
+    asked = [split for split in SPLITS if split not in absent]
+    assert "holdout" in asked
+    for split in asked:
+        message = (
+            rf"^{re.escape(str(out / absent[0]))} holds 0 images in 0 files, and materialize\.json records \d+ for "
+            rf"«{absent[0]}», which `datasets` looks for to load «{split}»: files are missing"
+        )
+        with pytest.raises(RuntimeError, match=message):
+            experiment_data.load_split(out, split)
+
+
+def test_the_in_domain_splits_are_loaded_without_the_hold_out(world, tmp_path):
+    out = Path(shutil.copytree(world.data_dir, tmp_path / "elsewhere"))
+    shutil.rmtree(out / "holdout")
+    assert row_numbers(experiment_data.load_split(out, "test")) == world.rows("test")
 
 
 def test_load_split_counts_what_datasets_returns(world, monkeypatch):

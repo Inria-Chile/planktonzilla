@@ -70,7 +70,7 @@ from planktonzilla.paper.constants import (
     SPLIT_TRAIN,
     SPLIT_VALIDATION,
 )
-from planktonzilla.paper.files import parquet_footer, read_json, write_whole
+from planktonzilla.paper.files import is_hidden, parquet_footer, read_json, write_whole
 from planktonzilla.paper.metadata import (
     DEFAULT_ROOT,
     IMAGE_COLUMN,
@@ -249,10 +249,14 @@ def _unfinished_card() -> str:
     return "\n".join(lines)
 
 
+def _paths(out_dir: Path, split: str) -> list[Path]:
+    """The files of one split that ``datasets`` reads, in its order (by name)."""
+    return sorted(path for path in (out_dir / split).glob("*.parquet") if not is_hidden(path))
+
+
 def _files(out_dir: Path, split: str) -> list[list]:
-    """``[name, rows, bytes]`` of the files of one split, in the order ``datasets`` reads them (by name)."""
-    paths = sorted((out_dir / split).glob("*.parquet"))
-    return [[path.name, parquet_footer(path).num_rows, path.stat().st_size] for path in paths]
+    """``[name, rows, bytes]`` of the files of one split, in the order ``datasets`` reads them."""
+    return [[path.name, parquet_footer(path).num_rows, path.stat().st_size] for path in _paths(out_dir, split)]
 
 
 def _fingerprint(manifest_sha256: str | None, files: dict[str, list[list]]) -> str:
@@ -805,23 +809,30 @@ def _check_files(data_dir: str | os.PathLike, split: str, summary: dict) -> None
     The images are copied on one machine and often read on another. Of a directory that did not
     arrive whole ``datasets`` says that the size of a split is not the one of the card, and not
     which directory, or that some file is not Parquet, and not which. It prepares every split
-    of a configuration when it is asked for one, so a file of another split counts as well.
+    of a configuration when it is asked for one, so a file of another split counts as well. Of the
+    splits of the default configuration it wants a file each even to load the hold-out.
 
     Raises:
         ValueError: A file is not whole; it is named.
         RuntimeError: Files are missing, or were added.
     """
-    for name in (SPLIT_HOLDOUT,) if split == SPLIT_HOLDOUT else IN_DOMAIN_SPLITS:
+    data_dir = Path(data_dir)
+    read = (SPLIT_HOLDOUT,) if split == SPLIT_HOLDOUT else IN_DOMAIN_SPLITS
+    for name in MATERIALIZED_SPLITS if split == SPLIT_HOLDOUT else read:
         recorded = summary["written"].get(name)
         if not recorded:
             continue  # the card does not name it, so nothing of it is read
-        files = _files(Path(data_dir), name)
+        if name not in read and _paths(data_dir, name):
+            continue
+        files = _files(data_dir, name)
         found = sum(rows for _, rows, _ in files)
         if found != recorded:
             raise RuntimeError(
-                f"{Path(data_dir) / name} holds {found:,} images in {len(files):,} files, and {SUMMARY_FILE} records "
-                f"{recorded:,} for «{name}»: files are missing, of a copy of the directory that did not finish, or were "
-                "added. Copy the directory again, or the images into an empty one with `pz_paper materialize`."
+                f"{data_dir / name} holds {found:,} images in {len(files):,} files, and {SUMMARY_FILE} records "
+                f"{recorded:,} for «{name}»"
+                + ("" if name == split else f", which `datasets` looks for to load «{split}»")
+                + ": files are missing, of a copy of the directory that did not finish, or were added. Copy the "
+                "directory again, or the images into an empty one with `pz_paper materialize`."
             )
 
 
