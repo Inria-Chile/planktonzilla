@@ -19,7 +19,9 @@ import json
 import os
 import re
 import shutil
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -572,20 +574,30 @@ def test_a_connection_that_keeps_dropping_ends_the_fetch(published, tmp_path, tr
     assert tracked.opened.count("train-00000-of-00003.parquet") == 3
 
 
+def pool_that_tells(dropped: threading.Event) -> type[ThreadPoolExecutor]:
+    """A pool that sets ``dropped`` once it has cancelled the work it still had in its queue."""
+
+    class Pool(ThreadPoolExecutor):
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+            if cancel_futures:
+                dropped.set()
+
+    return Pool
+
+
 def test_a_failure_drops_the_shards_still_queued(published, tmp_path, monkeypatch):
     """Without it the pool reads every remaining shard before the error is reported: 188 of them, for the real dataset."""
-    import threading
-
-    started = []
-    never = threading.Event()
+    started, dropped = [], threading.Event()
 
     def copy_shard(filesystem, path, destination, retries, wait):
         started.append(os.path.basename(path))
         if len(started) == 1:
             raise ValueError("stands for a shard that is refused")
-        never.wait(0.5)  # long enough for the failure to be noticed while this shard is in flight
+        dropped.wait(10)  # in flight until the queue is dropped, however long the failure takes to be noticed
         return 0, []
 
+    monkeypatch.setattr(metadata, "ThreadPoolExecutor", pool_that_tells(dropped))
     monkeypatch.setattr(metadata, "_copy_shard", copy_shard)
     with pytest.raises(ValueError, match="refused"):
         metadata.fetch_metadata(tmp_path / "metadata", str(published.root), workers=1)

@@ -62,6 +62,7 @@ from tests.test_paper_metadata import (
     Published,
     TrackingFilesystem,
     image_bytes,
+    pool_that_tells,
     published_rows,
     write_published,
 )
@@ -1630,6 +1631,25 @@ def test_a_copy_killed_between_two_batches_of_a_row_group_is_continued_to_the_sa
     assert is_unfinished(out)
     experiment_data.materialize(enlarged.manifest_dir, out, workers=1)
     assert snapshot(out) == clean
+
+
+def test_a_failure_drops_the_shards_still_queued(world, tmp_path, monkeypatch):
+    """Without it the copy reads every shard it still has to, 37 GB of images, before it reports what stopped it."""
+    started, dropped = [], threading.Event()
+
+    def copy_rows(filesystem, path, shard, out_dir, splits, schemas, label_names):
+        started.append(shard["name"])
+        if len(started) == 1:
+            raise ValueError("stands for a manifest that is refused")
+        dropped.wait(10)  # in flight until the queue is dropped, however long the failure takes to be noticed
+        return dict.fromkeys(splits, 0)
+
+    monkeypatch.setattr(experiment_data, "ThreadPoolExecutor", pool_that_tells(dropped))
+    monkeypatch.setattr(experiment_data, "_copy_rows", copy_rows)
+    with pytest.raises(ValueError, match="refused"):
+        experiment_data.materialize(world.manifest_dir, tmp_path / "data", workers=1)
+    assert started[0] == "train-00000-of-00003.parquet"
+    assert "train-00002-of-00003.parquet" not in started
 
 
 class Dropping(TrackingFilesystem):
