@@ -111,6 +111,10 @@ dev = [
     "matplotlib>=3.11.0",
     "cartopy>=0.25.0",
     "seaborn>=0.13.2",
+    # The t-SNE implementation Figure 4 of the paper was drawn with (`pz_paper figure4`). Imported
+    # lazily, and scikit-learn's TSNE stands in when it is missing, so it is not a runtime
+    # dependency; it sits here, next to matplotlib, because nothing is drawn without that either.
+    "openTSNE>=1.0.4",
     # Reads the team's curated taxonomy workbook (pz_apply_curation). A development tool, imported
     # lazily and only when a workbook is given, so it is not a runtime dependency; CI needs it for
     # the tests that read an .xlsx, which would otherwise be skipped.
