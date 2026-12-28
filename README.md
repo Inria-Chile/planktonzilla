@@ -102,6 +102,10 @@ predicted_idx = outputs.logits.argmax(-1).item()
 print(model.config.id2label[predicted_idx])
 ```
 
+This also opens a model that was trained with `head_type=cosine`. Such a model is published with a linear head, which
+predicts the same class as the cosine head for every image. The probabilities differ slightly from those of the training
+run: the cosine head divides by the norm of the features of each image, the linear one by a constant, their mean norm.
+
 ## Project Structure
 
 ```text
