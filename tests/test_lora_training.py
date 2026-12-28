@@ -13,6 +13,7 @@ the CPU.
 """
 
 import random
+import shutil
 from functools import partial
 from pathlib import Path
 
@@ -190,6 +191,59 @@ def test_the_layers_can_be_chosen_on_the_command_line(run):
     assert len(lora.trained) == 6 * 2 * 2 + 2
 
 
+def test_a_run_resumes_from_the_adapter_and_the_head_of_a_checkpoint(run, tmp_path):
+    run()
+    checkpoint = tmp_path / "checkpoint-8"
+    (tmp_path / "resumed").mkdir()
+
+    resumed = run(f"resume_from_ckpt_path={checkpoint}", f"paths.output_dir={tmp_path / 'resumed'}")
+
+    saved = load_file(checkpoint / "adapter_model.safetensors")
+    # The file has the names of the layers without those of the wrapper and of the adapter.
+    start = {name.replace(".modules_to_save", "").replace(".default", ""): resumed.start[name] for name in resumed.trained}
+    assert start.keys() == saved.keys()
+    assert all(torch.equal(start[name], tensor) for name, tensor in saved.items())
+    # It takes only the 4 steps that were left, and trains all of the adapter and the head in them.
+    assert [path.name for path in (tmp_path / "resumed").glob("checkpoint-*")] == ["checkpoint-12"]
+    last = load_file(tmp_path / "resumed" / "checkpoint-12" / "adapter_model.safetensors")
+    assert not any(torch.equal(last[name], tensor) for name, tensor in saved.items())
+    # The checkpoint that was resumed is still the best one of the two runs.
+    assert resumed.trainer.state.best_model_checkpoint == str(checkpoint)
+    assert_ends_on_its_best_checkpoint(resumed)
+
+
+@pytest.mark.parametrize(
+    ("first", "resumed"),
+    [
+        ("target_modules=all-linear", "target_modules=[q_proj,query]"),
+        ("target_modules=[q_proj,query]", "target_modules=all-linear"),
+        # The weights have the same names and shapes, but the output of the adapter would be scaled by another factor.
+        ("lora_alpha=64", "lora_alpha=16"),
+        ("use_rslora=true", "use_rslora=false"),
+        ("alpha_pattern={query:64,q_proj:64}", "alpha_pattern={}"),
+    ],
+)
+def test_the_checkpoint_of_another_adapter_is_refused(run, monkeypatch, tmp_path, first, resumed):
+    """An override of `peft` was not repeated. PEFT would load the weights that fit, and train on."""
+    run(f"++peft.lora-1.{first}")
+    monkeypatch.setattr(Trainer, "train", lambda *args, **kwargs: pytest.fail("the model was trained"))
+
+    with pytest.raises(ValueError, match="Repeat the overrides of the run that wrote it"):
+        run(f"++peft.lora-1.{resumed}", f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}")
+
+
+def test_an_adapter_put_on_another_model_is_reported(run, base_model, caplog, tmp_path):
+    """The checkpoint does not hold the model under the adapter, and no weight shows which it was."""
+    run()
+    resume = f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}"
+    run(resume)
+    assert "was trained on" not in caplog.text
+
+    another = shutil.copytree(base_model, tmp_path / "another")
+    run(resume, f"model._args_=[{another}]")
+    assert f"was trained on «{base_model}», and this run puts it on «{another}»" in caplog.text
+
+
 def test_a_run_without_an_adapter_still_freezes_the_backbone(run):
     assert run("peft=default", "freeze_backbone=true").trained == {"classifier.weight", "classifier.bias"}
 
@@ -231,6 +285,22 @@ def test_the_hub_gets_a_whole_model_with_the_weights_of_the_best_checkpoint(run,
     assert Path(lora.trainer.state.best_model_checkpoint).name == "checkpoint-8"
     torch.testing.assert_close(logits, best)
     assert not torch.allclose(logits, last)
+
+
+@pytest.mark.parametrize(("first", "resumed"), [(5, 5), (1, 5), (5, 1)])
+def test_the_model_card_of_a_resumed_run_has_each_result_under_its_heading(run, uploaded, tmp_path, first, resumed):
+    """Also if the two runs report different metrics: with `eval_top_k=1` there is no top-k accuracy."""
+    run(f"eval_top_k={first}")
+    run(f"eval_top_k={resumed}", "model_push_to_hub=true", f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}")
+
+    [folder] = uploaded
+    lines = (Path(folder) / "README.md").read_text(encoding="utf-8").splitlines()
+    headings, _, *rows = [[cell.strip() for cell in line.split("|")] for line in lines if line.startswith("|")]
+    # The headings are the metrics of the resumed run.
+    assert ("Top2 Accuracy" in headings) is (resumed == 5)
+    assert {len(row) for row in rows} == {len(headings)}
+    # Two evaluations of the first run, and one of the second, which starts `F1_SCORES` again.
+    assert [row[headings.index("F1")] for row in rows] == ["0.5", "0.9", "0.5"]
 
 
 # --------------------------------------------------------------------------------------

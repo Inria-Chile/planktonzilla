@@ -46,6 +46,15 @@ from transformers import AutoModelForImageClassification, Trainer, TrainingArgum
 from planktonzilla.clip_model import ClipClassifier
 from planktonzilla.dataset import DatasetWrapper
 from planktonzilla.heads import replace_head_with_cosine
+from planktonzilla.resume import (
+    MoveScheduleToResumedStep,
+    check_adapter,
+    check_resume_checkpoint,
+    check_scaler_state,
+    holds_scaler_state,
+    holds_training_state,
+    load_checkpoint_weights,
+)
 from planktonzilla.utils import resolvers as _resolvers  # noqa: F401  -- side-effect: registers strip_yaml_suffix
 from planktonzilla.utils.hydra import (
     get_metric_value,
@@ -744,6 +753,10 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         Tuple[dict, dict]: Dict with metrics and dict with all instantiated objects.
     """
 
+    # First, so that a path that holds no checkpoint to resume is refused before anything is prepared. Its weights are
+    # compared with those of the model further down, once there is one.
+    resume_checkpoint = check_resume_checkpoint(cfg)
+
     # set seed for random number generators in pytorch, numpy and python.random
 
     validate_environment(cfg)
@@ -759,9 +772,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     # created further down, where it always was: what a run did before, it does in the same
     # order, and a configuration without the key does not come through here at all.
     # Creating a TrainingArguments sets up the devices: the state of accelerate (emptied and
-    # filled again at the second creation), the process group of a distributed launch
+    # filled again at each creation), the process group of a distributed launch
     # (initialised once: accelerate asks torch.distributed.is_initialized first) and CUDA.
-    # Nothing between here and the second creation reads any of them. It draws no random
+    # Nothing between here and the last creation reads any of them. It draws no random
     # number (the states of the python, numpy and torch generators were compared before and
     # after, on a CPU, in one process and in two under torchrun), and it comes after set_seed,
     # as it always did.
@@ -771,6 +784,13 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             f"images_per_step={cfg.images_per_step}."
         )
         check_images_per_step(cfg, hydra.utils.instantiate(cfg.training_arguments, _convert_="all"))
+
+    # A checkpoint with the state of a gradient scaler is checked here for the same reason, and with a TrainingArguments
+    # that is dropped as well. That one is created like the run's own further down, because the precision decides the
+    # answer. A run that resumes from another checkpoint, or from none, does not come through here.
+    if resume_checkpoint and holds_scaler_state(resume_checkpoint):
+        log.info("The checkpoint holds the state of a gradient scaler: checking that this run will have a scaler too.")
+        check_scaler_state(resume_checkpoint, build_training_arguments(cfg))
 
     # set proper matmul precision
     # hydra.utils.instantiate(cfg.torch_matmul_precision)
@@ -819,8 +839,15 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     else:
         training_args.push_to_hub = False
 
-    if cfg.get("resume_from_ckpt_path"):
-        training_args.resume_from_checkpoint = cfg.resume_from_ckpt_path
+    if resume_checkpoint:
+        # For the record: trackers log the training arguments. `Trainer` itself does not read this field, it
+        # resumes from the argument of `train()` below.
+        training_args.resume_from_checkpoint = resume_checkpoint
+        # With `peft` the checkpoint holds an adapter and a head, which are for `Trainer` to load.
+        if cfg.get("peft"):
+            check_adapter(model, resume_checkpoint)
+        else:
+            load_checkpoint_weights(model, resume_checkpoint)
 
     # Loss function
     custom_loss = None
@@ -895,9 +922,12 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     val_metrics = {}
     test_metrics = {}
 
+    if resume_checkpoint and not holds_training_state(resume_checkpoint):
+        trainer.add_callback(MoveScheduleToResumedStep())
+
     if training_args.do_train:
         log.info("Training start.")
-        train_results = trainer.train()
+        train_results = trainer.train(resume_from_checkpoint=resume_checkpoint) if resume_checkpoint else trainer.train()
         train_metrics = train_results.metrics
         log.info("Done training.")
         if training_args.do_eval:
@@ -924,6 +954,13 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         log.info("Test-set evaluation skipped (eval_test=false). Set eval_test=true for a final run.")
 
     if cfg.model_push_to_hub:
+        if resume_checkpoint:
+            # The table of the model card has the headings of its first row, and takes the values of each row in the order of
+            # its keys. The rows read from the checkpoint have their keys in another order than those of this run. They can
+            # have other metrics too, from another version or another `eval_top_k`. So each row gets the keys of the last one.
+            rows = trainer.state.log_history
+            last = next((row for row in reversed(rows) if "eval_loss" in row), {})
+            trainer.state.log_history = [{key: row.get(key, "") for key in last} if "eval_loss" in row else row for row in rows]
         if cfg.get("peft"):
             # The Hub gets a whole model, as from any other run. Given the adapter alone, `from_pretrained` builds the
             # base model with the classes of the base model, and fails to load the head of this one.

@@ -133,6 +133,7 @@ planktonzilla/                          # repo root
 │   ╰── training_arguments/             # HF TrainingArguments configs
 ├── planktonzilla/                      # main package
 │   ├── train.py                        # pz_train entry point (HF Trainer pipeline)
+│   ├── resume.py                       # resuming a run from one of its checkpoints
 │   ├── dataset.py                      # DatasetWrapper: load/split/transform
 │   ├── loss.py                         # imbalance-aware loss functions
 │   ├── clip_model.py                   # ClipClassifier (open_clip encoder + head)
@@ -994,7 +995,24 @@ uv run pz_train dataset=isiisnet model=vit-base peft=vit-base
 
 # Override training parameters
 uv run pz_train dataset=isiisnet model=resnet18 training_arguments.num_train_epochs=10 training_arguments.learning_rate=1e-4
+
+# Resume a run that stopped: its own overrides again, and one of its checkpoints
+uv run pz_train dataset=isiisnet model=resnet18 resume_from_ckpt_path=logs/train/runs/2026-06-01_09-30-00_local/checkpoint-5000
 ```
+
+A resumed run goes on from the step of the checkpoint, and from that point of the learning-rate schedule,
+in a run directory of its own. Leave the directory of the first run where it is: the best checkpoint of
+the two runs can be in it, and is loaded at the end.
+
+The checkpoints written by default hold the weights and the step count, but no optimizer, scheduler or RNG
+state (`training_arguments.save_only_model: true`, to save disk space), so the optimizer starts fresh. To
+be able to resume a run in full, start it with `training_arguments.save_only_model=false`; its checkpoints
+then take about three times the space, but hardly more than the default ones if only the head is trained.
+
+If a checkpoint holds a `scaler.pt`, the run that wrote it trained in fp16. Resume it with
+`precision=fp16`, or remove that file to go on in another precision. Go by the file and not by the log:
+until [#131](https://github.com/Inria-Chile/planktonzilla/pull/131) the `precision` key had no effect, and a
+run on a GPU trained in fp16 by default even if its log says bf16 or fp32.
 
 ### Configuration system
 

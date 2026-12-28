@@ -40,7 +40,14 @@ task_name: "train"
 # https://github.com/facebookresearch/hydra/issues/1547
 tags: ["dev"]
 
-# provide checkpoint path to resume training
+# Resume training from a checkpoint: the path of a checkpoint-<step> directory of an earlier run. Repeat the
+# overrides of that run as well; they are in its .hydra/overrides.yaml.
+# The checkpoints written by default hold the weights and the step count, but no optimizer, scheduler or RNG
+# state (save_only_model: true in training_arguments/default.yaml, to save disk space). Training then goes on
+# from that step, and from that point of the learning-rate schedule, with a fresh optimizer. Only a run started
+# with training_arguments.save_only_model=false can be resumed in full.
+# If a checkpoint holds a scaler.pt, its run trained in fp16, whatever the log of that run says. Resume it
+# with precision=fp16, or remove that file to go on in another precision.
 resume_from_ckpt_path: null
 
 # Hugging Face hub config
