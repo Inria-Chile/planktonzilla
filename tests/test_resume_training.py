@@ -15,6 +15,7 @@ import logging
 import random
 import shutil
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -282,6 +283,55 @@ def test_a_missing_directory_is_refused_before_the_dataset_is_prepared(run, monk
     assert "resume_from_ckpt_path" in str(refusal.value) and str(missing) in str(refusal.value)
 
 
+@pytest.mark.parametrize(("precision", "trains_in"), [("bf16", "bf16"), ("fp32", "fp32"), ("fp16", "fp32")])
+def test_the_state_of_a_gradient_scaler_is_refused_before_the_dataset_is_prepared(
+    run, monkeypatch, tmp_path, precision, trains_in
+):
+    """What a run in fp16 on a GPU saves with `save_only_model=false`. On the CPU, no run has a scaler to load it into."""
+    monkeypatch.setattr(DatasetWrapper, "prepare_datasets", lambda *args: pytest.fail("the dataset was prepared"))
+    checkpoint = made_up_checkpoint(tmp_path / "earlier" / "checkpoint-4", *COMPLETE, "scaler.pt")
+
+    with pytest.raises(ValueError, match="holds the state of a gradient scaler") as refusal:
+        run("resumed", f"precision={precision}", f"resume_from_ckpt_path={checkpoint}")
+
+    assert str(checkpoint) in str(refusal.value) and f"trains in {trains_in} on a CPU" in str(refusal.value)
+
+
+def test_a_run_in_fp16_goes_on_with_the_state_of_its_gradient_scaler(run, monkeypatch):
+    """As on a GPU: accelerate makes no scaler on the CPU, so `Trainer` is given one, and the check another device."""
+    create_accelerator = Trainer.create_accelerator_and_postprocess
+
+    def with_a_scaler(trainer):
+        create_accelerator(trainer)
+        trainer.accelerator.scaler = torch.amp.GradScaler("cpu", init_scale=1024.0, growth_interval=2)
+
+    def check_as_on_a_gpu(checkpoint, args):
+        on_a_gpu = SimpleNamespace(mixed_precision=args.mixed_precision, device=torch.device("cuda"))
+        resume.check_scaler_state(checkpoint, on_a_gpu)
+
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", with_a_scaler)
+    monkeypatch.setattr(train, "check_scaler_state", check_as_on_a_gpu)
+    fp16 = ("precision=fp16", "training_arguments.save_only_model=false")
+    first = run("first", *fp16)
+
+    resumed = run("resumed", *fp16, f"resume_from_ckpt_path={first.output_dir / 'checkpoint-4'}")
+
+    assert resumed.steps == [5, 6, 7, 8]
+    assert same(resumed.saved[8], first.saved[8])
+    assert resumed.trainer.accelerator.scaler.state_dict() == first.trainer.accelerator.scaler.state_dict()
+
+
+def test_a_complete_checkpoint_without_that_state_is_resumed_in_another_precision(run):
+    """The way out that the refusal offers: nothing else that is loaded from a checkpoint depends on the precision."""
+    checkpoint = run("first", "precision=fp32", "training_arguments.save_only_model=false").output_dir / "checkpoint-4"
+
+    resumed = run("resumed", "precision=bf16", f"resume_from_ckpt_path={checkpoint}")
+
+    assert resumed.trainer.accelerator.mixed_precision == "bf16"
+    assert resumed.steps == [5, 6, 7, 8]
+    assert resumed.optimizer_state
+
+
 # --------------------------------------------------------------------------------------
 # The check of the checkpoint
 # --------------------------------------------------------------------------------------
@@ -364,6 +414,24 @@ def test_a_relative_path_is_read_from_the_directory_of_the_launch(tmp_path, monk
     monkeypatch.chdir(tmp_path)
 
     assert resume.check_resume_checkpoint(key("checkpoint-4")) == str(checkpoint)
+
+
+@pytest.mark.parametrize(
+    ("mixed_precision", "device", "trains_in"),
+    [("fp16", "cuda", None), ("bf16", "cuda", "bf16"), ("no", "cuda", "fp32"), ("fp16", "cpu", "fp32 on a CPU")],
+)
+def test_only_a_run_in_fp16_on_a_gpu_has_a_gradient_scaler(tmp_path, mixed_precision, device, trains_in):
+    """Whether accelerate makes one depends on the precision and the device."""
+    checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", *COMPLETE, "scaler.pt")
+    training_args = SimpleNamespace(mixed_precision=mixed_precision, device=torch.device(device))
+    assert resume.holds_scaler_state(checkpoint)
+
+    if trains_in is None:
+        resume.check_scaler_state(checkpoint, training_args)
+        return
+    with pytest.raises(ValueError, match="precision=fp16") as refusal:
+        resume.check_scaler_state(checkpoint, training_args)
+    assert f"This run trains in {trains_in}, without a scaler." in str(refusal.value)
 
 
 def test_without_training_the_checkpoint_is_reported_as_unused(tmp_path, caplog):

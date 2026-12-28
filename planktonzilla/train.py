@@ -48,6 +48,8 @@ from planktonzilla.heads import replace_head_with_cosine
 from planktonzilla.resume import (
     MoveScheduleToResumedStep,
     check_resume_checkpoint,
+    check_scaler_state,
+    holds_scaler_state,
     holds_training_state,
     load_checkpoint_weights,
 )
@@ -729,9 +731,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     # created further down, where it always was: what a run did before, it does in the same
     # order, and a configuration without the key does not come through here at all.
     # Creating a TrainingArguments sets up the devices: the state of accelerate (emptied and
-    # filled again at the second creation), the process group of a distributed launch
+    # filled again at each creation), the process group of a distributed launch
     # (initialised once: accelerate asks torch.distributed.is_initialized first) and CUDA.
-    # Nothing between here and the second creation reads any of them. It draws no random
+    # Nothing between here and the last creation reads any of them. It draws no random
     # number (the states of the python, numpy and torch generators were compared before and
     # after, on a CPU, in one process and in two under torchrun), and it comes after set_seed,
     # as it always did.
@@ -741,6 +743,13 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             f"images_per_step={cfg.images_per_step}."
         )
         check_images_per_step(cfg, hydra.utils.instantiate(cfg.training_arguments, _convert_="all"))
+
+    # A checkpoint with the state of a gradient scaler is checked here for the same reason, and with a TrainingArguments
+    # that is dropped as well. That one is created like the run's own further down, because the precision decides the
+    # answer. A run that resumes from another checkpoint, or from none, does not come through here.
+    if resume_checkpoint and holds_scaler_state(resume_checkpoint):
+        log.info("The checkpoint holds the state of a gradient scaler: checking that this run will have a scaler too.")
+        check_scaler_state(resume_checkpoint, build_training_arguments(cfg))
 
     # set proper matmul precision
     # hydra.utils.instantiate(cfg.torch_matmul_precision)

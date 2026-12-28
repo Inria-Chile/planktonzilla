@@ -7,6 +7,8 @@ Resuming a training run from the checkpoint that `resume_from_ckpt_path` names.
 
 * `Trainer` opens the checkpoint only after the dataset has been prepared. :func:`check_resume_checkpoint` is called
   before that. It refuses a path the run cannot be resumed from, and logs what the checkpoint does not hold.
+* `Trainer` fails on the state of a gradient scaler, which a run in fp16 saves, when the resumed run has no scaler.
+  :func:`check_scaler_state` refuses such a checkpoint first, and says what to do.
 * `Trainer` finds the weights by the names of the layers, and leaves a layer it does not find as it is.
   :func:`load_checkpoint_weights` loads all of them, or refuses the checkpoint.
 * `Trainer` leaves the learning-rate schedule at its first step when the checkpoint does not hold it.
@@ -92,6 +94,36 @@ def check_resume_checkpoint(cfg) -> str | None:
 def holds_training_state(checkpoint) -> bool:
     """Whether `Trainer` restores the optimizer and the learning-rate schedule: it does only when it finds both."""
     return any(Path(checkpoint).glob("optimizer*")) and Path(checkpoint, "scheduler.pt").is_file()
+
+
+def holds_scaler_state(checkpoint) -> bool:
+    """Whether the run that wrote the checkpoint had a gradient scaler, as only a run in fp16 on a GPU does."""
+    return Path(checkpoint, "scaler.pt").is_file()
+
+
+def check_scaler_state(checkpoint, training_args) -> None:
+    """Refuse `checkpoint`, which holds the state of a gradient scaler, for a run without a scaler to load it into.
+
+    `Trainer` does not ask whether there is one. It fails just before the first step, once the dataset and the model
+    have been prepared, with an `AttributeError` that names neither the checkpoint nor the precision.
+
+    Args:
+        checkpoint: The checkpoint. :func:`holds_scaler_state` is true of it.
+        training_args: The `TrainingArguments` of this run, which know its precision and its device.
+
+    Raises:
+        ValueError: if this run does not train in fp16 on a GPU.
+    """
+    on_cpu = training_args.device.type == "cpu"
+    if training_args.mixed_precision == "fp16" and not on_cpu:
+        return
+    # On a CPU, fp16 is fp32: accelerate leaves out autocast as well as the scaler.
+    here = ("bf16" if training_args.mixed_precision == "bf16" else "fp32") + (" on a CPU" if on_cpu else "")
+    raise ValueError(
+        f"resume_from_ckpt_path: «{checkpoint}» holds the state of a gradient scaler (scaler.pt), so the run that wrote "
+        f"it trained in fp16, whatever its log says. This run trains in {here}, without a scaler. Resume it with "
+        f"precision=fp16{' on a GPU' if on_cpu else ''}, or remove scaler.pt from the checkpoint to go on in {here}."
+    )
 
 
 def load_checkpoint_weights(model, checkpoint) -> None:
