@@ -51,6 +51,7 @@ from planktonzilla.utils.hydra import (
     task_wrapper,
 )
 from planktonzilla.utils.logger import get_pylogger
+from planktonzilla.utils.saved_names import translate_saved_names
 
 log = get_pylogger(__name__)
 
@@ -832,6 +833,8 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         f"Evaluating with top-{top_k} accuracy and shot groups "
         f"few<{shot_thresholds[0]} <=medium<= {shot_thresholds[1]}<many training images per class."
     )
+    # Without it, `Trainer` loads only a part of the best checkpoint of a ViT and of some other models.
+    translate_saved_names(model)
     trainer: Trainer = Trainer(
         model=model,
         args=training_args,
