@@ -287,6 +287,22 @@ def test_the_hub_gets_a_whole_model_with_the_weights_of_the_best_checkpoint(run,
     assert not torch.allclose(logits, last)
 
 
+@pytest.mark.parametrize(("first", "resumed"), [(5, 5), (1, 5), (5, 1)])
+def test_the_model_card_of_a_resumed_run_has_each_result_under_its_heading(run, uploaded, tmp_path, first, resumed):
+    """Also if the two runs report different metrics: with `eval_top_k=1` there is no top-k accuracy."""
+    run(f"eval_top_k={first}")
+    run(f"eval_top_k={resumed}", "model_push_to_hub=true", f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}")
+
+    [folder] = uploaded
+    lines = (Path(folder) / "README.md").read_text(encoding="utf-8").splitlines()
+    headings, _, *rows = [[cell.strip() for cell in line.split("|")] for line in lines if line.startswith("|")]
+    # The headings are the metrics of the resumed run.
+    assert ("Top2 Accuracy" in headings) is (resumed == 5)
+    assert {len(row) for row in rows} == {len(headings)}
+    # Two evaluations of the first run, and one of the second, which starts `F1_SCORES` again.
+    assert [row[headings.index("F1")] for row in rows] == ["0.5", "0.9", "0.5"]
+
+
 # --------------------------------------------------------------------------------------
 # The adapter alone
 # --------------------------------------------------------------------------------------

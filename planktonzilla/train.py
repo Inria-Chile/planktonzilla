@@ -954,6 +954,13 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         log.info("Test-set evaluation skipped (eval_test=false). Set eval_test=true for a final run.")
 
     if cfg.model_push_to_hub:
+        if resume_checkpoint:
+            # The table of the model card has the headings of its first row, and takes the values of each row in the order of
+            # its keys. The rows read from the checkpoint have their keys in another order than those of this run. They can
+            # have other metrics too, from another version or another `eval_top_k`. So each row gets the keys of the last one.
+            rows = trainer.state.log_history
+            last = next((row for row in reversed(rows) if "eval_loss" in row), {})
+            trainer.state.log_history = [{key: row.get(key, "") for key in last} if "eval_loss" in row else row for row in rows]
         if cfg.get("peft"):
             # The Hub gets a whole model, as from any other run. Given the adapter alone, `from_pretrained` builds the
             # base model with the classes of the base model, and fails to load the head of this one.
