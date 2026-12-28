@@ -1,0 +1,24 @@
+# @package _global_
+
+# ViT-B/16 from OpenAI's CLIP, released as
+# project-oceania/CLIP-ViT-B-16.openai-pt.planktonzilla-pt.
+
+defaults:
+  - paper
+  - _self_
+
+clip_pretrain:
+  model: ViT-B-16
+  pretrained: openai
+  name: CLIP-ViT-B-16.openai-pt.planktonzilla-pt
+
+  # What upstream gives a model whose name holds "vit" when neither is passed, as in the
+  # authors' launcher. Written out because the same architecture named another way (the two
+  # hf-hub: members) gets 0.999 and 1e-8.
+  beta2: 0.98
+  eps: 1.0e-6
+
+  # No force_quick_gelu here (paper.yaml leaves it false), on purpose. OpenAI's weights were
+  # trained with QuickGELU and upstream warns of the mismatch when it loads them into this
+  # GELU model; the released model was fine-tuned that way, its open_clip_config.json has no
+  # `quick_gelu`, and it is how it is loaded for evaluation.

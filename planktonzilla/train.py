@@ -24,7 +24,9 @@ import torch.multiprocessing
 
 torch.multiprocessing.set_sharing_strategy("file_system")
 
+import json
 import os
+from pathlib import Path
 
 import hydra
 import numpy as np
@@ -301,6 +303,145 @@ def should_evaluate_test_split(cfg, training_args) -> bool:
     return bool(training_args.do_eval) and bool(cfg.get("eval_test", False))
 
 
+def check_images_per_step(cfg, training_args) -> int | None:
+    """Refuse a launch whose optimizer step would not see the number of images the configuration fixes.
+
+    `per_device_train_batch_size` does not say how many images a step sees. The `Trainer`
+    multiplies it by the GPUs one process sees (it wraps the model in `torch.nn.DataParallel`),
+    every process of a distributed launch draws a batch of its own, and gradient accumulation
+    adds several batches into one step. So the same command trains another recipe on another
+    allocation, without a word: a preset written for one GPU sees four times its batch on a
+    machine with four, and as many times its batch as `scripts/train.sh` starts processes.
+
+    A configuration that sets `images_per_step` fixes the number. The two presets of the paper
+    set it to 64, the batch size of its Table 6. The number of this launch is computed as the
+    `Trainer` will compute it, from the properties of `TrainingArguments` it reads::
+
+        train_batch_size x world_size x gradient_accumulation_steps
+        train_batch_size = per_device_train_batch_size x max(1, n_gpu)
+
+    `Trainer.__init__` takes `args.train_batch_size`, and `Trainer.get_total_train_batch_size`
+    multiplies it by `args.gradient_accumulation_steps` and `args.world_size`. A launch that
+    gives another number is refused, with each factor and the per-device batch that fits this
+    allocation, or the numbers of devices that can give it when this one cannot.
+
+    What is said here of the `Trainer` was read in transformers 5.27.1, and of accelerate in
+    1.16.0. The product was compared with `Trainer.get_total_train_batch_size` on simulated
+    allocations (tests/test_paper_supervised_batch.py), and with the total train batch size the
+    `Trainer` logs in a `torchrun` of two processes on a CPU.
+
+    Not checked: a configuration without the key (`images_per_step=null` takes it away), and a
+    run that does not train (`training_arguments.do_train=false`).
+
+    Counted:
+
+    * the batch of a device, and the steps of gradient accumulation;
+    * the devices of one process: `n_gpu`, the CUDA devices a process sees when the launch is
+      not distributed, and one in each process of a distributed launch. On a CPU it is zero,
+      which counts as one device: the `Trainer` uses `DataParallel` above one GPU only;
+    * the processes of the launch: `world_size`, the number accelerate found (`torchrun`,
+      `accelerate launch`). On a machine without a GPU, the processes of a `torchrun` are one
+      launch for the `Trainer` only with `training_arguments.use_cpu=true`: without it each
+      of them trains alone, and is counted alone.
+
+    Refused, because each takes the number out of what can be read before the run:
+
+    * `auto_find_batch_size`: the `Trainer` starts again with a smaller batch each time a step
+      runs out of memory, and a run resumed with it takes the batch its checkpoint recorded;
+    * `accelerator_config.split_batches`: the processes then share one batch instead of
+      drawing one each;
+    * `accelerator_config.gradient_accumulation_kwargs` with `num_steps`: the `Trainer` copies
+      it over `gradient_accumulation_steps` when it is created, after this check.
+
+    Not covered, the check being of a full step:
+
+    * the last step of an epoch. With `dataloader_drop_last` false, the default, which the
+      paper's presets leave, a single process ends an epoch on the images that remain, fewer
+      than a batch unless the batch divides the split. Several processes each get a full last
+      batch, completed with images from the start of the epoch (`even_batches` of
+      `accelerator_config`, true by default; seen with accelerate 1.16.0). With gradient
+      accumulation the last step of an epoch can also add fewer batches than the others;
+    * a model spread over the GPUs of a process by a device map: the `Trainer` then sets
+      `n_gpu` to one when it is created, and this check, which comes before, counts them all.
+      `build_model` loads no model that way;
+    * tensor, context or sequence parallelism (`parallelism_config`, DeepSpeed's AutoTP), where
+      several processes work on one batch and the `Trainer` divides `world_size` by their
+      number: this check counts every process. No model of this entry point is split that way.
+
+    Returns:
+        The images of an optimizer step when the launch was checked, None when it was not.
+
+    Raises:
+        ValueError: the launch gives another number than `images_per_step`, sets one of the
+            three options above, or `images_per_step` is not a positive whole number.
+    """
+    declared = cfg.get("images_per_step")
+    if declared is None:
+        return None
+    if not training_args.do_train:
+        log.info("The images per optimizer step are not checked: this run does not train (training_arguments.do_train=false).")
+        return None
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
+        raise ValueError(f"images_per_step is a positive whole number of images, or null for no check: got {declared!r}.")
+
+    fixed = f"The configuration fixes the images per optimizer step at {declared:,} (images_per_step)"
+    unchecked = "images_per_step=null removes the check, and trains another recipe."
+    accelerator = training_args.accelerator_config
+    if training_args.auto_find_batch_size:
+        raise ValueError(
+            f"{fixed}, and training_arguments.auto_find_batch_size=true lets the Trainer lower the batch each time "
+            f"a step runs out of memory, without stopping: the number is then not known before the run. Use "
+            f"training_arguments.auto_find_batch_size=false. {unchecked}"
+        )
+    if accelerator.split_batches:
+        raise ValueError(
+            f"{fixed}, and training_arguments.accelerator_config.split_batches=true makes the processes of a launch "
+            f"share one batch instead of drawing one each, which this check does not count. Leave it false, and give "
+            f"each process its part with training_arguments.per_device_train_batch_size. {unchecked}"
+        )
+    if "num_steps" in (accelerator.gradient_accumulation_kwargs or {}):
+        raise ValueError(
+            f"{fixed}, and training_arguments.accelerator_config.gradient_accumulation_kwargs.num_steps replaces "
+            f"gradient_accumulation_steps when the Trainer is created, after this check. Give the accumulation as "
+            f"training_arguments.gradient_accumulation_steps. {unchecked}"
+        )
+
+    per_device = training_args.per_device_train_batch_size
+    devices = max(1, training_args.n_gpu)
+    processes = training_args.world_size
+    accumulation = training_args.gradient_accumulation_steps
+    images = training_args.train_batch_size * processes * accumulation
+    allocation = f"{devices} device(s) per process x {processes} process(es)"
+    factors = f"per_device_train_batch_size {per_device} x {allocation} x gradient_accumulation_steps {accumulation}"
+    if images == declared:
+        log.info(f"Images per optimizer step: {images:,} ({factors}), as the configuration fixes it (images_per_step).")
+        return images
+
+    everywhere = devices * processes
+    if accumulation >= 1 and declared % (everywhere * accumulation) == 0:
+        fit = (
+            f"On {allocation} with gradient_accumulation_steps {accumulation}, use "
+            f"training_arguments.per_device_train_batch_size={declared // (everywhere * accumulation)}."
+        )
+    elif declared % everywhere == 0:
+        fit = (
+            f"No per-device batch gives it with gradient_accumulation_steps {accumulation} on {allocation}. Without "
+            f"accumulation, use training_arguments.per_device_train_batch_size={declared // everywhere} "
+            f"training_arguments.gradient_accumulation_steps=1."
+        )
+    else:
+        counts = [str(count) for count in range(1, declared + 1) if declared % count == 0]
+        fit = (
+            f"No per-device batch gives it on {allocation}: the number of devices over all processes, {everywhere} "
+            f"here, has to divide it ({' or '.join(filter(None, (', '.join(counts[:-1]), counts[-1])))} do)."
+        )
+    raise ValueError(
+        f"This launch would train with {images:,} images per optimizer step ({factors}), and the configuration fixes "
+        f"it at {declared:,} (images_per_step; the paper's presets declare the batch size of Table 6 there). {fit} "
+        f"{unchecked}"
+    )
+
+
 def freeze_backbone_except_head(model) -> list[str]:
     """Freeze every parameter except the classification head's, and say which survived.
 
@@ -341,6 +482,126 @@ def freeze_backbone_except_head(model) -> list[str]:
         param.requires_grad = name in selected_set
 
     return selected
+
+
+def dataset_slug(name: str) -> str:
+    """A dataset's name as a piece of a run name or of a repository id.
+
+    A Hub id keeps its owner (``org/name`` -> ``org_name``); a local directory gives its last
+    two components (``.../data/paper/experiment`` -> ``paper_experiment``) instead of its whole
+    path.
+    """
+    if os.path.isdir(name):
+        return "_".join(Path(name).resolve().parts[-2:])
+    return name.replace("/", "_")
+
+
+def _is_partial_copy(directory: str) -> bool:
+    """Whether a directory holds a part only of the splits ``pz_paper materialize`` writes.
+
+    Read from the summary that command leaves (``materialize.json``, the ``SUMMARY_FILE`` of
+    ``planktonzilla.paper.experiment_data``), whose ``complete`` is false after a run limited
+    to some shards. Any other directory, or a summary that cannot be read, is not one.
+    """
+    try:
+        summary = json.loads((Path(directory) / "materialize.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(summary, dict) and summary.get("complete") is False
+
+
+def describe_dataset(name: str) -> str:
+    """One log line naming the dataset a run trains on.
+
+    ``name`` is a Hub dataset id or a local directory that ``datasets.load_dataset`` reads,
+    e.g. the splits of the paper written by ``pz_paper materialize``. For a Hub dataset the
+    line carries the name its card gives it and its URL; a local directory, which
+    ``DatasetCard.load`` would take for a repo id and look up on the Hub, is named by its path.
+
+    The card is read for this line only, after the data has been loaded, so a card that cannot
+    be read (no network with a cached dataset, a repository without one, a card without
+    ``dataset_info``) leaves the title out instead of stopping the run.
+
+    A directory that ``pz_paper materialize`` was told to fill in part (``--max-shards``, for
+    a smoke test) is named as such, with a warning: the run goes on, on fewer images than the
+    split has, and nothing else in its log or its checkpoints would say so.
+    """
+    if os.path.isdir(name):
+        if _is_partial_copy(name):
+            log.warning(
+                f"«{name}» holds a part of the images of its splits (`pz_paper materialize --max-shards`): "
+                "a model trained on it is not one trained on the paper's training split."
+            )
+            return f"Dataset «{name}» (local directory, a part of its splits only)."
+        return f"Dataset «{name}» (local directory)."
+    title = ""
+    try:
+        info = DatasetCard.load(name).data.to_dict().get("dataset_info") or {}
+        title = info.get("dataset_name", "") if isinstance(info, dict) else ""
+    except Exception as error:
+        log.warning(f"The card of the dataset «{name}» could not be read ({type(error).__name__}); its title is left out.")
+    return f"Dataset «{name}»" + (f" {title}" if title else "") + f" <https://huggingface.co/datasets/{name}>."
+
+
+def build_model(cfg: DictConfig, id2label: dict, label2id: dict):
+    """Instantiate the classifier a config describes, with its classification head.
+
+    Shared by training and by the evaluation of a trained checkpoint
+    (``planktonzilla.paper.evaluation``), so that both build the same module.
+
+    Args:
+        cfg: The composed training config; reads ``model``, ``num_features`` and the
+            ``head_*`` keys. ``cfg.model.type`` is removed from it (see below).
+        id2label: Class index -> name.
+        label2id: Class name -> index.
+
+    Returns:
+        The model, on the CPU, with pretrained weights and a freshly initialised head.
+    """
+    # FIX-02: explicit cfg.model.type dispatch replaces the broad `except Exception:`
+    # pattern that silently misrouted real dispatch failures into the CLIP branch.
+    # Pop the dispatch field before instantiate() (Hydra would pass it as a kwarg
+    # to the model constructor otherwise — neither HF nor ClipClassifier accept `type=`).
+    OmegaConf.set_struct(cfg.model, False)
+    model_type = cfg.model.pop("type")
+    OmegaConf.set_struct(cfg.model, True)
+
+    if model_type == "hf":
+        model: AutoModelForImageClassification = hydra.utils.instantiate(
+            cfg.model,
+            id2label=id2label,
+            label2id=label2id,
+            num_labels=len(label2id),
+            _convert_="all",
+        )
+    elif model_type == "clip":
+        model: ClipClassifier = hydra.utils.instantiate(
+            cfg.model,
+            num_features=cfg.num_features,
+            id2label=id2label,
+            label2id=label2id,
+            num_labels=len(label2id),
+            _convert_="all",
+        )
+    else:
+        raise ValueError(
+            f"Unknown cfg.model.type: {model_type!r} (expected 'hf' or 'clip'). "
+            f"Add the `type:` field to your model config; see configs/model/default.yaml "
+            f"or configs/model/default_clip.yaml for examples."
+        )
+
+    head_type = str(cfg.get("head_type", "linear")).lower()
+    if head_type == "cosine":
+        head = replace_head_with_cosine(
+            model,
+            scale=cfg.get("head_scale", None),
+            learnable_scale=bool(cfg.get("head_scale_learnable", True)),
+        )
+        log.info(f"Replaced the linear classification head with a cosine head: {head}.")
+    elif head_type != "linear":
+        raise ValueError(f"head_type must be 'linear' or 'cosine', got {head_type!r}")
+
+    return model
 
 
 def build_compute_loss_func(loss_module):
@@ -400,6 +661,27 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     if cfg.get("seed"):
         set_seed(cfg.seed, cfg.get("deterministic", False))
 
+    # A configuration that fixes its images per optimizer step is checked here, before the
+    # dataset is prepared and the model built: neither can change the answer, and a launch
+    # that is refused should not first have every rank convert the splits and load the starting
+    # weights. The numbers of devices and of processes have to be the Trainer's own, which only
+    # a TrainingArguments holds, so one is created for the check and dropped. The run's own is
+    # created further down, where it always was: what a run did before, it does in the same
+    # order, and a configuration without the key does not come through here at all.
+    # Creating a TrainingArguments sets up the devices: the state of accelerate (emptied and
+    # filled again at the second creation), the process group of a distributed launch
+    # (initialised once: accelerate asks torch.distributed.is_initialized first) and CUDA.
+    # Nothing between here and the second creation reads any of them. It draws no random
+    # number (the states of the python, numpy and torch generators were compared before and
+    # after, on a CPU, in one process and in two under torchrun), and it comes after set_seed,
+    # as it always did.
+    if cfg.get("images_per_step") is not None:
+        log.info(
+            f"Counting the images per optimizer step of this launch, which the configuration fixes: "
+            f"images_per_step={cfg.images_per_step}."
+        )
+        check_images_per_step(cfg, hydra.utils.instantiate(cfg.training_arguments, _convert_="all"))
+
     # set proper matmul precision
     # hydra.utils.instantiate(cfg.torch_matmul_precision)
 
@@ -412,55 +694,10 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     log.info(f"Preparing data splits for «{cfg.dataset.name}».")
     dataset_wrapper.prepare_datasets(augmentation)
 
-    dataset_card = DatasetCard.load(cfg.dataset.name)
-    log.info(
-        f"Dataset «{cfg.dataset.name}» {dataset_card.data.dataset_info.get('dataset_name', '')} <https://huggingface.co/datasets/{cfg.dataset.name}>."
-    )
+    log.info(describe_dataset(cfg.dataset.name))
 
     log.info(f"Instantiating base model «{cfg.model._args_[0]}».")
-
-    # FIX-02: explicit cfg.model.type dispatch replaces the broad `except Exception:`
-    # pattern that silently misrouted real dispatch failures into the CLIP branch.
-    # Pop the dispatch field before instantiate() (Hydra would pass it as a kwarg
-    # to the model constructor otherwise — neither HF nor ClipClassifier accept `type=`).
-    OmegaConf.set_struct(cfg.model, False)
-    model_type = cfg.model.pop("type")
-    OmegaConf.set_struct(cfg.model, True)
-
-    if model_type == "hf":
-        model: AutoModelForImageClassification = hydra.utils.instantiate(
-            cfg.model,
-            id2label=dataset_wrapper.id2label,
-            label2id=dataset_wrapper.label2id,
-            num_labels=len(dataset_wrapper.label2id),
-            _convert_="all",
-        )
-    elif model_type == "clip":
-        model: ClipClassifier = hydra.utils.instantiate(
-            cfg.model,
-            num_features=cfg.num_features,
-            id2label=dataset_wrapper.id2label,
-            label2id=dataset_wrapper.label2id,
-            num_labels=len(dataset_wrapper.label2id),
-            _convert_="all",
-        )
-    else:
-        raise ValueError(
-            f"Unknown cfg.model.type: {model_type!r} (expected 'hf' or 'clip'). "
-            f"Add the `type:` field to your model config; see configs/model/default.yaml "
-            f"or configs/model/default_clip.yaml for examples."
-        )
-
-    head_type = str(cfg.get("head_type", "linear")).lower()
-    if head_type == "cosine":
-        head = replace_head_with_cosine(
-            model,
-            scale=cfg.get("head_scale", None),
-            learnable_scale=bool(cfg.get("head_scale_learnable", True)),
-        )
-        log.info(f"Replaced the linear classification head with a cosine head: {head}.")
-    elif head_type != "linear":
-        raise ValueError(f"head_type must be 'linear' or 'cosine', got {head_type!r}")
+    model = build_model(cfg, dataset_wrapper.id2label, dataset_wrapper.label2id)
 
     if cfg.get("peft"):
         log.info("Adding LoRA adapter(s).")
@@ -491,7 +728,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             + "_"
             + model.name_or_path.replace("/", "_")
             + "_"
-            + cfg.dataset.name.replace("/", "_")
+            + dataset_slug(cfg.dataset.name)
         )
         # training_args.hub_token = cfg.hf_token
         training_args.hub_private_repo = cfg.model_push_as_private
@@ -538,7 +775,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
 
     log.info(f"Logging metrics and/or models to: {report_to}.")
     training_args.report_to = report_to or "none"
-    training_args.run_name = model.name_or_path.replace("/", "_") + "__" + cfg.dataset.name.replace("/", "_")
+    training_args.run_name = model.name_or_path.replace("/", "_") + "__" + dataset_slug(cfg.dataset.name)
 
     log.info("Instantiating trainer.")
     top_k = int(cfg.get("eval_top_k", 5))
@@ -580,6 +817,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         if training_args.do_eval:
             log.info("Evaluating on validation set.")
             val_metrics = trainer.evaluate(dataset_wrapper.dataset[dataset_wrapper.val_split_name], metric_key_prefix="val")
+            # Written to the log because the Trainer prints evaluation metrics only while its
+            # training progress bar is open: without a tracker these would be shown nowhere.
+            log.info(f"Validation metrics of the model kept at the end of training: {val_metrics}")
     else:
         log.info("Training skipped as per training arguments, set training_arguments.do_train=true to change this.")
 
@@ -593,6 +833,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             "these numbers is what makes them stop meaning anything. Use the validation split to iterate."
         )
         test_metrics = trainer.evaluate(dataset_wrapper.dataset[dataset_wrapper.test_split_name], metric_key_prefix="test")
+        log.info(f"Test metrics: {test_metrics}")
     else:
         log.info("Test-set evaluation skipped (eval_test=false). Set eval_test=true for a final run.")
 

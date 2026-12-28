@@ -1,0 +1,19 @@
+# @package _global_
+
+# ViT-L/14 from BioCLIP 2 (imageomics/bioclip-2), released as
+# project-oceania/CLIP-ViT-L-14.bioclip2-pt.planktonzilla-pt.
+
+defaults:
+  - paper
+  - _self_
+
+clip_pretrain:
+  # The architecture and the starting weights both come from the Hub repo, so there is no
+  # `pretrained`.
+  model: hf-hub:imageomics/bioclip-2
+  name: CLIP-ViT-L-14.bioclip2-pt.planktonzilla-pt
+
+  # What upstream gives a model whose name does not hold "vit" when neither is passed, and
+  # this name does not: the same ViT-L/14 as paper_vit_l14_laion2b, with another Adam.
+  beta2: 0.999
+  eps: 1.0e-8

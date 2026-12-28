@@ -39,17 +39,21 @@ Prerequisites:
     itself with the file wanted and where to get it.
 
   - Internet access for the WHOI and EcoTaxa APIs. EcoTaxa objects in private
-    projects do not return metadata and stay null.
+    projects do not return metadata and stay null. What the two services answered is
+    counted for each source (``FetchReport``) and logged when the source is done: a
+    request that fails leaves its fields empty and the build goes on.
 """
 
 import concurrent.futures
 import json
 import os
 import shutil
+import threading
 from collections import Counter
 from datetime import datetime
 from functools import lru_cache, partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import hydra
 import numpy as np
@@ -301,6 +305,121 @@ def retrieve_ecotaxa_metadata(obj_id, session: requests.Session | None = None) -
     return info
 
 
+# Counting what the services answered
+#
+# What a response becomes is decided by the two fetchers above, and is frozen: a request
+# that fails leaves NaN and the build goes on (KI-1 and KI-2 in utils/KNOWN_ISSUES.md). So
+# nothing below changes a value. It counts the requests as they go past, because a row left
+# NaN by a service that no longer knows an id cannot be told from a row whose object has no
+# position. In December 2026 EcoTaxa answered 404 for every object id of the published
+# dataset that was tried, 56 of 56 over four sources. If it answers the others alike, a
+# rebuild writes 7.5 million rows without the coordinates they have there, and ends with
+# "Process completed!".
+FETCH_OUTCOMES = ("ok", "not_found", "other_status", "transport_error")
+
+
+class FetchReport:
+    """What a metadata service answered to the requests of one source, counted by outcome.
+
+    One count per GET: ``ok`` for a 200, ``not_found`` for a 404, ``other_status`` for any
+    other answer and ``transport_error`` for a request that got none (a timeout, a refused
+    connection). EcoTaxa is asked once per image and WHOI twice per bin. ``ok`` says that the
+    service answered, not that its answer held every field.
+    """
+
+    # Enough requests to tell a service that knows none of the ids from an unlucky start, and
+    # few enough to say so at the start of a source that takes hours.
+    EARLY_WARNING_AFTER = 100
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: Counter = Counter()
+
+    def __reduce__(self) -> tuple:
+        # A pickled copy is an empty report. The redefiner that holds this one is pickled with
+        # the function of each `map` that reads it: into the worker processes, which send no
+        # request, and into the cache key of the step, which the counts must not change.
+        return (FetchReport, ())
+
+    def observe(self, session: requests.Session) -> "_ObservedSession":
+        """Return ``session`` wrapped so that every GET it sends is counted here."""
+        return _ObservedSession(session, self)
+
+    def record(self, outcome: str, url: str) -> None:
+        """Count one request, and warn once when the first ``EARLY_WARNING_AFTER`` brought no 200 at all.
+
+        Args:
+            outcome: One of ``FETCH_OUTCOMES``.
+            url: The address that was asked; only its host is used, to name the service in the warning.
+        """
+        with self._lock:
+            self._counts[outcome] += 1
+            none_answered = sum(self._counts.values()) == self.EARLY_WARNING_AFTER and not self._counts["ok"]
+            tally = self._tally() if none_answered else ""
+        if none_answered:
+            logger.warning(
+                f"{urlsplit(url).netloc} has answered none of the first {self.EARLY_WARNING_AFTER} metadata requests of "
+                f"this source with a 200 ({tally}). Its rows are being written without the values the service is asked "
+                f"for, and the build goes on as it always has: stop it now if that is not what you want."
+            )
+
+    @property
+    def requests(self) -> int:
+        """How many requests were sent."""
+        with self._lock:
+            return sum(self._counts.values())
+
+    @property
+    def failures(self) -> int:
+        """How many requests were not answered with a 200."""
+        with self._lock:
+            return sum(self._counts.values()) - self._counts["ok"]
+
+    def as_dict(self) -> dict:
+        """Return ``{"requests": n, "ok": ..., "not_found": ..., "other_status": ..., "transport_error": ...}``."""
+        with self._lock:
+            return {"requests": sum(self._counts.values()), **{outcome: self._counts[outcome] for outcome in FETCH_OUTCOMES}}
+
+    def summary(self) -> str:
+        """Return the counts as one line of text."""
+        with self._lock:
+            return self._tally()
+
+    def _tally(self) -> str:
+        counts = ", ".join(f"{self._counts[outcome]:,} {outcome.replace('_', ' ')}" for outcome in FETCH_OUTCOMES)
+        return f"{sum(self._counts.values()):,} requests: {counts}"
+
+    def log(self, source: str) -> None:
+        """Log the counts for ``source``, as a warning when a request failed: its rows then lack values."""
+        line = f"Metadata requests for «{source}»: {self.summary()}."
+        if self.failures:
+            logger.warning(f"{line} A request that is not answered with a 200 leaves the fields it fills empty.")
+        else:
+            logger.info(line)
+
+
+class _ObservedSession:
+    """A session whose GETs are counted in a :class:`FetchReport` on their way through.
+
+    The response, or the exception, reaches the fetcher exactly as the session produced it.
+    """
+
+    def __init__(self, session: requests.Session, report: FetchReport) -> None:
+        self._session = session
+        self._report = report
+
+    def get(self, url: str, **kwargs) -> requests.Response:
+        """Send the GET through the session, count how it ended, and hand back what the session gave."""
+        try:
+            response = self._session.get(url, **kwargs)
+        except Exception:
+            self._report.record("transport_error", url)
+            raise
+        status = response.status_code
+        self._report.record("ok" if status == 200 else "not_found" if status == 404 else "other_status", url)
+        return response
+
+
 # Assigning taxonomy, IDs and metadata
 def _taxonomy_row(example, *, class_names, n_splits, dataset_name, lookup, lookup_cols, license_fields):
     """Map one example to its dataset/original_label/original_path + taxonomy fields.
@@ -378,6 +497,9 @@ class RedefineDataset:
             "Depth_min",
             "timestamp",
         ]
+
+        # Filled by the redefiners that ask a service (EcoTaxa, WHOI); it stays empty for the others.
+        self.fetch_report = FetchReport()
 
     # _norm and _build_lookup were hoisted to module level as _norm /
     # build_taxonomy_lookup so the re-sync path shares one CSV reader; these keep the
@@ -639,6 +761,9 @@ class RedefineDataset:
 
             parts.append(ds)
 
+        if self.fetch_report.requests:
+            self.fetch_report.log(dataset_name)
+
         return concatenate_datasets(parts)
 
 
@@ -649,7 +774,7 @@ class EcoTaxaRedefiner(RedefineDataset):
         ids = [path.split("/")[-1].split(".")[0] for path in ds["original_path"]]
 
         with requests.Session() as session:
-            func = partial(retrieve_ecotaxa_metadata, session=session)
+            func = partial(retrieve_ecotaxa_metadata, session=self.fetch_report.observe(session))
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_proc) as executor:
                 raw = list(tqdm(executor.map(func, ids), total=len(ids), desc="Metadata EcoTaxa"))
 
@@ -690,8 +815,9 @@ class WHOIRedefiner(RedefineDataset):
         # A bin groups many images, so we query once per bin.
         bin_lookup = {}
         with requests.Session() as session:
+            observed = self.fetch_report.observe(session)
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_proc) as executor:
-                futures = {executor.submit(retrieve_whoi_metadata, bin_id, session): bin_id for bin_id in bin_ids}
+                futures = {executor.submit(retrieve_whoi_metadata, bin_id, observed): bin_id for bin_id in bin_ids}
                 for future in tqdm(
                     concurrent.futures.as_completed(futures),
                     total=len(futures),
@@ -1376,6 +1502,12 @@ def main(cfg: DictConfig) -> None:
 
     logger.info(f"Saving consolidated Planktonzilla dataset to {output_path} (HF repo id: {cfg.repo_id}).")
     ds.save_to_disk(output_path)
+    # The report beside the dataset is about the dataset saved there: without this, the one an earlier build left
+    # would be read as the report of these rows by the next `pz_planktonzilla base=local`. Imported here because
+    # that module imports this one.
+    from planktonzilla.planktonzilla_dataset.make_planktonzilla import report_metadata_fetches
+
+    report_metadata_fetches({name: ds_cfg["redefiner"].fetch_report for name, ds_cfg in datasets_configs.items()}, output_path)
 
     if cfg.get("push_to_hub", False):
         logger.info(f"Pushing consolidated Planktonzilla dataset to HuggingFace Hub as «{cfg.repo_id}».")

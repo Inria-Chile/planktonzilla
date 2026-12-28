@@ -1,0 +1,195 @@
+{
+ "_about": "Answers of the EcoTaxa API (taxon_set/query) on 2026-12-27 for three taxa and their ancestors, trimmed to the fields the tool reads.",
+ "taxa": {
+  "1": {
+   "id": 1,
+   "name": "Biota",
+   "display_name": "Biota",
+   "type": "P",
+   "rank": "Superdomain",
+   "aphia_id": 1,
+   "lineage": [
+    "Biota"
+   ],
+   "id_lineage": [
+    1
+   ]
+  },
+  "5": {
+   "id": 5,
+   "name": "Harosa",
+   "display_name": "Harosa",
+   "type": "P",
+   "rank": "Subkingdom",
+   "aphia_id": 582419,
+   "lineage": [
+    "Harosa",
+    "Chromista",
+    "Biota"
+   ],
+   "id_lineage": [
+    5,
+    100002,
+    1
+   ]
+  },
+  "342": {
+   "id": 342,
+   "name": "Rhizaria",
+   "display_name": "Rhizaria",
+   "type": "P",
+   "rank": "Infrakingdom",
+   "aphia_id": 582420,
+   "lineage": [
+    "Rhizaria",
+    "Harosa",
+    "Chromista",
+    "Biota"
+   ],
+   "id_lineage": [
+    342,
+    5,
+    100002,
+    1
+   ]
+  },
+  "2367": {
+   "id": 2367,
+   "name": "Animalia",
+   "display_name": "Animalia",
+   "type": "P",
+   "rank": "Kingdom",
+   "aphia_id": 2,
+   "lineage": [
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    2367,
+    1
+   ]
+  },
+  "11517": {
+   "id": 11517,
+   "name": "Arthropoda",
+   "display_name": "Arthropoda",
+   "type": "P",
+   "rank": "Phylum",
+   "aphia_id": 1065,
+   "lineage": [
+    "Arthropoda",
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    11517,
+    2367,
+    1
+   ]
+  },
+  "12846": {
+   "id": 12846,
+   "name": "Crustacea",
+   "display_name": "Crustacea",
+   "type": "P",
+   "rank": "Subphylum",
+   "aphia_id": 1066,
+   "lineage": [
+    "Crustacea",
+    "Arthropoda",
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    12846,
+    11517,
+    2367,
+    1
+   ]
+  },
+  "25828": {
+   "id": 25828,
+   "name": "Copepoda",
+   "display_name": "Copepoda<Multicrustacea",
+   "type": "P",
+   "rank": "Class",
+   "aphia_id": 1080,
+   "lineage": [
+    "Copepoda",
+    "Multicrustacea",
+    "Crustacea",
+    "Arthropoda",
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    25828,
+    100016,
+    12846,
+    11517,
+    2367,
+    1
+   ]
+  },
+  "85116": {
+   "id": 85116,
+   "name": "nauplii",
+   "display_name": "nauplii<Crustacea",
+   "type": "M",
+   "rank": null,
+   "aphia_id": null,
+   "lineage": [
+    "nauplii",
+    "Crustacea",
+    "Arthropoda",
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    85116,
+    12846,
+    11517,
+    2367,
+    1
+   ]
+  },
+  "100002": {
+   "id": 100002,
+   "name": "Chromista",
+   "display_name": "Chromista",
+   "type": "P",
+   "rank": "Kingdom",
+   "aphia_id": 7,
+   "lineage": [
+    "Chromista",
+    "Biota"
+   ],
+   "id_lineage": [
+    100002,
+    1
+   ]
+  },
+  "100016": {
+   "id": 100016,
+   "name": "Multicrustacea",
+   "display_name": "Multicrustacea",
+   "type": "P",
+   "rank": "Superclass",
+   "aphia_id": 845959,
+   "lineage": [
+    "Multicrustacea",
+    "Crustacea",
+    "Arthropoda",
+    "Animalia",
+    "Biota"
+   ],
+   "id_lineage": [
+    100016,
+    12846,
+    11517,
+    2367,
+    1
+   ]
+  }
+ }
+}

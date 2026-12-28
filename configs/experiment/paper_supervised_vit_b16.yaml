@@ -1,0 +1,36 @@
+# @package _global_
+
+# The supervised ViT-B/16 classifier of the paper (arXiv:2606.00080, section 3.1, Tables 2
+# and 6, Figure 4): the visual tower of OpenAI's CLIP ViT-B/16 with a linear head over the
+# taxonomic lineages, fine-tuned on the training split for 20 epochs, the epoch with the
+# highest validation Macro-F1 kept.
+#
+# Run with (after `pz_paper materialize`):
+#   pz_train experiment=paper_supervised_vit_b16
+# and evaluate the result with:
+#   pz_paper evaluate --model supervised-vit-b-16 --checkpoint <the run's output directory>
+#
+# Inherits configs/experiment/default.yaml. See docs/REPRODUCING_THE_PAPER.md.
+
+defaults:
+  - default.yaml
+  - override /dataset: planktonzilla_paper.yaml
+  - override /model: vit-base-clip-224-openai.yaml
+  - override /augmentation: default.yaml
+  - override /training_arguments: paper_supervised.yaml
+
+# Table 6 "Batch size", read as the number of images one optimizer step sees over every device
+# and every process of the launch. `pz_train` computes that number as the Trainer will,
+#   per_device_train_batch_size x devices of a process x processes x gradient_accumulation_steps
+# and refuses the launch when it is another one, before the dataset is prepared and the model
+# built, with the per-device batch that fits (16 on four GPUs, in one process or in four). The
+# preset is the form for one process on one GPU. `images_per_step=null` removes the check, and
+# trains another recipe.
+images_per_step: 64
+
+# The paper does not give the numeric precision. fp16 is what the training defaults said when
+# the paper's runs were made; today's default of this key (`auto`) asks for bf16 on the H100s
+# the paper used. Pinned so that the record of the run does not move with the default. The
+# training arguments of the preset say fp16 as well (`fp16: true`, from default.yaml): to train in
+# another precision, change both.
+precision: fp16

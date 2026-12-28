@@ -1,0 +1,20 @@
+# @package _global_
+
+# ViT-B/16 from BioCLIP (imageomics/bioclip), released as
+# project-oceania/CLIP-ViT-B-16.bioclip-pt.planktonzilla-pt.
+
+defaults:
+  - paper
+  - _self_
+
+clip_pretrain:
+  # The architecture and the starting weights both come from the Hub repo, so there is no
+  # `pretrained`. The spelling is that of the authors' run (the directory their notebook
+  # reads a checkpoint from is named ...-model_hf-hub:imageomics-bioclip-...).
+  model: hf-hub:imageomics/bioclip
+  name: CLIP-ViT-B-16.bioclip-pt.planktonzilla-pt
+
+  # What upstream gives a model whose name does not hold "vit" when neither is passed, and
+  # this name does not: the same ViT-B/16 as paper_vit_b16_openai, with another Adam.
+  beta2: 0.999
+  eps: 1.0e-8
