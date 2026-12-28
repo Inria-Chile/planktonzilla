@@ -92,6 +92,11 @@ eval_top_k: 5
 # a small cost to the head is distinguishable from noise in macro-F1.
 eval_shot_thresholds: [20, 100]
 
+# The metric that `pz_train` returns to a hyperparameter sweep, by the name it has in the log: val_f1,
+# val_accuracy... A search needs one (hparams_search=optuna sets it). A sweep over listed values,
+# `pz_train -m training_arguments.learning_rate=1e-4,1e-3`, only logs it.
+optimized_metric: null
+
 # Seed for random number generators in pytorch, numpy and python.random
 seed: ${dataset.split_seed}
 
