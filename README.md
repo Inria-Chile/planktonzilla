@@ -989,6 +989,9 @@ uv run pz_train dataset=isiisnet model=resnet18
 # Use specialized loss for imbalanced data
 uv run pz_train dataset=isiisnet model=resnet50 custom_loss=focal
 
+# Train a LoRA adapter and a new head on a frozen ViT. The checkpoints hold those two alone, the Hub gets a whole model
+uv run pz_train dataset=isiisnet model=vit-base peft=vit-base
+
 # Override training parameters
 uv run pz_train dataset=isiisnet model=resnet18 training_arguments.num_train_epochs=10 training_arguments.learning_rate=1e-4
 ```

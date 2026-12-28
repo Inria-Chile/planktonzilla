@@ -1,0 +1,303 @@
+"""
+(c) Inria
+
+Tests of training with LoRA: what `pz_train model=vit-base peft=vit-base` does, from the first step to the upload.
+
+Such a run failed in three places, each of which hid the next one. The config named layers that the ViT of recent
+versions of transformers does not have. The first checkpoint could not be saved, because the config of the adapter
+held a list of OmegaConf's own type. And the best checkpoint could not be loaded after the last step, because the
+model was not a `PeftModel`. So most of what follows are whole runs.
+
+They train a ViT of a few thousand random weights on images made up here. They need no network, and they stay on
+the CPU.
+"""
+
+import random
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import transformers
+from accelerate.state import AcceleratorState
+from datasets import ClassLabel, Dataset, DatasetDict, Features, Image
+from huggingface_hub import DatasetCard, HfApi, RepoUrl
+from hydra import compose, initialize
+from omegaconf import OmegaConf
+from peft import PeftModel, get_peft_model_state_dict
+from PIL import Image as PILImage
+from safetensors.torch import load_file
+from torch import nn
+from transformers import AutoModelForImageClassification, Trainer, TrainerCallback, ViTConfig, ViTForImageClassification
+
+from planktonzilla import train
+from planktonzilla.clip_model import ClipClassifier
+
+# What the ViT calls the query and value layers: the first two in transformers 5.3 to 5.8, the others since 5.9.
+QUERY_AND_VALUE = ("query", "value", "q_proj", "v_proj")
+
+# The F1 score each evaluation of a run reports, whatever the model learned: one after each of 3 epochs, then one on
+# the validation split and one on the test split. The best checkpoint is neither the first one nor the last.
+F1_SCORES = (0.5, 0.9, 0.1, 0.0, 0.0)
+
+
+# --------------------------------------------------------------------------------------
+# Whole runs
+# --------------------------------------------------------------------------------------
+
+
+class Observer(TrainerCallback):
+    """Notes the weights that training starts from, and the names of those it trains."""
+
+    def on_train_begin(self, args, state, control, model, **kwargs):
+        self.start = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+        self.trained = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+
+
+@pytest.fixture(scope="module")
+def base_model(tmp_path_factory):
+    """A tiny ViT with random weights, saved where `from_pretrained` can read it.
+
+    It has 5 classes and the images below have 2, so every run gives it a new head, as it does a real backbone.
+    """
+    path = tmp_path_factory.mktemp("base_model")
+    config = ViTConfig(
+        hidden_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=32,
+        image_size=16,
+        patch_size=8,
+        num_labels=5,
+    )
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        ViTForImageClassification(config).save_pretrained(path)
+    return path
+
+
+def made_up_images(per_class: int) -> Dataset:
+    """`per_class` dark images of one class and as many bright ones of another."""
+    rng = np.random.default_rng(0)
+    pixels = [rng.integers(low, low + 128, (16, 16, 3), dtype=np.uint8) for low in (0, 128) for _ in range(per_class)]
+    return Dataset.from_dict(
+        {"image": [PILImage.fromarray(p) for p in pixels], "label": [0] * per_class + [1] * per_class},
+        features=Features({"image": Image(), "label": ClassLabel(names=["copepod", "diatom"])}),
+    )
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path, base_model):
+    """`run(*overrides)`: what `pz_train model=vit-base peft=vit-base` does with these overrides, 3 epochs of 4 steps."""
+    splits = {"train": made_up_images(8), "validation": made_up_images(2), "test": made_up_images(2)}
+    card = DatasetCard("---\ndataset_info:\n  dataset_name: made up\n---\n")
+    monkeypatch.setattr("planktonzilla.dataset.load_dataset", lambda *args, **kwargs: DatasetDict(splits))
+    monkeypatch.setattr(DatasetCard, "load", lambda name: card)
+    monkeypatch.setattr(train, "validate_environment", lambda cfg=None: None)
+
+    build_compute_metrics = train.build_compute_metrics
+
+    def with_scripted_f1(*args, **kwargs):
+        compute_metrics, scores = build_compute_metrics(*args, **kwargs), iter(F1_SCORES)
+        return lambda prediction: {**compute_metrics(prediction), "f1": next(scores)}
+
+    monkeypatch.setattr(train, "build_compute_metrics", with_scripted_f1)
+
+    def launch(*overrides):
+        observer = Observer()
+        monkeypatch.setattr(train, "Trainer", partial(Trainer, callbacks=[observer]))
+        with initialize(config_path="../configs", version_base="1.3"):
+            cfg = compose(
+                "train",
+                overrides=[
+                    "model=vit-base",
+                    "peft=vit-base",
+                    f"model._args_=[{base_model}]",
+                    "img_size=16",
+                    f"paths.output_dir={tmp_path}",
+                    "extras.print_config=false",
+                    "extras.ignore_warnings=false",
+                    # The same run on a machine with GPUs, where `Trainer` would multiply the batch by their number.
+                    "+training_arguments.use_cpu=true",
+                    "training_arguments.fp16=false",
+                    "precision=fp32",
+                    "training_arguments.num_train_epochs=3",
+                    "training_arguments.per_device_train_batch_size=4",
+                    "training_arguments.warmup_steps=1",
+                    "training_arguments.learning_rate=1e-2",
+                    "training_arguments.dataloader_num_workers=0",
+                    "training_arguments.dataloader_persistent_workers=false",
+                    *overrides,
+                ],
+            )
+        observer.metrics, objects = train.train(cfg)
+        observer.trainer = objects["trainer"]
+        return observer
+
+    generators = (random.getstate(), np.random.get_state(), torch.get_rng_state())  # noqa: NPY002
+    yield launch
+    # A run seeds the global generators and fills the state accelerate keeps for the process. Both are put back, so
+    # that no later test depends on having run after these.
+    random.setstate(generators[0])
+    np.random.set_state(generators[1])  # noqa: NPY002
+    torch.set_rng_state(generators[2])
+    AcceleratorState._reset_state(reset_partial_state=True)
+
+
+def assert_ends_on_its_best_checkpoint(lora):
+    """The adapter and the head have the weights the best checkpoint holds, not those of the last step."""
+    best = Path(lora.trainer.state.best_model_checkpoint)
+    assert (best.name, lora.trainer.state.global_step) == ("checkpoint-8", 12)
+
+    weights = get_peft_model_state_dict(lora.trainer.model)
+    in_the_best = load_file(best / "adapter_model.safetensors")
+    in_the_last = load_file(best.with_name("checkpoint-12") / "adapter_model.safetensors")
+    assert weights.keys() == in_the_best.keys() == in_the_last.keys()
+    assert {"base_model.model.classifier.weight", "base_model.model.classifier.bias"} <= weights.keys()
+    assert all(torch.equal(weights[name], tensor) for name, tensor in in_the_best.items())
+    assert not any(torch.equal(weights[name], tensor) for name, tensor in in_the_last.items())
+
+
+# `configs/model/vit-base.yaml` sets it to true. It must not freeze the adapter with the rest.
+@pytest.mark.parametrize("freeze_backbone", ["true", "false"])
+def test_a_run_trains_the_adapter_and_the_head_and_ends_on_its_best_checkpoint(run, base_model, freeze_backbone):
+    lora = run(f"freeze_backbone={freeze_backbone}", "eval_test=true")
+
+    model = lora.trainer.model
+    assert isinstance(model, PeftModel)
+    assert_ends_on_its_best_checkpoint(lora)
+
+    layers = [name for name, _ in ViTForImageClassification.from_pretrained(base_model).named_modules()]
+    adapted = [name for name in layers if name.endswith(QUERY_AND_VALUE)]
+    assert len(adapted) == 4, "the query and the value of 2 blocks"
+    assert lora.trained == {
+        *(f"base_model.model.{layer}.lora_{half}.default.weight" for layer in adapted for half in "AB"),
+        *(f"base_model.model.classifier.modules_to_save.default.{name}" for name in ("weight", "bias")),
+    }
+    moved = {name for name, parameter in model.named_parameters() if not torch.equal(parameter, lora.start[name])}
+    assert moved == lora.trained
+
+    assert {"train_loss", "val_loss", "test_loss"} <= lora.metrics.keys()
+
+
+def test_the_layers_can_be_chosen_on_the_command_line(run):
+    """`all-linear` is every linear layer but the head, which is trained as a whole."""
+    lora = run("peft.lora-1.target_modules=all-linear")
+
+    assert_ends_on_its_best_checkpoint(lora)
+    # 4 of the attention and 2 of the MLP in each of 2 blocks, with 2 matrices each. And the head: weight and bias.
+    assert len(lora.trained) == 6 * 2 * 2 + 2
+
+
+def test_a_run_without_an_adapter_still_freezes_the_backbone(run):
+    assert run("peft=default", "freeze_backbone=true").trained == {"classifier.weight", "classifier.bias"}
+
+
+@pytest.fixture
+def uploaded(monkeypatch):
+    """The folders that `Trainer.push_to_hub` would have sent to the Hub."""
+    folders = []
+
+    def upload_folder(*args, folder_path, **kwargs):
+        folders.append(folder_path)
+
+    # Methods of `HfApi`, which older versions of transformers import into the module of `Trainer` as functions.
+    for owner in (HfApi, transformers.trainer):
+        url = RepoUrl("https://huggingface.co/project-oceania/made-up")
+        monkeypatch.setattr(owner, "create_repo", lambda *args, **kwargs: url, raising=False)
+        monkeypatch.setattr(owner, "upload_folder", upload_folder, raising=False)
+    return folders
+
+
+def test_the_hub_gets_a_whole_model_with_the_weights_of_the_best_checkpoint(run, uploaded, base_model):
+    """The README has users load a published model with `from_pretrained`, however it was trained."""
+    lora = run("model_push_to_hub=true")
+
+    [folder] = uploaded
+    published = AutoModelForImageClassification.from_pretrained(folder)
+    assert published.config.id2label == {0: "copepod", 1: "diatom"}
+
+    def with_the_adapter_of(checkpoint):
+        base = AutoModelForImageClassification.from_pretrained(base_model, num_labels=2, ignore_mismatched_sizes=True)
+        return PeftModel.from_pretrained(base, Path(folder) / checkpoint)
+
+    images = torch.rand(4, 3, 16, 16)
+    with torch.no_grad():
+        logits, best, last = (
+            model.eval()(images).logits
+            for model in (published, with_the_adapter_of("checkpoint-8"), with_the_adapter_of("checkpoint-12"))
+        )
+    assert Path(lora.trainer.state.best_model_checkpoint).name == "checkpoint-8"
+    torch.testing.assert_close(logits, best)
+    assert not torch.allclose(logits, last)
+
+
+# --------------------------------------------------------------------------------------
+# The adapter alone
+# --------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def adapters():
+    """The `peft` group of the config, as `peft=vit-base` sets it."""
+    with initialize(config_path="../configs", version_base="1.3"):
+        return compose("train", overrides=["peft=vit-base"]).peft
+
+
+def attention(*names: str) -> nn.Module:
+    """The layers of one attention block, under these names."""
+    block = nn.Module()
+    for name in names:
+        block.add_module(name, nn.Linear(8, 8))
+    return block
+
+
+def hugging_face_model(*names: str) -> nn.Module:
+    model = nn.Module()
+    model.attention = attention(*names)
+    model.classifier = nn.Linear(8, 2)
+    return model
+
+
+def clip_model(sequential: bool) -> ClipClassifier:
+    """A `ClipClassifier` in either of its two shapes, without the weights of a CLIP."""
+    model = object.__new__(ClipClassifier)
+    nn.Module.__init__(model)
+    visual = attention("q_proj", "k_proj", "v_proj")
+    if sequential:
+        model.model = nn.Sequential(visual, nn.Linear(8, 2))
+    else:
+        visual.head = nn.Linear(8, 2)
+        model.model = visual
+    return model
+
+
+@pytest.mark.parametrize(
+    ("build", "adapted", "head"),
+    [
+        (lambda: hugging_face_model("query", "key", "value"), ("attention.query", "attention.value"), "classifier"),
+        (lambda: hugging_face_model("q_proj", "k_proj", "v_proj"), ("attention.q_proj", "attention.v_proj"), "classifier"),
+        (lambda: clip_model(sequential=True), ("model.0.q_proj", "model.0.v_proj"), "model.1"),
+        (lambda: clip_model(sequential=False), ("model.q_proj", "model.v_proj"), "model.head"),
+    ],
+    ids=["transformers-5.3-to-5.8", "transformers-from-5.9", "clip-open_clip-path", "clip-timm-path"],
+)
+def test_the_shipped_adapter_fits_every_model_shape(adapters, build, adapted, head):
+    """Query and value are adapted under either name, and the head is found, trained and saved with them."""
+    model = train.add_adapter(build(), adapters)
+
+    trained = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    assert trained == {
+        *(f"base_model.model.{layer}.lora_{half}.default.weight" for layer in adapted for half in "AB"),
+        *(f"base_model.model.{head}.modules_to_save.default.{name}" for name in ("weight", "bias")),
+    }
+    assert {f"base_model.model.{head}.weight", f"base_model.model.{head}.bias"} <= get_peft_model_state_dict(model).keys()
+
+
+def test_several_adapters_are_refused(adapters):
+    """`Trainer` would load only the first of them from the best checkpoint."""
+    two = OmegaConf.create({"lora-1": adapters["lora-1"], "lora-2": adapters["lora-1"]})
+
+    with pytest.raises(ValueError, match="trains one adapter, but `peft` describes 2: lora-1, lora-2"):
+        train.add_adapter(hugging_face_model("q_proj", "v_proj"), two)
