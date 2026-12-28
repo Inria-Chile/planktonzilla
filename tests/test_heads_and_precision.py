@@ -8,6 +8,7 @@ training-architecture work. Each defaults to the previous behaviour, so the test
 that the new path works and that the old one is untouched.
 """
 
+import copy
 import logging
 import os
 import re
@@ -20,10 +21,11 @@ import torch.nn.functional as F  # noqa: N812
 from hydra import compose, initialize
 from hydra.errors import InstantiationException
 from omegaconf import OmegaConf
+from transformers import AutoModelForImageClassification, ViTConfig
 from transformers.modeling_outputs import ImageClassifierOutputWithNoAttention
 
 from planktonzilla.clip_model import ClipClassifier
-from planktonzilla.heads import DEFAULT_SCALE, MAX_SCALE, CosineClassifier, replace_head_with_cosine
+from planktonzilla.heads import DEFAULT_SCALE, MAX_SCALE, CosineClassifier, fold_cosine_head, replace_head_with_cosine
 from planktonzilla.train import resolve_precision, train, warn_if_label_smoothing_is_ignored
 
 # --------------------------------------------------------------------------------------
@@ -172,6 +174,75 @@ def test_frozen_head_still_trains_its_weight():
 
     assert head.weight.grad is not None
     assert head.log_scale.grad is None
+
+
+# `from_pretrained` builds a model from its config, which says nothing of a cosine head: it puts the class weights into a
+# linear head as they are. So a model is published with a linear head, which holds the normalisation and the temperature.
+
+
+def _tiny_vit():
+    config = ViTConfig(
+        hidden_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=32,
+        image_size=16,
+        patch_size=8,
+        num_labels=50,
+    )
+    return AutoModelForImageClassification.from_config(config)
+
+
+@pytest.mark.parametrize("scale", [2.0, 10 * MAX_SCALE], ids=["free", "clamped"])
+def test_a_folded_head_predicts_the_same_classes_when_from_pretrained_has_loaded_it(tmp_path, scale):
+    torch.manual_seed(0)
+    trained = _tiny_vit()
+    head = replace_head_with_cosine(trained, scale=scale)
+    with torch.no_grad():
+        # The norm of the weights differs between classes after training, and that of the features between images.
+        head.weight *= torch.logspace(-1, 1, 50)[:, None]
+        trained.vit.layernorm.weight.uniform_(0, 2)
+        # The images of one class have similar norms, and a split can be sorted by class.
+        images = torch.randn(2000, 3, 16, 16)
+        images = images[trained.vit(images).last_hidden_state[:, 0].norm(dim=-1).argsort()]
+
+    model = copy.deepcopy(trained)
+    assert fold_cosine_head(model, [{"pixel_values": image, "labels": 0} for image in images], batch_size=64)
+    model.save_pretrained(tmp_path)
+    published, report = AutoModelForImageClassification.from_pretrained(tmp_path, output_loading_info=True)
+
+    assert not any(report.values()), report
+    with torch.no_grad():
+        logits, expected = (model.eval()(images).logits for model in (published, trained))
+    assert torch.equal(logits.argmax(-1), expected.argmax(-1))
+    # A linear head cannot divide by the norm of the features of an image. So its logits are those of the cosine head
+    # times a factor, which is the same for all classes of an image, and has the mean 1 over the images.
+    factors = (logits * expected).sum(-1) / expected.square().sum(-1)
+    torch.testing.assert_close(logits, factors[:, None] * expected)
+    assert factors.mean().item() == pytest.approx(1, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    ("build", "head_type"),
+    [
+        (lambda: _clip_model(sequential=True), "cosine"),
+        (lambda: _clip_model(sequential=False), "cosine"),
+        (_tiny_vit, "linear"),
+    ],
+    ids=["clip-open_clip-path", "clip-timm-path", "linear-head"],
+)
+def test_other_models_keep_their_head(build, head_type):
+    """`from_pretrained` cannot open a `ClipClassifier` with any head, and opens a linear head as it is."""
+    model = build()
+    if head_type == "cosine":
+        replace_head_with_cosine(model)
+    before = copy.deepcopy(model.state_dict())
+
+    assert not fold_cosine_head(model, images=[], batch_size=1)
+
+    after = model.state_dict()
+    assert after.keys() == before.keys()
+    assert all(torch.equal(after[name], weight) for name, weight in before.items())
 
 
 # --------------------------------------------------------------------------------------

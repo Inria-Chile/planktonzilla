@@ -34,6 +34,8 @@ from transformers import AutoModelForImageClassification, Trainer, TrainerCallba
 
 from planktonzilla import train
 from planktonzilla.clip_model import ClipClassifier
+from planktonzilla.heads import replace_head_with_cosine
+from planktonzilla.resume import load_checkpoint_weights
 
 # What the ViT calls the query and value layers: the first two in transformers 5.3 to 5.8, the others since 5.9.
 QUERY_AND_VALUE = ("query", "value", "q_proj", "v_proj")
@@ -285,6 +287,32 @@ def test_the_hub_gets_a_whole_model_with_the_weights_of_the_best_checkpoint(run,
     assert Path(lora.trainer.state.best_model_checkpoint).name == "checkpoint-8"
     torch.testing.assert_close(logits, best)
     assert not torch.allclose(logits, last)
+
+
+@pytest.mark.parametrize("peft", ["vit-base", "default"])
+def test_the_hub_gets_a_linear_head_that_predicts_what_the_cosine_head_of_the_run_does(run, uploaded, base_model, peft):
+    """`from_pretrained` builds no other. With an adapter, the trained head is in its place only after the merge."""
+    # A low temperature, so that the probabilities are not all 0 or 1.
+    run("head_type=cosine", "head_scale=2", f"peft={peft}", "freeze_backbone=false", "model_push_to_hub=true")
+
+    [folder] = uploaded
+    published, report = AutoModelForImageClassification.from_pretrained(folder, output_loading_info=True)
+    assert not any(report.values()), report
+
+    trained = AutoModelForImageClassification.from_pretrained(base_model, num_labels=2, ignore_mismatched_sizes=True)
+    replace_head_with_cosine(trained)
+    if peft == "default":
+        load_checkpoint_weights(trained, Path(folder) / "checkpoint-8")
+    else:
+        trained = PeftModel.from_pretrained(trained, Path(folder) / "checkpoint-8")
+
+    # From dark to bright, as the two classes are.
+    images = torch.linspace(-1, 1, 512)[:, None, None, None] + torch.randn(512, 3, 16, 16) / 2
+    with torch.no_grad():
+        probabilities, expected = (model.eval()(images).logits.softmax(-1) for model in (published, trained))
+    assert expected.argmax(-1).unique().tolist() == [0, 1]
+    assert torch.equal(probabilities.argmax(-1), expected.argmax(-1))
+    torch.testing.assert_close(probabilities, expected, atol=0.05, rtol=0)
 
 
 @pytest.mark.parametrize(("first", "resumed"), [(5, 5), (1, 5), (5, 1)])
