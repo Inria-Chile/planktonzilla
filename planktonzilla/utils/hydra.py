@@ -197,18 +197,19 @@ def log_hyperparameters(object_dict: dict) -> None:
         logger.log_hyperparams(hparams)
 
 
-def get_metric_value(metric_dict: dict, metric_name: str) -> float:
-    """Safely retrieve a logged metric value by name (used for hyperparameter-search optimization).
+def get_metric_value(metric_dict: dict, metric_name: str | None) -> float | None:
+    """The value of the metric that a hyperparameter sweep compares its runs by.
 
     Args:
-        metric_dict: Mapping of metric name to a value exposing `.item()`.
-        metric_name: The metric to retrieve; a falsy value short-circuits to ``None``.
+        metric_dict: The metrics a run reported, by name. `Trainer.evaluate` gives them as Python floats.
+        metric_name: The one to return, from the `optimized_metric` key of the config. None or an empty name
+            means that nothing is optimized.
 
     Returns:
-        The metric's scalar value, or ``None`` if ``metric_name`` is falsy.
+        The value as a Python float, or ``None`` if there is no `metric_name`.
 
     Raises:
-        Exception: If ``metric_name`` is truthy but absent from ``metric_dict``.
+        ValueError: If the run did not report `metric_name`.
     """
 
     if not metric_name:
@@ -216,13 +217,11 @@ def get_metric_value(metric_dict: dict, metric_name: str) -> float:
         return None
 
     if metric_name not in metric_dict:
-        raise Exception(
-            f"Metric name not found! «metric_name={metric_name}»\n"
-            "Make sure metric name logged in LightningModule is correct!\n"
-            "Make sure `optimized_metric` name in `hparams_search` config is correct!"
+        raise ValueError(
+            f"optimized_metric={metric_name} is not a metric of this run. It reported: {', '.join(sorted(metric_dict))}."
         )
 
-    metric_value = metric_dict[metric_name].item()
+    metric_value = float(metric_dict[metric_name])
     log.info(f"Retrieved metric value! «{metric_name}={metric_value}».")
 
     return metric_value

@@ -124,7 +124,7 @@ planktonzilla/                          # repo root
 │   ├── experiment/                     # composed experiment configs
 │   ├── extras/                         # misc extras (e.g. print config tree)
 │   ├── hparams_search/                 # hyperparameter-search configs
-│   ├── hydra/                          # Hydra runtime (help/, launcher/ for SLURM)
+│   ├── hydra/                          # Hydra runtime (help/, launcher/ for the runs of a sweep)
 │   ├── local/                          # machine-local overrides
 │   ├── model/                          # model architecture configs
 │   ├── paths/                          # path configs (PROJECT_ROOT etc.)
@@ -1028,6 +1028,26 @@ uv run pz_train augmentation=autoaugment
 # Combine multiple overrides
 uv run pz_train dataset=isiisnet model=resnet50 custom_loss=ldam training_arguments.learning_rate=1e-4
 ```
+
+### Sweep hyperparameters
+
+With `-m`, one command trains several times:
+
+```bash
+# Once for each value, one run after another
+uv run pz_train -m experiment=base_lensless training_arguments.learning_rate=1e-4,1e-3
+
+# The same, with the runs at the same time, each in a process of its own. They share the first GPU of this machine
+uv run pz_train -m experiment=base_lensless training_arguments.learning_rate=1e-4,1e-3 hydra/launcher=local_submitit
+
+# 15 runs, whose learning rate and weight decay Optuna chooses to raise val_f1
+uv run pz_train -m experiment=base_lensless hparams_search=optuna
+```
+
+Each run has a directory in `logs/train/multiruns/<date>/`. Optuna also leaves the best values there, in
+`optimization_results.yaml`; its search space and options are in
+[`configs/hparams_search/optuna.yaml`](configs/hparams_search/optuna.yaml). It compares the runs by `optimized_metric`,
+a metric of the validation split.
 
 ### Architecture
 

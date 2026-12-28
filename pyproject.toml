@@ -128,6 +128,12 @@ dev = [
     # lazily and only when a workbook is given, so it is not a runtime dependency; CI needs it for
     # the tests that read an .xlsx, which would otherwise be skipped.
     "openpyxl>=3.1",
+    # The sweeper of `pz_train hparams_search=optuna` (configs/hparams_search/optuna.yaml), which Hydra
+    # finds by itself where it is installed. No other command needs it, so it is not a runtime dependency.
+    # Its release 1.3.0 takes Optuna 2.10, which cannot keep a study in a database
+    # (hydra.sweeper.storage) with SQLAlchemy 2: hence the bound on a package nothing else here uses.
+    "hydra-optuna-sweeper>=1.3.0",
+    "sqlalchemy<2",
     # The HTTP client huggingface_hub speaks, which this project's own code never imports. The
     # tests do: tests/conftest.py stands in its way (no_real_http), so that no request of the
     # Hub's client leaves a test unless the test pointed it at this machine.
