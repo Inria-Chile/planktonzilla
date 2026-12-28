@@ -45,7 +45,7 @@ from planktonzilla.heads import replace_head_with_cosine
 # The files of a checkpoint that matter here, as `save_only_model` true and false leave them.
 MODEL_ONLY = ("model.safetensors", "trainer_state.json")
 COMPLETE = (*MODEL_ONLY, "optimizer.pt", "scheduler.pt", "rng_state.pth")
-# Those of a run with `peft`, which saves its adapter in place of the whole model.
+# Those of a run with `peft`, which saves its adapter and its head in place of the whole model.
 ADAPTER = ("adapter_config.json", "adapter_model.safetensors", "trainer_state.json")
 
 

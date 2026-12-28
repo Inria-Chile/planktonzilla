@@ -48,6 +48,7 @@ from planktonzilla.dataset import DatasetWrapper
 from planktonzilla.heads import replace_head_with_cosine
 from planktonzilla.resume import (
     MoveScheduleToResumedStep,
+    check_adapter,
     check_resume_checkpoint,
     check_scaler_state,
     holds_scaler_state,
@@ -752,7 +753,8 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         Tuple[dict, dict]: Dict with metrics and dict with all instantiated objects.
     """
 
-    # First, so that a checkpoint that cannot be resumed is refused before anything is prepared.
+    # First, so that a path that holds no checkpoint to resume is refused before anything is prepared. Its weights are
+    # compared with those of the model further down, once there is one.
     resume_checkpoint = check_resume_checkpoint(cfg)
 
     # set seed for random number generators in pytorch, numpy and python.random
@@ -841,8 +843,10 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         # For the record: trackers log the training arguments. `Trainer` itself does not read this field, it
         # resumes from the argument of `train()` below.
         training_args.resume_from_checkpoint = resume_checkpoint
-        # With `peft` the checkpoint holds an adapter, which is for `Trainer` to load.
-        if not cfg.get("peft"):
+        # With `peft` the checkpoint holds an adapter and a head, which are for `Trainer` to load.
+        if cfg.get("peft"):
+            check_adapter(model, resume_checkpoint)
+        else:
             load_checkpoint_weights(model, resume_checkpoint)
 
     # Loss function

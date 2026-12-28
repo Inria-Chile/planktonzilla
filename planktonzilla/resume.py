@@ -10,7 +10,8 @@ Resuming a training run from the checkpoint that `resume_from_ckpt_path` names.
 * `Trainer` fails on the state of a gradient scaler, which a run in fp16 saves, when the resumed run has no scaler.
   :func:`check_scaler_state` refuses such a checkpoint first, and says what to do.
 * `Trainer` finds the weights by the names of the layers, and leaves a layer it does not find as it is.
-  :func:`load_checkpoint_weights` loads all of them, or refuses the checkpoint.
+  :func:`load_checkpoint_weights` loads all of them, or refuses the checkpoint. :func:`check_adapter` refuses
+  one too, for a run with `peft`.
 * `Trainer` leaves the learning-rate schedule at its first step when the checkpoint does not hold it.
   :class:`MoveScheduleToResumedStep` moves it on.
 """
@@ -18,6 +19,7 @@ Resuming a training run from the checkpoint that `resume_from_ckpt_path` names.
 from pathlib import Path
 
 import torch
+from peft import PeftConfig, get_peft_model_state_dict
 from safetensors.torch import load_file
 from transformers import AutoModelForImageClassification, TrainerCallback, TrainerState
 from transformers.trainer_utils import get_last_checkpoint
@@ -63,7 +65,7 @@ def check_resume_checkpoint(cfg) -> str | None:
     except (TypeError, ValueError) as error:
         raise ValueError(f"resume_from_ckpt_path: «{state_file}» cannot be read: {error}") from error
 
-    # What a run saves: the weights of the whole model, or with `peft` those of its adapter alone.
+    # What a run saves: the weights of the whole model, or with `peft` those of its adapter and of its head.
     weights = "adapter_model.safetensors" if cfg.get("peft") else "model.safetensors"
     if not (checkpoint / weights).is_file():
         raise ValueError(
@@ -130,11 +132,11 @@ def load_checkpoint_weights(model, checkpoint) -> None:
     """Load the weights of `checkpoint` into `model`, or refuse a checkpoint that does not hold exactly its weights.
 
     `Trainer` looks for the weights by the names of the layers. A layer it does not find keeps the weights it has, the
-    pretrained ones, and there is no more than a warning. That happens when a run is resumed with another model. It
-    also happens to a ViT, BEiT, DINOv2 or Swin of transformers: `save_pretrained` writes some or all of their blocks
-    under the names of earlier versions, which only `from_pretrained` translates.
+    pretrained ones, and there is no more than a warning. That happens when a run is resumed with another model.
 
-    `Trainer` still loads the checkpoint after this. It skips the same layers, so they keep what they got here.
+    `save_pretrained` writes the blocks of a ViT, BEiT, DINOv2 or Swin of transformers, or a part of each, under the names
+    of earlier versions. `from_pretrained` translates them here, and `translate_saved_names` does it for `Trainer`, which
+    still loads the checkpoint after this.
 
     Raises:
         ValueError: if a weight is in only one of the two, or has another shape.
@@ -151,19 +153,57 @@ def load_checkpoint_weights(model, checkpoint) -> None:
         weights = {name: weight for name, weight in weights.items() if name in report["unexpected_keys"]}
         weights |= {name: weight for name, weight in saved.state_dict().items() if name not in report["missing_keys"]}
 
-    expected = {(name, weight.shape) for name, weight in model.state_dict().items()}
-    held = {(name, weight.shape) for name, weight in weights.items()}
-    if different := sorted({name for name, _ in expected ^ held}):
-        raise ValueError(
-            f"resume_from_ckpt_path: «{checkpoint}» does not hold the weights of this model: {len(different)} are in "
-            f"only one of the two or have another shape, {different[0]} for example. Repeat the overrides of the run "
-            f"that wrote it, `model=...` and `dataset=...` above all."
-        )
+    check_same_weights(checkpoint, weights, model.state_dict())
     model.load_state_dict(weights)
     if renamed:
         log.info(
             f"{len(renamed)} weights have other names in the checkpoint, those of earlier versions of transformers. "
-            f"They are loaded, whatever transformers reports about missing and unexpected keys before the first step."
+            f"All of them are loaded, and so is the head, whatever transformers reports above."
+        )
+
+
+def check_adapter(model, checkpoint) -> None:
+    """Refuse a `checkpoint` that does not hold exactly what a run with `peft` trains: its adapter and its head.
+
+    `Trainer` loads them. PEFT loads the weights that both have and leaves the others as they are, with a warning at
+    most, which `extras.ignore_warnings` hides. That happens when the overrides of the adapter are not repeated, and with
+    a checkpoint of a version of transformers that gave the layers other names.
+
+    Raises:
+        ValueError: if a weight is in only one of the two, or has another shape, or if the scale of the adapter is
+            another one.
+    """
+    weights = load_file(Path(checkpoint) / "adapter_model.safetensors")
+    check_same_weights(checkpoint, weights, get_peft_model_state_dict(model, save_embedding_layers=False))
+
+    # These options set the scale, by which the output of the adapter is multiplied. No weight shows them.
+    written, here = PeftConfig.from_pretrained(checkpoint), model.peft_config["default"]
+    for option in ("lora_alpha", "alpha_pattern", "use_rslora"):
+        if getattr(written, option, None) != getattr(here, option, None):
+            raise ValueError(
+                f"resume_from_ckpt_path: the adapter of «{checkpoint}» was trained with {option}="
+                f"{getattr(written, option, None)}, and this run has {getattr(here, option, None)}. Repeat the overrides of "
+                f"the run that wrote it, those of `peft` above all."
+            )
+    # Nor does a weight show which model the adapter was trained on. Only a warning: one model can have two names.
+    if written.base_model_name_or_path != here.base_model_name_or_path:
+        log.warning(
+            f"⚠️ The adapter of «{checkpoint}» was trained on «{written.base_model_name_or_path}», and this run puts it on "
+            f"«{here.base_model_name_or_path}». The checkpoint does not hold that model. If the two are not the same, "
+            f"repeat the `model=...` of the run that wrote it."
+        )
+
+
+def check_same_weights(checkpoint, held: dict, expected: dict) -> None:
+    """Refuse the `checkpoint` that held these weights, unless they are the expected ones by name and shape."""
+    held = {(name, weight.shape) for name, weight in held.items()}
+    expected = {(name, weight.shape) for name, weight in expected.items()}
+    if different := sorted({name for name, _ in expected ^ held}):
+        raise ValueError(
+            f"resume_from_ckpt_path: «{checkpoint}» does not hold the weights of this model: {len(different)} are in "
+            f"only one of the two or have another shape, {different[0]} for example. Repeat the overrides of the run "
+            f"that wrote it, with the same versions of transformers and peft: `dataset=...`, `model=...` and those of "
+            f"`peft` above all."
         )
 
 

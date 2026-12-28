@@ -13,6 +13,7 @@ the CPU.
 """
 
 import random
+import shutil
 from functools import partial
 from pathlib import Path
 
@@ -188,6 +189,59 @@ def test_the_layers_can_be_chosen_on_the_command_line(run):
     assert_ends_on_its_best_checkpoint(lora)
     # 4 of the attention and 2 of the MLP in each of 2 blocks, with 2 matrices each. And the head: weight and bias.
     assert len(lora.trained) == 6 * 2 * 2 + 2
+
+
+def test_a_run_resumes_from_the_adapter_and_the_head_of_a_checkpoint(run, tmp_path):
+    run()
+    checkpoint = tmp_path / "checkpoint-8"
+    (tmp_path / "resumed").mkdir()
+
+    resumed = run(f"resume_from_ckpt_path={checkpoint}", f"paths.output_dir={tmp_path / 'resumed'}")
+
+    saved = load_file(checkpoint / "adapter_model.safetensors")
+    # The file has the names of the layers without those of the wrapper and of the adapter.
+    start = {name.replace(".modules_to_save", "").replace(".default", ""): resumed.start[name] for name in resumed.trained}
+    assert start.keys() == saved.keys()
+    assert all(torch.equal(start[name], tensor) for name, tensor in saved.items())
+    # It takes only the 4 steps that were left, and trains all of the adapter and the head in them.
+    assert [path.name for path in (tmp_path / "resumed").glob("checkpoint-*")] == ["checkpoint-12"]
+    last = load_file(tmp_path / "resumed" / "checkpoint-12" / "adapter_model.safetensors")
+    assert not any(torch.equal(last[name], tensor) for name, tensor in saved.items())
+    # The checkpoint that was resumed is still the best one of the two runs.
+    assert resumed.trainer.state.best_model_checkpoint == str(checkpoint)
+    assert_ends_on_its_best_checkpoint(resumed)
+
+
+@pytest.mark.parametrize(
+    ("first", "resumed"),
+    [
+        ("target_modules=all-linear", "target_modules=[q_proj,query]"),
+        ("target_modules=[q_proj,query]", "target_modules=all-linear"),
+        # The weights have the same names and shapes, but the output of the adapter would be scaled by another factor.
+        ("lora_alpha=64", "lora_alpha=16"),
+        ("use_rslora=true", "use_rslora=false"),
+        ("alpha_pattern={query:64,q_proj:64}", "alpha_pattern={}"),
+    ],
+)
+def test_the_checkpoint_of_another_adapter_is_refused(run, monkeypatch, tmp_path, first, resumed):
+    """An override of `peft` was not repeated. PEFT would load the weights that fit, and train on."""
+    run(f"++peft.lora-1.{first}")
+    monkeypatch.setattr(Trainer, "train", lambda *args, **kwargs: pytest.fail("the model was trained"))
+
+    with pytest.raises(ValueError, match="Repeat the overrides of the run that wrote it"):
+        run(f"++peft.lora-1.{resumed}", f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}")
+
+
+def test_an_adapter_put_on_another_model_is_reported(run, base_model, caplog, tmp_path):
+    """The checkpoint does not hold the model under the adapter, and no weight shows which it was."""
+    run()
+    resume = f"resume_from_ckpt_path={tmp_path / 'checkpoint-8'}"
+    run(resume)
+    assert "was trained on" not in caplog.text
+
+    another = shutil.copytree(base_model, tmp_path / "another")
+    run(resume, f"model._args_=[{another}]")
+    assert f"was trained on «{base_model}», and this run puts it on «{another}»" in caplog.text
 
 
 def test_a_run_without_an_adapter_still_freezes_the_backbone(run):
