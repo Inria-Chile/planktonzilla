@@ -799,12 +799,13 @@ the log ends with the validation scores of the model that was kept.
 reloads the epoch with the highest `eval_f1`, the earlier one on a tie, and records its directory as
 `best_model_checkpoint` in the `trainer_state.json` of the last checkpoint. That checkpoint is the model of
 the run: the run directory itself holds no weights, and `pz_paper evaluate --checkpoint <run directory>` reads
-the record and loads it. `eval_f1` is the Macro-F1 over whole lineages, averaged over the classes that occur
-among the validation labels or the predictions. It is a flat score, as the Species column of Table 2 is in the
-published procedure, not one of the per-rank scores.
+the record and loads it. If that checkpoint is not in the run directory, the command stops and names it.
+`eval_f1` is the Macro-F1 over whole lineages, averaged over the classes that occur among the validation
+labels or the predictions. It is a flat score, as the Species column of Table 2 is in the published procedure,
+not one of the per-rank scores.
 
-A checkpoint holds the weights and not the optimizer state (`save_only_model: true`), so a run that stops is
-started again from the beginning.
+A checkpoint holds the weights and not the optimizer state (`save_only_model: true`), so a run that stops cannot
+be continued exactly: to train the recipe of the paper, start it again from the beginning.
 
 **GPUs, and what "batch size 64" means.** The presets read Table 6 as 64 images per optimizer step, over every
 device and every process of a launch, and declare that number: `images_per_step: 64`. They are written for one

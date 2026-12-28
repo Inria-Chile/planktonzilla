@@ -1229,6 +1229,15 @@ def test_load_classifier_says_when_a_run_has_no_weights(tmp_path, monkeypatch, t
         evaluation.load_classifier("paper_supervised_vit_b16", tmp_path / "nowhere", ["a", "b"], overrides=("num_features=32",))
 
 
+def test_a_best_checkpoint_that_is_not_in_the_run_directory_is_named(tmp_path, monkeypatch, tiny_vit_factory):
+    """Any other checkpoint of the directory would be evaluated without a word that it is not the best one."""
+    monkeypatch.setenv("PROJECT_ROOT", str(REPOSITORY))
+    run = trainer_run(tmp_path / "run", {34: "/elsewhere/first/checkpoint-17"})
+
+    with pytest.raises(FileNotFoundError, match="recorded is not in that directory: /elsewhere/first/checkpoint-17"):
+        evaluation.load_classifier("paper_supervised_vit_b16", run, ["a", "b"], overrides=("num_features=32",))
+
+
 # ----------------------------------------------------------------------------------------
 # Scores from the arrays the notebook stored
 # ----------------------------------------------------------------------------------------

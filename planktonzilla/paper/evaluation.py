@@ -195,6 +195,11 @@ def _weights_location(checkpoint: str | os.PathLike) -> Path:
         return path
     best = best_trainer_checkpoint(path)
     if best is None:
+        if recorded := _recorded_best_checkpoint(path):
+            raise FileNotFoundError(
+                f"The best checkpoint that the run in {path} recorded is not in that directory: {recorded}. Give the "
+                "place where it is now, or a weights file."
+            )
         raise FileNotFoundError(
             f"{path} holds neither weights nor a checkpoint-N directory whose trainer_state.json names the best "
             "checkpoint of the run; give one of its checkpoint-N directories, or a weights file."
@@ -206,17 +211,21 @@ def best_trainer_checkpoint(run_dir: str | os.PathLike) -> Path | None:
     """The checkpoint a Hugging Face ``Trainer`` run recorded as its best (highest validation Macro-F1).
 
     Read from the ``trainer_state.json`` of the run's last checkpoint. The recorded path is
-    that of the training machine; only its last component is used.
+    that of the training machine; only its last component is used, and a checkpoint that is not
+    in ``run_dir`` is not looked for elsewhere.
     """
     run_dir = Path(run_dir)
-    states = sorted(run_dir.glob("checkpoint-*/trainer_state.json"), key=lambda path: int(path.parent.name.split("-")[-1]))
-    if not states:
+    recorded = _recorded_best_checkpoint(run_dir)
+    if recorded is None:
         return None
-    best = read_json(states[-1]).get("best_model_checkpoint")
-    if not best:
-        return None
-    candidate = run_dir / Path(best).name
+    candidate = run_dir / Path(recorded).name
     return candidate if candidate.is_dir() else None
+
+
+def _recorded_best_checkpoint(run_dir: Path) -> str | None:
+    """The path of the best checkpoint as the run's last checkpoint records it; None when it records none."""
+    states = sorted(run_dir.glob("checkpoint-*/trainer_state.json"), key=lambda path: int(path.parent.name.split("-")[-1]))
+    return (read_json(states[-1]).get("best_model_checkpoint") or None) if states else None
 
 
 def _unseen_classes(manifest: SplitManifest) -> np.ndarray:
