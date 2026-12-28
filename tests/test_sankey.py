@@ -6,7 +6,13 @@ Network-free tests for the pz_sankey generator (planktonzilla/planktonzilla_data
 Everything here exercises the pure data core — domain derivation, the non-living-at-Domain
 rule, ribbon construction and template assembly — against a hand-built fixture with
 hand-computed expectations, plus a smoke pass over the real bundled taxonomy CSV. Nothing
-touches the network: ``fetch_fonts`` / ``fetch_logo`` / ``scan_dataset`` are never called.
+touches the network: ``fetch_fonts`` / ``fetch_logo`` are never called, and ``scan_dataset``
+only ever reads Parquet shards written under ``tmp_path``.
+
+The scan tests are about what a count costs. A shard of the published dataset is half a
+gigabyte of images followed by a few kilobytes of labels, so they serve local shards the way
+a remote store serves them, keep every byte range that is asked of it, and check that none
+touches an image.
 
 The pass over the real CSV also pins the ribbons that skip a rank. There were none until
 the team's manual curation of 2026-12-12 (KI-33); ``RIBBONS_WITH_A_HOLE`` lists the ones
@@ -24,8 +30,20 @@ root = pyrootutils.setup_root(
 
 import csv
 import json
+import logging
+import random
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import datasets
+import fsspec
+import huggingface_hub
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 
 from planktonzilla.planktonzilla_dataset import sankey as sk
 
@@ -396,6 +414,40 @@ def test_provenance_degrades_to_blanks_when_the_hub_is_unreachable(monkeypatch):
     assert meta["generated_at"]  # the build stamp is local, so it survives a dead Hub
 
 
+def test_provenance_asks_the_hub_about_the_revision_the_page_is_built_from(monkeypatch):
+    """A page counted at one commit and stamped with the version of the branch head names the wrong data."""
+    asked = []
+
+    def metadata(repo_id, revision=None):
+        asked.append((repo_id, revision))
+        return {"version": "7fd542e", "revision": "7fd542e" + "f" * 33, "modified": "2026-08-01"}
+
+    monkeypatch.setattr(sk, "fetch_dataset_metadata", metadata)
+    meta = sk.provenance("org/plankton-9K", revision="7fd542e")
+
+    assert asked == [("org/plankton-9K", "7fd542e")]
+    assert meta["dataset_version"] == "7fd542e"
+
+
+def test_hub_metadata_is_that_of_the_revision_asked_for(monkeypatch):
+    """The Hub answers for the branch head unless told otherwise: the version, sha and date must follow the revision."""
+    commits = {None: ("f" * 40, datetime(2026, 8, 1)), "7fd542e": ("7fd542e" + "0" * 33, datetime(2026, 6, 15))}
+
+    class Hub:
+        def dataset_info(self, repo_id, revision=None):
+            sha, written = commits[revision]
+            return SimpleNamespace(sha=sha, card_data=None, last_modified=written)
+
+        def list_repo_refs(self, repo_id, repo_type):
+            return SimpleNamespace(tags=[])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
+
+    pinned = sk.fetch_dataset_metadata("org/plankton-9K", revision="7fd542e")
+    assert pinned == {"version": "7fd542e", "revision": "7fd542e" + "0" * 33, "modified": "2026-06-15"}
+    assert sk.fetch_dataset_metadata("org/plankton-9K")["revision"] == "f" * 40
+
+
 def _args(**kw):
     return sk._build_parser().parse_args([f"--{k.replace('_', '-')}={v}" for k, v in kw.items()])
 
@@ -404,6 +456,267 @@ def test_resolve_dataset_name_prefers_the_explicit_name_then_the_scanned_repo():
     assert sk.resolve_dataset_name(_args(dataset_name="org/explicit", dataset_repo="org/scanned")) == "org/explicit"
     assert sk.resolve_dataset_name(_args(dataset_repo="org/scanned")) == "org/scanned"
     assert sk.resolve_dataset_name(_args()) == sk.DEFAULT_PLANKTONZILLA_DATASET_REPO_ID
+
+
+# --------------------------------------------------------------------------- dataset scan
+# What two shards hold, with the dirt a count has to see through: case and padding in the label,
+# padding in the other two columns, and a row with no label at all.
+SHARD_ROWS = (
+    [
+        ("whoi", "Calanus finmarchicus", "living"),
+        ("whoi", "Calanus finmarchicus", "living"),
+        ("whoi", " calanus FINMARCHICUS ", "living"),
+        ("whoi", "detritus", "detritus"),
+        ("whoi", "detritus", "detritus "),
+        ("zooscan", None, "artefact"),
+        ("zooscan", "Trichodesmium", "living"),
+    ],
+    [
+        ("zooscan", "Trichodesmium", "living"),
+        (" zooscan", "bubble", "artefact"),
+        ("whoi", "Calanus finmarchicus", "living"),
+        ("whoi", "Chaetoceros", "living"),
+        ("whoi", "Chaetoceros", "living"),
+    ],
+)
+SHARD_COUNTS = Counter(
+    {
+        ("whoi", "calanus finmarchicus", "living"): 4,
+        ("whoi", "detritus", "detritus"): 2,
+        ("zooscan", "", "artefact"): 1,
+        ("zooscan", "trichodesmium", "living"): 2,
+        ("zooscan", "bubble", "artefact"): 1,
+        ("whoi", "chaetoceros", "living"): 2,
+    }
+)
+
+
+def _write_shards(directory, without=()):
+    """Write ``SHARD_ROWS`` laid out like the published shards: the image first, the labels after it, three row groups."""
+    paths = []
+    for number, rows in enumerate(SHARD_ROWS):
+        pixels = random.Random(number)
+        columns = {
+            "image": [{"bytes": pixels.randbytes(64), "path": f"{number}-{index}.jpg"} for index in range(len(rows))],
+            "dataset": [dataset for dataset, _, _ in rows],
+            "original_label": [f"raw label {index % 3}" for index in range(len(rows))],
+            "proposed_label": [label for _, label, _ in rows],
+            "plankton": [root_class.strip() == "living" for _, _, root_class in rows],
+            "root_class": [root_class for _, _, root_class in rows],
+            "Latitude": [float(index) for index in range(len(rows))],
+        }
+        path = directory / "data" / f"train-{number:05d}-of-{len(SHARD_ROWS):05d}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        table = pa.table({name: values for name, values in columns.items() if name not in without})
+        pq.write_table(table, path, row_group_size=-(-len(rows) // 3))
+        paths.append(path)
+    return paths
+
+
+def _chunks(shard, wanted):
+    """Return the byte range of every column chunk of ``shard`` whose top-level column ``wanted`` accepts."""
+    metadata = pq.read_metadata(shard)
+    ranges = []
+    for group in range(metadata.num_row_groups):
+        for index in range(metadata.num_columns):
+            chunk = metadata.row_group(group).column(index)
+            if wanted(chunk.path_in_schema.split(".")[0]):
+                start = chunk.dictionary_page_offset if chunk.has_dictionary_page else chunk.data_page_offset
+                ranges.append((start, start + chunk.total_compressed_size))
+    return ranges
+
+
+def _footer(shard):
+    """Return the byte range of the footer of ``shard``: the file metadata, their length and the closing magic."""
+    size = shard.stat().st_size
+    with shard.open("rb") as handle:
+        handle.seek(size - 8)
+        length = int.from_bytes(handle.read(4), "little")
+    return (size - 8 - length, size)
+
+
+@pytest.fixture()
+def store():
+    """Serve local files the way a remote store does, by byte range, and keep every range that is asked for.
+
+    The files it opens are fsspec's buffered files, the class a file of the Hub is too, so a reader
+    that lets fsspec read ahead is seen here asking for the bytes that follow the ones it wanted.
+    ``outage`` holds the errors the next requests end in.
+    """
+    asked: list[tuple[str, int, int]] = []
+    outage: list[Exception] = []
+
+    class RangeFile(AbstractBufferedFile):
+        def _fetch_range(self, start, end):
+            asked.append((self.path, start, end))
+            if outage:
+                raise outage.pop()
+            with open(self.path, "rb") as handle:
+                handle.seek(start)
+                return handle.read(end - start)
+
+    class RangeStore(AbstractFileSystem):
+        protocol = "pzranges"
+        cachable = False
+
+        def info(self, path, **kwargs):
+            path = self._strip_protocol(path)
+            return {"name": path, "size": Path(path).stat().st_size, "type": "file"}
+
+        def _open(self, path, mode="rb", **kwargs):
+            return RangeFile(self, path, mode=mode, **kwargs)
+
+    fsspec.register_implementation(RangeStore.protocol, RangeStore, clobber=True)
+    return SimpleNamespace(asked=asked, outage=outage, url=lambda shard: f"{RangeStore.protocol}://{shard}")
+
+
+def _resolve_to(monkeypatch, urls):
+    """Have ``datasets`` resolve any repo to ``urls``, as it resolves a Hub repo to its ``hf://`` shards."""
+    resolved = []
+
+    def load_dataset_builder(repo_id, revision=None):
+        resolved.append((repo_id, revision))
+        return SimpleNamespace(name="parquet", config=SimpleNamespace(data_files={"train": list(urls)}))
+
+    monkeypatch.setattr(datasets, "load_dataset_builder", load_dataset_builder)
+    return resolved
+
+
+def _served_by(store, tmp_path, monkeypatch):
+    """Write the shards, put them behind ``store`` and return their paths."""
+    shards = _write_shards(tmp_path)
+    _resolve_to(monkeypatch, [store.url(shard) for shard in shards])
+    return shards
+
+
+def test_a_scan_of_a_local_dataset_counts_every_row_of_every_shard_by_normalised_class(tmp_path, monkeypatch):
+    """A shard left out, or one class split in two by the case of its label, moves every number built on the counts."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    _write_shards(tmp_path / "dataset")
+
+    assert sk.scan_dataset(str(tmp_path / "dataset"), workers=4) == SHARD_COUNTS
+
+
+def test_a_scan_asks_the_store_for_the_footer_and_its_three_columns_and_for_no_byte_of_an_image(tmp_path, monkeypatch, store):
+    """Reading ahead, or leaving the footer and the gaps between columns to pyarrow, is what downloads the images."""
+    shards = _served_by(store, tmp_path, monkeypatch)
+
+    assert sk.scan_dataset("org/plankton-9K", workers=2) == SHARD_COUNTS
+
+    for shard in shards:
+        asked = [(start, end) for path, start, end in store.asked if path == str(shard)]
+        images = _chunks(shard, lambda column: column == "image")
+        counted = [_footer(shard), *_chunks(shard, lambda column: column in sk.SCAN_COLUMNS)]
+        assert asked and len(images) == 6, "nothing went through the store, or the shard has no image to avoid"
+        assert not [
+            (request, image) for request in asked for image in images if request[0] < image[1] and image[0] < request[1]
+        ]
+        assert all(any(low <= start and end <= high for low, high in counted) for start, end in asked)
+
+
+def test_the_bytes_a_scan_says_it_read_are_the_bytes_it_asked_the_store_for(tmp_path, monkeypatch, store, caplog):
+    """The last line of a scan is how a user sees that no image came down: it has to be the figure of the reads."""
+    caplog.set_level(logging.INFO, logger=sk.logger.name)
+    shards = _served_by(store, tmp_path, monkeypatch)
+
+    sk.scan_dataset("org/plankton-9K", workers=1)
+
+    asked = sum(end - start for _, start, end in store.asked)
+    held = sum(shard.stat().st_size for shard in shards)
+    assert f"read {asked:,} bytes of the {held:,} the shards hold" in caplog.text
+
+
+def test_a_shard_the_store_fails_to_serve_once_is_read_again(tmp_path, monkeypatch, store):
+    """A scan of the published dataset is three thousand requests: one dropped connection must not cost the whole count."""
+    monkeypatch.setattr(sk.time, "sleep", lambda seconds: None)
+    _served_by(store, tmp_path, monkeypatch)
+    store.outage.append(ConnectionResetError("the store hung up"))
+
+    assert sk.scan_dataset("org/plankton-9K", workers=1) == SHARD_COUNTS
+    assert store.outage == []
+
+
+def test_a_shard_the_store_never_serves_stops_the_scan_and_is_named(tmp_path, monkeypatch, store):
+    """Counts that miss a shard look like any other counts: the scan has to fail, and say which shard it could not read."""
+    monkeypatch.setattr(sk.time, "sleep", lambda seconds: None)
+    _served_by(store, tmp_path, monkeypatch)
+    store.outage.extend(ConnectionResetError("the store hung up") for _ in range(100))
+
+    with pytest.raises(RuntimeError, match=r"failed to read shard 0 of 'org/plankton-9K'.*the store hung up"):
+        sk.scan_dataset("org/plankton-9K", workers=1, retries=2)
+
+
+def test_a_shard_without_one_of_the_three_columns_fails_the_scan_at_once_and_names_the_column(tmp_path, monkeypatch):
+    """A dataset built before the taxonomy has no root_class: no retry adds it, and twenty seconds of them hide the reason."""
+
+    def tried_again(seconds):
+        raise AssertionError("a shard that cannot be counted was tried again")
+
+    monkeypatch.setattr(sk.time, "sleep", tried_again)
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    _write_shards(tmp_path / "dataset", without=("root_class",))
+
+    with pytest.raises(ValueError, match=r"has no column \['root_class'\]"):
+        sk.scan_dataset(str(tmp_path / "dataset"), workers=2)
+
+
+def test_a_dataset_that_is_not_stored_as_parquet_is_refused_with_the_reason(tmp_path, monkeypatch):
+    """Only Parquet lets a count skip the images: another format must be turned down by name, not fail in a reader."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    (tmp_path / "dataset").mkdir()
+    (tmp_path / "dataset" / "train.csv").write_text("dataset,proposed_label,root_class\nwhoi,detritus,detritus\n")
+
+    with pytest.raises(ValueError, match=r"no train split stored as Parquet.*'csv'"):
+        sk.scan_dataset(str(tmp_path / "dataset"), workers=1)
+
+
+def test_a_scan_resolves_its_shards_at_the_revision_it_is_given(tmp_path, monkeypatch, store):
+    """Without the revision a recount of the paper's dataset counts whatever the default branch holds that day."""
+    shards = _write_shards(tmp_path)
+    resolved = _resolve_to(monkeypatch, [store.url(shard) for shard in shards])
+
+    sk.scan_dataset("org/plankton-9K", workers=1, revision="7fd542e")
+    sk.scan_dataset("org/plankton-9K", workers=1)
+
+    assert resolved == [("org/plankton-9K", "7fd542e"), ("org/plankton-9K", None)]
+
+
+def test_the_revision_option_reaches_the_scan_and_is_the_default_branch_when_absent(monkeypatch):
+    """An option the parser accepts and the scan never sees would pin nothing, without a word."""
+    scans = []
+
+    def scan(repo_id, workers, retries=4, revision=None):
+        scans.append((repo_id, revision))
+        return Counter()
+
+    monkeypatch.setattr(sk, "scan_dataset", scan)
+    sk.resolve_counts(_args(dataset_repo="org/plankton-9K", revision="7fd542e"))
+    sk.resolve_counts(_args(dataset_repo="org/plankton-9K"))
+
+    assert scans == [("org/plankton-9K", "7fd542e"), ("org/plankton-9K", None)]
+
+
+def test_the_cli_scans_a_dataset_and_saves_counts_that_read_back_the_same(tmp_path, monkeypatch):
+    """`--dataset-repo ... --save-samples` is the documented recount: what it writes is what samples.json is compared with."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    _write_shards(tmp_path / "dataset")
+    taxonomy, saved, page = tmp_path / "taxonomy.csv", tmp_path / "samples.json", tmp_path / "flow.html"
+    with taxonomy.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(ROWS[0]))
+        writer.writeheader()
+        writer.writerows(ROWS)
+
+    arguments = ["--csv", taxonomy, "--dataset-repo", tmp_path / "dataset", "--save-samples", saved, "--out", page]
+    assert sk.main([*map(str, arguments), "--no-assets"]) == 0
+
+    assert sk.load_sample_counts(saved) == SHARD_COUNTS
+    assert json.loads(saved.read_text(encoding="utf-8"))["counts"][0] == {
+        "dataset": "whoi",
+        "proposed_label": "detritus",
+        "root_class": "detritus",
+        "n": 2,
+    }
+    assert page.exists()
 
 
 # --------------------------------------------------------------------------- real CSV

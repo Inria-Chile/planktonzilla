@@ -218,6 +218,8 @@ logs/
 # top-level data folder should not be versioned (anchored to repo root so
 # committed package data such as planktonzilla/explorer/data/ stays tracked)
 /data/
+# the metadata fetch report of a dataset saved as the data folder itself lies beside it
+/*.metadata_fetch_report.json
 .github/copilot-instructions.md
 
 # ── GSD baseline (auto-generated) ──

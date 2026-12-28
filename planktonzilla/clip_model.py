@@ -14,6 +14,10 @@ from transformers.modeling_outputs import ImageClassifierOutput
 
 from planktonzilla import open_clip_ext
 
+# How open_clip names a model that comes with its weights: a Hub repo, or a local folder in the
+# same layout. It ignores `pretrained` for these names.
+SCHEMA_PREFIXES = ("hf-hub:", "local-dir:")
+
 
 class ClipClassifier(nn.Module):
     """An `open_clip` visual encoder wrapped with a linear classification head.
@@ -46,16 +50,24 @@ class ClipClassifier(nn.Module):
         """Build the CLIP backbone and attach a `num_labels`-way linear head.
 
         Args:
-            name: open_clip model name (e.g. `"ViT-B-16"`).
+            name: open_clip model name (e.g. `"ViT-B-16"`), or a model that comes with
+                its weights: `"hf-hub:<org>/<repo>"`, `"local-dir:<folder>"`.
             pretrained: open_clip pretrained tag (e.g. `"openai"`); an `"openai"`
                 tag forces QuickGELU to match the original CLIP weights (see the
-                compat-shim comment below).
+                compat-shim comment below). Empty, beside an architecture name, it
+                asks for random weights (tests, smoke runs).
             repo_path: Keyword-only. When given, the model is created from this
-                local/remote repo path instead of the `(name, pretrained)` pair.
+                local/remote repo path (`"local-dir:..."`, `"hf-hub:..."`) instead of
+                the `(name, pretrained)` pair.
             num_features: Feature dimension feeding the linear head.
             num_labels: Number of output classes (linear head width).
             id2label: Optional label-id → name mapping, stored for downstream use.
             label2id: Optional name → label-id mapping, stored for downstream use.
+
+        Raises:
+            RuntimeError: If weights were asked for and could not be loaded, e.g. a
+                folder that holds a config alone, or a Hub repo whose weights file is
+                not in an offline cache. The message names the model.
         """
         super().__init__()
 
@@ -68,6 +80,13 @@ class ClipClassifier(nn.Module):
         extra_kwargs = {}
         if pretrained and "openai" in pretrained:
             extra_kwargs["force_quick_gelu"] = True
+
+        # When a Hub repo or a folder has a config and no weights file, open_clip only logs a
+        # warning and returns the architecture with random weights: the run would train from
+        # those under the name of a pretrained model. So wherever weights are asked for, they
+        # are required.
+        if repo_path or pretrained or name.startswith(SCHEMA_PREFIXES):
+            extra_kwargs["require_pretrained"] = True
 
         if repo_path:
             clip_model, _, _ = open_clip_ext.create_model_and_transforms(repo_path, **extra_kwargs)
@@ -136,27 +155,39 @@ class ClipClassifier(nn.Module):
 
         Dispatches on the backbone built in `__init__`: the ViT path runs the
         visual tower then the linear head, while the timm path runs the trunk
-        (which internally chains features → pooling → head). `labels`,
-        `output_attentions`, and `output_hidden_states` are accepted for HF
-        `Trainer` call-signature compatibility but are not used here (loss is
-        computed externally; hidden states/attentions are not surfaced).
+        (which internally chains features → pooling → head). `labels` and
+        `output_attentions` are accepted for HF `Trainer` call-signature
+        compatibility but are not used here (loss is computed externally;
+        attentions are not surfaced).
 
         Args:
             pixel_values: Batch of input images, shape `(B, C, H, W)`.
             labels: Unused; accepted for HF compatibility.
             output_attentions: Unused; accepted for HF compatibility.
-            output_hidden_states: Unused; accepted for HF compatibility.
-            return_dict: When `False`, return the tuple `(None, logits, None, None)`
-                instead of an `ImageClassifierOutput`.
+            output_hidden_states: When true, also return the feature the head is
+                applied to, shape `(B, num_features)`, as the one element of
+                `hidden_states`. It is what the paper's t-SNE figure is drawn from
+                (`planktonzilla.paper.inference.classifier_embed`). The `Trainer`
+                never asks for it, so training and evaluation are unchanged.
+            return_dict: When `False`, return the tuple
+                `(None, logits, hidden_states, None)` instead of an
+                `ImageClassifierOutput`.
 
         Returns:
-            `ImageClassifierOutput` with `logits` of shape `(B, num_labels)` (and
-            `loss`/`hidden_states`/`attentions` set to `None`), or the equivalent
-            tuple when `return_dict` is `False`.
+            `ImageClassifierOutput` with `logits` of shape `(B, num_labels)`,
+            `hidden_states` as described above (`None` unless asked for) and
+            `loss`/`attentions` set to `None`; or the equivalent tuple when
+            `return_dict` is `False`.
         """
+        features = None
         if isinstance(self.model, nn.Sequential):
             features = self.model[0](pixel_values)
             logits = self.model[1](features)
+        elif output_hidden_states:
+            # timm-trunk path, split in two so the pooled pre-head feature can be returned:
+            # `forward_head(..., pre_logits=True)` is the trunk's own forward minus its head.
+            features = self.model.forward_head(self.model.forward_features(pixel_values), pre_logits=True)
+            logits = self.model.head(features)
         else:
             # timm-trunk path: __init__ stripped the open_clip wrapper and stored
             # the timm trunk directly (with our nn.Linear head). The trunk's
@@ -166,12 +197,14 @@ class ClipClassifier(nn.Module):
             # referenced a wrapper that no longer exists.
             logits = self.model(pixel_values)
 
+        hidden_states = (features,) if output_hidden_states else None
+
         if not return_dict:
-            return (None, logits, None, None)
+            return (None, logits, hidden_states, None)
 
         return ImageClassifierOutput(
             loss=None,
             logits=logits,
-            hidden_states=None,  # (features,),
+            hidden_states=hidden_states,
             attentions=None,
         )

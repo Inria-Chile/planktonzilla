@@ -1,0 +1,16 @@
+# @package _global_
+
+# ViT-L/14 visual tower of the LAION-2B CLIP (laion/CLIP-ViT-L-14-laion2B-s32B-b82K) with a
+# linear classification head: the larger of the paper's two supervised classifiers.
+
+defaults:
+  - default_clip.yaml
+
+model:
+  _args_:
+    - ViT-L-14
+    - laion2b_s32b_b82k
+
+num_features: 1024
+img_size: 224
+freeze_backbone: false

@@ -1,0 +1,53 @@
+# @package _global_
+#
+# The dataset of the paper: "Planktonzilla: Multimodal dataset and models for understanding
+# plankton ecosystems" (arXiv:2606.00080), Section 2.1 and Table 1.
+#
+#   pz_planktonzilla --config-name planktonzilla_paper dry_run=true   # the plan, nothing built
+#   pz_planktonzilla --config-name planktonzilla_paper                # the build
+#
+# It is configs/planktonzilla.yaml with two keys set, and every other key of that file
+# can still be given on the command line:
+#
+#   sources            the fifteen sources of the published dataset
+#                      (project-oceania/planktonzilla-17M, 17,404,047 images), not the
+#                      whole registry: frepj, daplankton and the four Tara Pacific
+#                      deposits joined after the paper.
+#   taxonomy_csv_path  the taxonomy table the published dataset was built with, frozen.
+#                      planktonzilla_taxonomy.csv has been curated since (2026-12-12): on
+#                      2026-12-27 it gave 364 of the 1,482 published classes another
+#                      taxonomy, and 1,221 of them other external ids.
+#
+# The rows a build writes are not those of the published dataset in every respect (row
+# and column order, the form of `original_path`, three columns added since, and whatever
+# EcoTaxa and WHOI answer on the day of the build): docs/REPRODUCING_THE_PAPER.md lists
+# the differences. A run pushes nothing unless push_to_hub=true is added, and refuses to
+# write over an existing output_dir, because a selection of the registry is a partial
+# build: give a new output_dir=, or allow_partial_overwrite=true to build again in place.
+defaults:
+  - planktonzilla
+  - _self_
+
+# In registry order, which is the order a build concatenates them in. These are the
+# `datasets[].name` values, not the importer config stems.
+sources:
+  - isiisnet
+  - whoi
+  - flowcamnet
+  - lensless
+  - medplanktonset
+  - uvp6net
+  - zoocamnet
+  - zooscan
+  - planktonset1.0
+  - syke_ifcb_2022
+  - planktoscope
+  - global_uvp5
+  - zoolake
+  - jedioceans
+  - sykezooscan2024
+
+# The first 1,486 lines (header and the 1,485 rows of the fifteen sources) of the table at
+# commit 963024a, the last one before the curation. tests/test_paper_taxonomy_table.py
+# pins its sha256 and checks it against the published labels of all 1,482 classes.
+taxonomy_csv_path: ${paths.root_dir}/planktonzilla/paper/data/planktonzilla_taxonomy_paper.csv

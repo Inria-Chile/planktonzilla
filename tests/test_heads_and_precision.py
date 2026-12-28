@@ -9,17 +9,22 @@ that the new path works and that the old one is untouched.
 """
 
 import logging
+import os
+import re
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
+from hydra import compose, initialize
+from hydra.errors import InstantiationException
 from omegaconf import OmegaConf
 from transformers.modeling_outputs import ImageClassifierOutputWithNoAttention
 
 from planktonzilla.clip_model import ClipClassifier
 from planktonzilla.heads import DEFAULT_SCALE, MAX_SCALE, CosineClassifier, replace_head_with_cosine
-from planktonzilla.train import resolve_precision, warn_if_label_smoothing_is_ignored
+from planktonzilla.train import resolve_precision, train, warn_if_label_smoothing_is_ignored
 
 # --------------------------------------------------------------------------------------
 # Cosine head
@@ -230,6 +235,164 @@ def test_auto_stays_on_fp16_for_pre_ampere_hardware(monkeypatch):
 def test_an_unknown_precision_is_rejected():
     with pytest.raises(ValueError, match="auto/bf16/fp16/fp32"):
         resolve_precision("float8", _Args())
+
+
+# The tests above read two flags off a stand-in. A run does not train in the flags but in the mode
+# its accelerator is given, so the tests below go through `train()`: the shipped configuration, the
+# real `TrainingArguments` and the real `Trainer`, with a dataset and a model small enough for a CPU.
+
+
+class _TwoClasses:
+    """What `train()` reads of a dataset wrapper."""
+
+    id2label, label2id, cls_num_list = {0: "a", 1: "b"}, {"a": 0, "b": 1}, [2, 2]
+    val_split_name = "validation"
+
+    def __init__(self, **config):
+        rows = [{"pixel_values": torch.full((4,), float(label)), "labels": label} for label in (0, 1, 0, 1)]
+        self.dataset = {"train": rows, "validation": rows}
+
+    def prepare_datasets(self, augmentation):
+        pass
+
+
+class _OneLayer(nn.Module):
+    """A model that notes what its forward pass computes in."""
+
+    name_or_path = "one-layer"
+
+    def __init__(self, *args, **config):
+        super().__init__()
+        self.classifier = nn.Linear(4, 2)
+        self.computed_in = set()
+
+    def forward(self, pixel_values, labels=None):
+        logits = self.classifier(pixel_values)
+        self.computed_in.add(logits.dtype)
+        return ImageClassifierOutputWithNoAttention(logits=logits)
+
+
+@pytest.fixture()
+def run(tmp_path, monkeypatch, caplog):
+    """Call `train()` on the CPU, and return its `Trainer` and the mode it logged.
+
+    Unless a test says otherwise there is no GPU, the environment names no precision, and nothing
+    is trained: the accelerator exists as soon as the `Trainer` does.
+    """
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.delenv("ACCELERATE_MIXED_PRECISION", raising=False)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    card = SimpleNamespace(data=SimpleNamespace(dataset_info={}))
+    monkeypatch.setattr("planktonzilla.train.DatasetCard.load", lambda name: card)
+
+    def run(*overrides):
+        with initialize(config_path="../configs", version_base="1.3"):
+            cfg = compose(
+                "train",
+                overrides=[
+                    f"dataset._target_={__name__}._TwoClasses",
+                    f"model._target_={__name__}._OneLayer",
+                    "training_arguments=test_minirun",
+                    "+training_arguments.use_cpu=true",
+                    "training_arguments.do_train=false",
+                    "training_arguments.dataloader_num_workers=0",
+                    "training_arguments.dataloader_persistent_workers=false",
+                    f"paths.output_dir={tmp_path}",
+                    "extras.print_config=false",
+                    "extras.ignore_warnings=false",
+                    *overrides,
+                ],
+            )
+        with caplog.at_level(logging.INFO):
+            _, objects = train(cfg)
+        return objects["trainer"], re.search(r"Mixed precision: (\w+)", caplog.text)[1]
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("precision", "mode"),
+    [("auto", "no"), ("bf16", "bf16"), ("fp16", "fp16"), ("fp32", "no"), ("null", "fp16")],
+)
+def test_a_run_trains_in_the_precision_it_logs(run, precision, mode):
+    """The shipped `fp16: true` used to win over every value of the key, whatever the log said.
+
+    With `null` it is meant to: that value leaves `training_arguments` in charge. "no" is what
+    accelerate calls fp32.
+    """
+    trainer, logged = run(f"precision={precision}", "training_arguments.do_train=true")
+
+    assert trainer.accelerator.mixed_precision == mode
+    assert logged == ("fp32" if mode == "no" else mode)
+    if mode != "fp16":  # which accelerate does not autocast on a CPU, so that the forward pass cannot show it
+        assert trainer.model.computed_in == {torch.bfloat16 if mode == "bf16" else torch.float32}
+
+
+@pytest.mark.parametrize(("native", "mode"), [(True, "bf16"), (False, "fp16")], ids=["ampere", "v100-or-t4"])
+def test_auto_trains_in_bf16_only_where_the_gpu_has_it(run, monkeypatch, native, mode):
+    """Asked without arguments, torch says that a V100 and a T4 support bf16, which they only emulate."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: native or including_emulation)
+
+    trainer, logged = run("precision=auto")
+
+    assert trainer.accelerator.mixed_precision == logged == mode
+
+
+@pytest.mark.parametrize(("bf16", "mode"), [("true", "bf16"), ("false", "no")])
+def test_null_trains_in_what_training_arguments_says(run, bf16, mode):
+    """The shipped `fp16: true` is a case of `test_a_run_trains_in_the_precision_it_logs`."""
+    trainer, logged = run("precision=null", "training_arguments.fp16=false", f"training_arguments.bf16={bf16}")
+
+    assert trainer.accelerator.mixed_precision == mode
+    assert logged == ("fp32" if mode == "no" else mode)
+
+
+def test_training_arguments_that_set_neither_flag_take_a_precision(run):
+    """A composed config refuses a key it does not have, unless it is opened."""
+    trainer, logged = run("precision=bf16", "~training_arguments.fp16", "~training_arguments.bf16")
+
+    assert trainer.accelerator.mixed_precision == logged == "bf16"
+
+
+@pytest.mark.parametrize(
+    ("precision", "in_environment", "mode"),
+    [
+        ("auto", "bf16", "no"),
+        ("bf16", "fp16", "bf16"),
+        ("fp16", "bf16", "fp16"),
+        ("fp32", "bf16", "no"),
+        ("null", "bf16", "no"),
+    ],
+)
+def test_the_environment_does_not_decide_the_precision(run, monkeypatch, caplog, precision, in_environment, mode):
+    """`TrainingArguments` goes by this variable when neither flag is set, and `accelerate launch` sets it."""
+    monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", in_environment)
+
+    trainer, _ = run(f"precision={precision}", "training_arguments.fp16=false")
+
+    assert trainer.accelerator.mixed_precision == mode
+    assert f"ACCELERATE_MIXED_PRECISION={in_environment} has NO effect" in caplog.text
+    assert os.environ["ACCELERATE_MIXED_PRECISION"] == in_environment, "hidden from TrainingArguments, not changed"
+
+
+@pytest.mark.parametrize("in_environment", ["", "no", "bf16"])
+def test_an_environment_that_asks_for_no_other_precision_is_not_reported(run, monkeypatch, caplog, in_environment):
+    """`accelerate launch` sets "no" when it is not told a precision."""
+    monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", in_environment)
+
+    trainer, _ = run("precision=bf16")
+
+    assert trainer.accelerator.mixed_precision == "bf16"
+    assert "ACCELERATE_MIXED_PRECISION" not in caplog.text
+
+
+def test_bf16_is_refused_where_there_is_none(run, monkeypatch):
+    """`TrainingArguments` checks the hardware for the flags it is given. Set afterwards, bf16 went unchecked."""
+    monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: False)
+
+    with pytest.raises(InstantiationException, match="doesn't support bf16"):
+        run("precision=bf16", "training_arguments.use_cpu=false")
 
 
 # --------------------------------------------------------------------------------------

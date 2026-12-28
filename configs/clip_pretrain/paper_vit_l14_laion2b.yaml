@@ -1,0 +1,27 @@
+# @package _global_
+
+# ViT-L/14 from the LAION-2B CLIP (laion/CLIP-ViT-L-14-laion2B-s32B-b82K), released as
+# project-oceania/CLIP-ViT-L-14.laion2b-pt.planktonzilla-pt.
+
+defaults:
+  - paper
+  - _self_
+
+clip_pretrain:
+  model: ViT-L-14
+  pretrained: laion2b_s32b_b82k   # the only LAION-2B tag upstream has for ViT-L-14
+  name: CLIP-ViT-L-14.laion2b-pt.planktonzilla-pt
+
+  # What upstream gives a model whose name holds "vit" when neither is passed.
+  beta2: 0.98
+  eps: 1.0e-6
+
+  # The one member whose normalisation paper.yaml changes. These weights were trained with
+  # mean = std = 0.5, and that is what upstream applies for this tag when nothing is said.
+  # The released model declares the OpenAI statistics, which is what it is evaluated with, so
+  # they are what this run trains with. Whether the authors' run did is not recorded; to train
+  # with the tag's own statistics instead:
+  #
+  #   "clip_pretrain.image_mean=[0.5,0.5,0.5]" "clip_pretrain.image_std=[0.5,0.5,0.5]"
+  #
+  # `pz_export_clip` then writes those in the exported config, unlike the released one.

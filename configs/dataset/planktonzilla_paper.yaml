@@ -1,0 +1,18 @@
+defaults:
+  - planktonzilla.yaml
+
+# The dataset of the paper's experiments (arXiv:2606.00080, section 3.1): the plankton images
+# of project-oceania/planktonzilla-17M at the pinned revision, without the four held-out
+# sources, split 60/20/20 by source and taxonomic label.
+#
+# It is a local directory, written by:
+#   pz_paper metadata && pz_paper splits && pz_paper materialize
+# `planktonzilla.yaml` names project-oceania/planktonzilla_only_plankton instead, the
+# authors' copy of these splits, which is not public.
+#
+# The directory is the one `pz_paper materialize` writes to, found the way that command finds
+# it: $PZ_PAPER_DATA if set (a copy kept elsewhere, e.g. on a cluster's scratch file system),
+# else `experiment` under $PZ_PAPER_ROOT, else under data/paper of the repository. A variable
+# set to nothing counts as unset, as it does for `pz_paper` (resolver `nonempty_env`,
+# planktonzilla/utils/resolvers.py).
+name: ${nonempty_env:PZ_PAPER_DATA,${nonempty_env:PZ_PAPER_ROOT,${paths.data_dir}paper}/experiment}

@@ -11,6 +11,7 @@ num_train_epochs: 20
 # Overrides num_train_epochs.
 max_steps: -1 
 
+# Read only with precision=null: any other value of that key (see configs/train.yaml) replaces both.
 bf16: false
 fp16: true # amp open_clip precision
 
