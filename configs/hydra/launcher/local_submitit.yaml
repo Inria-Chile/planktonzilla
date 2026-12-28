@@ -1,12 +1,15 @@
-# this is meant for local testing
+# Runs each job of a sweep in a process of its own, on this machine:
+#   pz_train -m hydra/launcher=local_submitit training_arguments.learning_rate=1e-4,1e-3
+# This is meant for local testing. All the jobs start at once, on the first GPU;
+# hydra.sweeper.max_batch_size=1 runs them one after another. Their logs are in submitit/, in the
+# directory of the sweep.
 _target_: hydra_plugins.hydra_submitit_launcher.submitit_launcher.LocalLauncher
 submitit_folder: ${hydra.sweep.dir}/submitit/%j
-timeout_min: 2
+timeout_min: 1440 # 24 hours. A run that takes longer is stopped, and the sweep fails
+max_num_timeout: 0 # with more, submitit would start that run again from step 0
 cpus_per_task: 1
 gpus_per_node: 1
 tasks_per_node: 1
 mem_gb: 4
 nodes: 1
 name: ${hydra.job.name}
-setup:
-    - echo === Running job with parameters «${train_params}» in local testing mode ===

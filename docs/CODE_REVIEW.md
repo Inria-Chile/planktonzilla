@@ -623,7 +623,7 @@ permanently.
 | 40 | `README.md:696` | Claims all tests mock the network. `tests/test_datasets.py` reaches the HF Hub — I watched it issue live requests to `huggingface.co` and `datasets-server.huggingface.co`. |
 | 37 | `README.md:612` | "five different sets of terms"; the table directly below lists six. |
 | 50 | `ecotaxa_client.py:285` | `download_vault_images` annotated `-> tuple[int, list[str]]`, returns a 3-tuple. |
-| 45 | `configs/hydra/launcher/local_submitit.yaml:12` | Interpolates `${train_params}`, defined nowhere. |
+| 45 | `configs/hydra/launcher/local_submitit.yaml:12` | Interpolates `${train_params}`, defined nowhere. **FIXED 2026-12-28:** that line is gone, and the time limit of a run is 24 hours; it was 2 minutes (`tests/test_hyperparameter_sweeps.py`). |
 | 44 | `.github/workflows/ci.yml:74` | The `--ignore` pair drops the one train-side test that was not already self-skipping. Both excluded suites pass in ~7 min (I ran them) — they are network-bound, not broken. |
 | 78 | `generate_planktonzilla.py:20` | Docstring says three sources are omitted from `cfg.datasets`; all three are active entries. |
 
