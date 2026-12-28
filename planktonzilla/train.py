@@ -41,7 +41,8 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from transformers import AutoModelForImageClassification, Trainer, TrainingArguments, set_seed
+from torchvision.transforms import InterpolationMode, v2
+from transformers import AutoModelForImageClassification, Trainer, TrainingArguments, ViTImageProcessor, set_seed
 
 from planktonzilla.clip_model import ClipClassifier
 from planktonzilla.dataset import DatasetWrapper
@@ -666,6 +667,58 @@ def build_model(cfg: DictConfig, id2label: dict, label2id: dict):
     return model
 
 
+def build_image_processor(transform, model) -> ViTImageProcessor | None:
+    """Describe how a run prepares its images, so that `AutoImageProcessor` does the same for the users of its model.
+
+    `Trainer` saves the description beside the model, in every checkpoint and in the folder it uploads. That of a timm model
+    belongs in the config of the model, where timm reads it too. The one found there is that of the base model, with another
+    normalisation and often another crop. Left as it is, it gives users wrong predictions without any error.
+
+    The pixels are those of the run, except that a resized image is rounded to whole grey levels.
+
+    Args:
+        transform: What the dataset does with an RGB image.
+        model: The classifier. The config of a timm model is changed in place.
+
+    Returns:
+        The image processor for `Trainer` to save. None for a timm model, and for a `transform` that no image processor
+        can describe. A timm model then loses the description of its base model, because an error is better than wrong
+        predictions.
+    """
+    config = getattr(model, "config", None)  # A `ClipClassifier` has none.
+    pretrained_cfg = getattr(config, "pretrained_cfg", None)  # Only a timm model has one.
+
+    match getattr(transform, "transforms", None):
+        case [
+            v2.ToTensor(),
+            # torchvision has either as its default, depending on the version.
+            v2.Resize(size=[height, width], interpolation="bilinear" | InterpolationMode.BILINEAR, antialias=True),
+            v2.Normalize(mean=mean, std=std),
+        ]:
+            if pretrained_cfg is None:
+                size = {"height": height, "width": width}
+                return ViTImageProcessor(size=size, image_mean=mean, image_std=std, do_convert_rgb=True)
+            config.pretrained_cfg = {
+                # Without the larger size at which timm recommends testing some base models.
+                **{key: value for key, value in pretrained_cfg.items() if not key.startswith("test_")},
+                "input_size": [3, height, width],
+                "interpolation": "bilinear",
+                "crop_mode": "squash",  # Resizes both sides, whatever the proportions. At 1.0, nothing is cut off.
+                "crop_pct": 1.0,
+                "mean": mean,
+                "std": std,
+            }
+        case _:
+            log.warning(
+                "The model is saved without an image processor, so its users must be told how to prepare their images. An "
+                "image processor can only describe a `transform` that converts an image to a tensor, resizes it to a fixed "
+                "height and width (bilinear, antialiased) and normalises it. That of the dataset does something else."
+            )
+            if pretrained_cfg is not None:
+                del config.pretrained_cfg
+    return None
+
+
 def build_compute_loss_func(loss_module):
     """Adapt one of the `planktonzilla.loss` modules to the `Trainer.compute_loss_func` contract.
 
@@ -808,6 +861,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
 
     log.info(f"Instantiating base model «{cfg.model._args_[0]}».")
     model = build_model(cfg, dataset_wrapper.id2label, dataset_wrapper.label2id)
+    image_processor = build_image_processor(dataset_wrapper.transform, model)
 
     if cfg.get("peft"):
         # Instead of `freeze_backbone`, not before it: PEFT freezes the backbone itself, and `freeze_backbone`
@@ -909,6 +963,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         ),
         preprocess_logits_for_metrics=build_preprocess_logits_for_metrics(top_k),
         compute_loss_func=custom_loss,
+        processing_class=image_processor,
     )
 
     object_dict = {

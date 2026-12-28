@@ -154,7 +154,7 @@ class _SwappedTestLabels:
     """What `train()` reads of a dataset wrapper. The test split is the validation split with the labels swapped."""
 
     id2label, label2id, cls_num_list = {0: "a", 1: "b"}, {"a": 0, "b": 1}, [1, 1]
-    val_split_name, test_split_name = "validation", "test"
+    val_split_name, test_split_name, transform = "validation", "test", None
 
     def __init__(self, **config):
         right = [{"pixel_values": torch.eye(2)[label], "labels": label} for label in (0, 1)]

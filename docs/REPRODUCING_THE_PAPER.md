@@ -788,8 +788,9 @@ downloaded here.
 **What a run writes.** `logs/train/runs/<date>_<time>_<SLURM job id, or local>/` in the repository;
 `hydra.run.dir=<directory>` names another place. In it: `.hydra/` (the composed configuration, and in
 `overrides.yaml` the overrides of the command line), `exec_time.log`, and after each epoch a
-`checkpoint-<step>/` with `model.safetensors`, `trainer_state.json` and `training_args.bin`. Two checkpoints
-are kept, the best and the most recent (344 MB each for ViT-B/16; 1.2 GB for ViT-L/14 by its parameter count).
+`checkpoint-<step>/` with `model.safetensors`, `preprocessor_config.json` (how the run prepares its images),
+`trainer_state.json` and `training_args.bin`. Two checkpoints are kept, the best and the most recent (344 MB each
+for ViT-B/16; 1.2 GB for ViT-L/14 by its parameter count).
 `train.log` is written in the directory the command is started from. No tracker is on by default: the
 validation scores of every epoch are in the `log_history` of the last checkpoint's `trainer_state.json`, and
 the log ends with the validation scores of the model that was kept.
