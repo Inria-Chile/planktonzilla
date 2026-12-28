@@ -7,8 +7,8 @@ anything, loads all its weights, gives it to `Trainer.train` and logs what it do
 The key used to be copied to `TrainingArguments.resume_from_checkpoint` and nowhere else. `Trainer` does not read
 that field, so a run that was given a checkpoint started again from step 0, without an error or a warning.
 
-The runs below are real ones, of models of a few hundred random weights on images made up here. They need no
-network, and they stay on the CPU.
+The runs below are real ones, of tiny models with random weights on images made up here. They need no network,
+and they stay on the CPU.
 """
 
 import logging
@@ -258,6 +258,16 @@ def test_the_checkpoint_is_given_to_trainer_train(run, base_models, monkeypatch,
     assert resumed.trainer.args.resume_from_checkpoint == str(checkpoint)
 
 
+def test_the_checkpoint_of_another_model_is_refused_before_training(run, base_models, monkeypatch, tmp_path):
+    """`model=...` was not repeated. `Trainer` would train the wrong model to the end, with no more than a warning."""
+    monkeypatch.setattr(Trainer, "train", lambda *args, **kwargs: pytest.fail("the model was trained"))
+    checkpoint = made_up_checkpoint(tmp_path / "earlier" / "checkpoint-4", *MODEL_ONLY)
+    shutil.copy(base_models["vit"] / "model.safetensors", checkpoint)
+
+    with pytest.raises(ValueError, match="does not hold the weights of this model"):
+        run("resumed", f"resume_from_ckpt_path={checkpoint}")
+
+
 def test_without_the_key_a_run_starts_from_step_0(run, monkeypatch, caplog):
     calls = []
     trainer_train = Trainer.train
@@ -416,6 +426,14 @@ def test_a_relative_path_is_read_from_the_directory_of_the_launch(tmp_path, monk
     assert resume.check_resume_checkpoint(key("checkpoint-4")) == str(checkpoint)
 
 
+@pytest.mark.parametrize(("missing", "restored"), [(None, True), ("optimizer.pt", False), ("scheduler.pt", False)])
+def test_the_optimizer_and_the_schedule_are_restored_together_or_not_at_all(tmp_path, missing, restored):
+    """`Trainer` loads neither of the two when the file of one is missing."""
+    checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", *(name for name in COMPLETE if name != missing))
+
+    assert resume.holds_training_state(checkpoint) is restored
+
+
 @pytest.mark.parametrize(
     ("mixed_precision", "device", "trains_in"),
     [("fp16", "cuda", None), ("bf16", "cuda", "bf16"), ("no", "cuda", "fp32"), ("fp16", "cpu", "fp32 on a CPU")],
@@ -435,7 +453,7 @@ def test_only_a_run_in_fp16_on_a_gpu_has_a_gradient_scaler(tmp_path, mixed_preci
 
 
 def test_without_training_the_checkpoint_is_reported_as_unused(tmp_path, caplog):
-    """Only `trainer.train` loads it, so a run with `do_train=false` must not claim to have resumed."""
+    """Only a run that trains loads it, so one with `do_train=false` must not claim to have resumed."""
     checkpoint = made_up_checkpoint(tmp_path / "checkpoint-4", *COMPLETE)
 
     assert resume.check_resume_checkpoint(key(str(checkpoint), do_train=False)) is None
