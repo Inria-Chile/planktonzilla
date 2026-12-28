@@ -1007,7 +1007,7 @@ the two runs can be in it, and is loaded at the end.
 The checkpoints written by default hold the weights and the step count, but no optimizer, scheduler or RNG
 state (`training_arguments.save_only_model: true`, to save disk space), so the optimizer starts fresh. To
 be able to resume a run in full, start it with `training_arguments.save_only_model=false`; its checkpoints
-then take about three times the space.
+then take about three times the space, but hardly more than the default ones if only the head is trained.
 
 If a checkpoint holds a `scaler.pt`, the run that wrote it trained in fp16. Resume it with
 `precision=fp16`, or remove that file to go on in another precision. Go by the file and not by the log:
