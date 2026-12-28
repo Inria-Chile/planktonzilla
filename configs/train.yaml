@@ -52,8 +52,12 @@ model_push_as_private: true
 
 # Mixed-precision mode: auto | bf16 | fp16 | fp32 | null.
 #   auto  -> bf16 where the GPU supports it (Ampere+), fp16 where it does not, fp32 on CPU.
-#   fp16  -> reproduces the previous default exactly.
+#            A V100 or a T4 only emulates bf16, and gets fp16.
+#   fp16  -> reproduces the previous default exactly. It is also what default runs trained in
+#            while this key had no effect, including those whose log says bf16.
 #   null  -> leave training_arguments.bf16/fp16 untouched, for full manual control.
+# Any value but null replaces training_arguments.bf16/fp16. ACCELERATE_MIXED_PRECISION in the
+# environment, which `accelerate launch` sets, is ignored, with a warning.
 # bf16 keeps fp32's exponent range at fp16's memory cost, which matters because every loss in
 # planktonzilla.loss is built from log/exp/pow — where fp16 overflows to inf and underflows to
 # NaN. It needs Ampere or newer, hence `auto` rather than a hard flip.

@@ -31,8 +31,9 @@ from pathlib import Path
 import hydra
 import numpy as np
 import torch
+from accelerate.utils import patch_environment
 from huggingface_hub import DatasetCard, login
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -222,8 +223,23 @@ def build_compute_metrics(cls_num_list=None, top_k: int = 5, shot_thresholds: tu
 compute_metrics = build_compute_metrics()
 
 
-def resolve_precision(precision, training_args) -> str:
-    """Set `training_args.bf16` / `.fp16` from a single `precision` knob, and say what won.
+def gpu_has_bf16() -> bool:
+    """Whether the GPU computes in bf16 itself, as Ampere and newer do.
+
+    `torch.cuda.is_bf16_supported()` counts emulation unless told not to, and so answers True on
+    a V100 or a T4 as well: the GPUs that `precision=auto` is there to keep on fp16.
+    """
+    try:
+        return torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:  # a stand-in for that function, in a test, that takes no argument
+        return torch.cuda.is_bf16_supported()
+
+
+def resolve_precision(precision, training_arguments) -> str:
+    """Set `bf16` / `fp16` of `training_arguments` from a single `precision` knob, and say what won.
+
+    `training_arguments` is the config a `TrainingArguments` is about to be created from. On one
+    that exists already the flags change nothing: see `build_training_arguments`.
 
     The shipped default was `fp16: true`. Every loss in `planktonzilla.loss` is built from
     `log`, `exp` and `pow` — the operations where fp16's narrow exponent range produces inf
@@ -237,7 +253,7 @@ def resolve_precision(precision, training_args) -> str:
     exactly — and `null` leaves whatever `training_arguments` set, for full manual control.
 
     Returns:
-        The resolved mode, for logging.
+        The resolved mode, or "unchanged" for `null`.
     """
     if precision is None:
         return "unchanged"
@@ -247,14 +263,49 @@ def resolve_precision(precision, training_args) -> str:
         if not torch.cuda.is_available():
             choice = "fp32"
         else:
-            choice = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+            choice = "bf16" if gpu_has_bf16() else "fp16"
 
     if choice not in {"bf16", "fp16", "fp32"}:
         raise ValueError(f"precision must be one of auto/bf16/fp16/fp32 or null, got {precision!r}")
 
-    training_args.bf16 = choice == "bf16"
-    training_args.fp16 = choice == "fp16"
+    training_arguments.bf16 = choice == "bf16"
+    training_arguments.fp16 = choice == "fp16"
     return choice
+
+
+def build_training_arguments(cfg: DictConfig) -> TrainingArguments:
+    """Instantiate `cfg.training_arguments` in the precision `cfg.precision` asks for, and log it.
+
+    The precision is settled before the object exists, because afterwards is too late:
+    `TrainingArguments.__post_init__` reads `fp16` / `bf16` once, to derive the `mixed_precision`
+    that the `Trainer` hands accelerate, and to refuse bf16 on hardware without it. This project
+    used to flip the two flags on the finished object. The log then named the resolved mode, and
+    the run trained in the one `training_arguments` had set.
+
+    With neither flag set, `__post_init__` takes the mode from `ACCELERATE_MIXED_PRECISION`, which
+    `accelerate launch` exports. The variable is hidden from it, so that the configuration alone
+    decides, `precision=null` included, and it is reported when it asked for another mode.
+
+    Returns:
+        The arguments. Their `mixed_precision` is the mode that was logged, "no" standing for fp32.
+    """
+    precision = cfg.get("precision")
+    training_arguments = cfg.training_arguments.copy()
+    with open_dict(training_arguments):  # a config that sets neither flag has no key to assign to
+        resolve_precision(precision, training_arguments)
+
+    in_environment = os.environ.get("ACCELERATE_MIXED_PRECISION") or "no"
+    with patch_environment(ACCELERATE_MIXED_PRECISION="no"):
+        training_args: TrainingArguments = hydra.utils.instantiate(training_arguments, _convert_="all")
+
+    mode = training_args.mixed_precision
+    log.info(f"Mixed precision: {'fp32' if mode == 'no' else mode} (precision={'null' if precision is None else precision}).")
+    if in_environment not in ("no", mode):
+        log.warning(
+            f"⚠️ ACCELERATE_MIXED_PRECISION={in_environment} has NO effect: the configuration decides the precision "
+            f"of a run, not the environment. Use the `precision` key instead (auto, bf16, fp16 or fp32)."
+        )
+    return training_args
 
 
 def warn_if_label_smoothing_is_ignored(cfg, training_args) -> bool:
@@ -713,10 +764,7 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         log.info(f"Trainable head parameters: {trainable}.")
 
     log.info("Instantiating training arguments.")
-    training_args: TrainingArguments = hydra.utils.instantiate(cfg.training_arguments, _convert_="all")
-
-    resolved_precision = resolve_precision(cfg.get("precision", None), training_args)
-    log.info(f"Mixed precision: {resolved_precision} (bf16={training_args.bf16}, fp16={training_args.fp16}).")
+    training_args = build_training_arguments(cfg)
     warn_if_label_smoothing_is_ignored(cfg, training_args)
 
     if cfg.model_push_to_hub:
