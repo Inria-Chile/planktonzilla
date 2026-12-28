@@ -11,13 +11,16 @@ shows up as a wrong number, only as a number that means less than it appears to.
 import os
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf
+from torch import nn
+from transformers.modeling_outputs import ImageClassifierOutputWithNoAttention
 
 # Importing `train` also registers the `strip_yaml_suffix` OmegaConf resolver that
 # `experiment_metadata` interpolates, via planktonzilla.utils.resolvers.
-from planktonzilla.train import should_evaluate_test_split
+from planktonzilla.train import should_evaluate_test_split, train
 
 CONFIG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs"))
 EXPERIMENT_DIR = os.path.join(CONFIG_DIR, "experiment")
@@ -145,3 +148,62 @@ def test_the_test_split_is_read_when_explicitly_requested():
 def test_eval_test_does_not_override_do_eval():
     """`do_eval=false` means no evaluation at all; eval_test cannot re-enable it."""
     assert should_evaluate_test_split(OmegaConf.create({"eval_test": True}), _Args(do_eval=False)) is False
+
+
+class _SwappedTestLabels:
+    """What `train()` reads of a dataset wrapper. The test split is the validation split with the labels swapped."""
+
+    id2label, label2id, cls_num_list = {0: "a", 1: "b"}, {"a": 0, "b": 1}, [1, 1]
+    val_split_name, test_split_name = "validation", "test"
+
+    def __init__(self, **config):
+        right = [{"pixel_values": torch.eye(2)[label], "labels": label} for label in (0, 1)]
+        swapped = [{**row, "labels": 1 - row["labels"]} for row in right]
+        self.dataset = {"train": right, "validation": right, "test": swapped}
+
+    def prepare_datasets(self, augmentation):
+        pass
+
+
+class _RightModel(nn.Module):
+    """Right from the start: an image has a 1 at its class, and the model gives it back as the logits."""
+
+    name_or_path = "right"
+
+    def __init__(self, *args, **config):
+        super().__init__()
+        self.classifier = nn.Linear(2, 2, bias=False)
+        nn.init.eye_(self.classifier.weight)
+
+    def forward(self, pixel_values, labels=None):
+        return ImageClassifierOutputWithNoAttention(logits=self.classifier(pixel_values))
+
+
+def test_the_test_metrics_are_those_of_the_test_split(monkeypatch, tmp_path):
+    """A run with persistent workers, which the shipped config has, reported the validation metrics in their place.
+
+    `Trainer` then keeps the loader of its first evaluation, and used it for the test split as well.
+    """
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with initialize_config_dir(config_dir=CONFIG_DIR, version_base=None):
+        cfg = compose(
+            config_name="train",
+            overrides=[
+                "eval_test=true",
+                f"dataset._target_={__name__}._SwappedTestLabels",
+                f"dataset.name={tmp_path}",
+                f"model._target_={__name__}._RightModel",
+                "training_arguments=test_minirun",
+                "training_arguments.dataloader_num_workers=1",
+                "training_arguments.dataloader_persistent_workers=true",
+                "+training_arguments.use_cpu=true",
+                "precision=fp32",
+                f"paths.output_dir={tmp_path}",
+                "extras.print_config=false",
+                "extras.ignore_warnings=false",
+            ],
+        )
+
+    metrics, _ = train(cfg)
+
+    assert (metrics["val_accuracy"], metrics["test_accuracy"]) == (1.0, 0.0)

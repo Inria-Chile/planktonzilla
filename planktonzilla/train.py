@@ -948,6 +948,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             "⚠️ Evaluating on the TEST set. Do this once, on a final configuration — tuning against "
             "these numbers is what makes them stop meaning anything. Use the validation split to iterate."
         )
+        # With persistent workers, `Trainer` keeps the loader of its first evaluation, which reads the validation split,
+        # and would use it here again, whatever dataset it is given.
+        training_args.dataloader_persistent_workers = False
         test_metrics = trainer.evaluate(dataset_wrapper.dataset[dataset_wrapper.test_split_name], metric_key_prefix="test")
         log.info(f"Test metrics: {test_metrics}")
     else:
