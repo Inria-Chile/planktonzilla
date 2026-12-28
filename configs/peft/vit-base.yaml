@@ -2,11 +2,17 @@ defaults:
   - default.yaml
 
 # This configuration is experimental
+# The classification head is trained, and saved, with the adapter. The rest of the model is frozen, whatever
+# `freeze_backbone` says.
 lora-1:
   _target_: peft.LoraConfig
-  target_modules: 
+  # The query and value layers of a Hugging Face ViT: `query` and `value` in transformers 5.3 to 5.8, `q_proj`
+  # and `v_proj` since 5.9. PEFT passes over a name the model does not have, and refuses a model with none of them.
+  target_modules:
     - query
     - value
+    - q_proj
+    - v_proj
   lora_dropout: 0.1
   bias: none
   r: 8

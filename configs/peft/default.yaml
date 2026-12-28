@@ -1,6 +1,6 @@
 null
-  #  - name: lora-1
-  #    lora_config:
-  #      _target_: peft.LoraConfig
-  #      r: 8
-  #      lora_alpha: 16
+  # No adapter. A file that sets one, like vit-base.yaml, holds one PEFT config under a name of its choice:
+  # lora-1:
+  #   _target_: peft.LoraConfig
+  #   r: 8
+  #   lora_alpha: 16

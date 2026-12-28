@@ -30,6 +30,7 @@ from pathlib import Path
 
 import hydra
 import numpy as np
+import peft
 import torch
 from accelerate.utils import patch_environment
 from huggingface_hub import DatasetCard, login
@@ -59,6 +60,7 @@ from planktonzilla.utils.hydra import (
     task_wrapper,
 )
 from planktonzilla.utils.logger import get_pylogger
+from planktonzilla.utils.saved_names import translate_saved_names
 
 log = get_pylogger(__name__)
 
@@ -698,6 +700,43 @@ def build_compute_loss_func(loss_module):
     return compute_loss
 
 
+def add_adapter(model, adapters: DictConfig) -> peft.PeftModel:
+    """Add the adapter that the `peft` config describes to `model`, to be trained with the classification head.
+
+    The result is a `PeftModel`, because `Trainer` loads the adapter of a checkpoint into nothing else, be it the
+    best one at the end of a run or the one a run resumes from. `model.add_adapter`, of transformers, adds the
+    same layers without making one, and `load_best_model_at_end` then failed after the last step.
+
+    Two things are settled here, whatever the config says:
+
+    * PEFT knows the adapter as "default". It saves an adapter of any other name in a subfolder of the checkpoint,
+      where `Trainer` does not look for the best one: it logs a warning and keeps the weights of the last step.
+    * The head is trained, and saved with the adapter. PEFT freezes everything else, and the head of a run is
+      new: it would keep its random weights, and no checkpoint would hold them.
+
+    Args:
+        model: The classifier. It is changed in place.
+        adapters: The `peft` group of the config: one PEFT config, under a name that only the log uses.
+
+    Raises:
+        ValueError: if there are several adapters, of which `Trainer` would load only the first from the best
+            checkpoint, or if `model` has no classification head that can be identified.
+    """
+    if len(adapters) != 1:
+        raise ValueError(f"A run trains one adapter, but `peft` describes {len(adapters)}: {', '.join(adapters)}.")
+    [(name, config)] = adapters.items()
+    adapter = hydra.utils.instantiate(config, _convert_="all")
+
+    head = {parameter.rpartition(".")[0] for parameter in freeze_backbone_except_head(model)}
+    adapter.modules_to_save = sorted(head.union(adapter.modules_to_save or []))
+
+    model = peft.get_peft_model(model, adapter)
+    trained, total = model.get_nb_trainable_parameters()
+    log.info(f"Added the adapter «{name}»: {config}.")
+    log.info(f"Training {trained:,} of {total:,} parameters: the adapter and {', '.join(adapter.modules_to_save)}.")
+    return model
+
+
 @task_wrapper
 def train(cfg: DictConfig) -> tuple[dict, dict]:
     """Trains the model. Can additionally evaluate on a testset, using best weights obtained during
@@ -769,14 +808,11 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     model = build_model(cfg, dataset_wrapper.id2label, dataset_wrapper.label2id)
 
     if cfg.get("peft"):
-        log.info("Adding LoRA adapter(s).")
-        for adapter_name in cfg.peft:
-            adapter = hydra.utils.instantiate(cfg.peft[adapter_name])
-            model.add_adapter(adapter, adapter_name=adapter_name)
-            log.info(f"Added LoRA adapter «{adapter_name}»: {cfg.peft[adapter_name]}.")
-
+        # Instead of `freeze_backbone`, not before it: PEFT freezes the backbone itself, and `freeze_backbone`
+        # would freeze the adapter as well.
+        model = add_adapter(model, cfg.peft)
     # freeze backbone
-    if cfg.freeze_backbone:
+    elif cfg.freeze_backbone:
         log.info("Model backbone will not be trained.")
         trainable = freeze_backbone_except_head(model)
         log.info(f"Trainable head parameters: {trainable}.")
@@ -855,6 +891,8 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         f"Evaluating with top-{top_k} accuracy and shot groups "
         f"few<{shot_thresholds[0]} <=medium<= {shot_thresholds[1]}<many training images per class."
     )
+    # Without it, `Trainer` loads only a part of the best checkpoint of a ViT and of some other models.
+    translate_saved_names(model)
     trainer: Trainer = Trainer(
         model=model,
         args=training_args,
@@ -912,6 +950,11 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
         log.info("Test-set evaluation skipped (eval_test=false). Set eval_test=true for a final run.")
 
     if cfg.model_push_to_hub:
+        if cfg.get("peft"):
+            # The Hub gets a whole model, as from any other run. Given the adapter alone, `from_pretrained` builds the
+            # base model with the classes of the base model, and fails to load the head of this one.
+            log.info("Merging the adapter into the model, which is published whole.")
+            object_dict["model"] = trainer.model = trainer.model.merge_and_unload()
         log.info(f"Pushing trained model to HuggingFace hub as «{training_args.hub_model_id}».")
         url = trainer.push_to_hub(dataset=dataset_wrapper.name, license="mit")
         log.info(f"Pushed model is available at: {url}.")
