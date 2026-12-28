@@ -45,7 +45,7 @@ from transformers import AutoModelForImageClassification, Trainer, TrainingArgum
 
 from planktonzilla.clip_model import ClipClassifier
 from planktonzilla.dataset import DatasetWrapper
-from planktonzilla.heads import replace_head_with_cosine
+from planktonzilla.heads import fold_cosine_head, replace_head_with_cosine
 from planktonzilla.resume import (
     MoveScheduleToResumedStep,
     check_adapter,
@@ -966,6 +966,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
             # base model with the classes of the base model, and fails to load the head of this one.
             log.info("Merging the adapter into the model, which is published whole.")
             object_dict["model"] = trainer.model = trainer.model.merge_and_unload()
+        # After the merge, which puts the trained head into the model.
+        if fold_cosine_head(trainer.model, trainer.eval_dataset, training_args.per_device_eval_batch_size):
+            log.info("The cosine head is published as a linear one: the same classes, nearly the same probabilities.")
         log.info(f"Pushing trained model to HuggingFace hub as «{training_args.hub_model_id}».")
         url = trainer.push_to_hub(dataset=dataset_wrapper.name, license="mit")
         log.info(f"Pushed model is available at: {url}.")

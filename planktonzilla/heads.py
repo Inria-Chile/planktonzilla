@@ -21,6 +21,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
+from torch.utils.data import DataLoader, Dataset, Subset
+from transformers import PreTrainedModel
 
 # CLIP's initial temperature, 1 / 0.07. A cosine logit lives in [-1, 1], so it needs a
 # scale of this order before softmax produces usable gradients.
@@ -71,6 +73,18 @@ class CosineClassifier(nn.Module):
         normalised_features = F.normalize(features, dim=-1)
         normalised_weight = F.normalize(self.weight, dim=-1)
         return self.scale * F.linear(normalised_features, normalised_weight)
+
+    def to_linear(self, feature_norm: float | torch.Tensor) -> nn.Linear:
+        """The linear head that gives the logits of this one for features of norm ``feature_norm``.
+
+        For any other features ``x`` it gives those logits times ``||x|| / feature_norm``. The factor is the same for
+        every class, so the predicted class is too. The probabilities are those of another temperature.
+        """
+        linear = nn.Linear(self.in_features, self.out_features).to(self.weight)
+        with torch.no_grad():
+            linear.weight.copy_(self.scale / feature_norm * F.normalize(self.weight, dim=-1))
+            linear.bias.zero_()
+        return linear
 
     def extra_repr(self) -> str:
         return (
@@ -132,3 +146,40 @@ def replace_head_with_cosine(model: nn.Module, scale: float | None = None, learn
             f"{type(installed).__name__}. The model needs a `set_head` method, or a plain attribute."
         )
     return head
+
+
+def fold_cosine_head(model: nn.Module, images: Dataset, batch_size: int) -> bool:
+    """Swap the cosine head of a transformers model for a linear one, so that `from_pretrained` can load what it saves.
+
+    `from_pretrained` builds a model from its config, which says nothing of a cosine head. It would put the class weights
+    into a linear head as they are, and lose the normalisation and the temperature.
+
+    The linear head predicts the same class for every image, with nearly the same probability. It cannot divide by the
+    norm of the features of each image, as the cosine head does, and divides by their mean norm over a few hundred of
+    `images` instead. If it did not divide at all, most probabilities would be close to 0 or 1.
+
+    A model with another head is left as it is. So is a `ClipClassifier`, which `from_pretrained` cannot open.
+
+    Args:
+        model: The model, which is changed in place.
+        images: Examples with `pixel_values`, transformed as for inference: the validation split of a run.
+        batch_size: How many of them go through the model at once.
+
+    Returns:
+        Whether there was a cosine head to swap.
+    """
+    name = next((name for name, module in model.named_children() if isinstance(module, CosineClassifier)), None)
+    if name is None or not isinstance(model, PreTrainedModel):
+        return False
+
+    head = getattr(model, name)
+    norms = []
+    head.register_forward_pre_hook(lambda module, inputs: norms.append(inputs[0].float().norm(dim=-1)))
+    # From the whole split: it can be sorted by class, and the norm depends on the class.
+    sample = Subset(images, range(0, len(images), len(images) // 512 + 1))
+    model.eval()
+    with torch.no_grad():
+        for batch in DataLoader(sample, batch_size):
+            model(pixel_values=batch["pixel_values"].to(model.device, model.dtype))
+    setattr(model, name, head.to_linear(torch.cat(norms).mean()))
+    return True
