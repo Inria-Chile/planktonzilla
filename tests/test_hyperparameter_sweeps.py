@@ -98,9 +98,10 @@ def sweep(hydra_sweep_runner, monkeypatch, tmp_path, inputs):
                 "img_size=16",
                 "extras.print_config=false",
                 "extras.ignore_warnings=false",
-                # Logging is configured for the whole process: it would stay so for the tests after these.
-                "hydra/job_logging=disabled",
-                "hydra/hydra_logging=disabled",
+                # Hydra leaves the logging of this process as it is. With `disabled` it would turn it off, and so for
+                # every later test.
+                "hydra/job_logging=none",
+                "hydra/hydra_logging=none",
                 # The same run on a machine with GPUs, where `Trainer` would multiply the batch by their number.
                 "+training_arguments.use_cpu=true",
                 "training_arguments.fp16=false",
