@@ -1955,7 +1955,8 @@ UVP5 rows matched by `ObjID` (2026-12-29), the 13,428 that have a depth are all 
 shallower than the deposit's. The deposit is consistent with its own 5 m depth bins, and nothing
 read here says why the two differ.
 
-A build copies what the deposit records and applies no correction. A dataset that mixes
+**Decided (2026-12-29):** keep the deposit's depths. A build copies what the deposit records and
+applies no correction. A dataset that mixes
 published and rebuilt UVP5 rows has a 1.2 m step between them: keep one convention for the
 whole source (a `global_uvp5` rebuild replaces all of its rows, so splicing does not mix them).
 
