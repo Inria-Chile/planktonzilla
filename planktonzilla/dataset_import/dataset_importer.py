@@ -2208,7 +2208,8 @@ class DatasetImporter(MetadataExtractor):
         pinned = [target for target in [*pinned, *self._backup_only_metadata_targets()] if target[1] not in probed]
         if pinned:
             results.extend(
-                replace(result, kind="metadata", size=None)
+                # A line about the backup stays one: the report says an outage of it once, by its kind.
+                replace(result, size=None, kind=result.kind if result.kind == "backup" else "metadata")
                 for result in self._probe_with_backup(pinned, timeout=timeout, session=session)
             )
         return results
@@ -3179,9 +3180,15 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
         entries = [self.backup_entry_for(url) for url in self.metadata_urls] + [self.backup.named(WHOI_HDR_ARCHIVE)]
         return [entry for entry in entries if entry is not None]
 
+    def _metadata_entries_to_read(self) -> list[source_backup.BackupEntry]:
+        """The pins a run is going to read: none while the metadata table on disk is current."""
+        if self.metadata_table_is_current() and not self.force_download:
+            return []
+        return self._metadata_entries()
+
     def missing_sidecars(self) -> list[Path]:
         """The pinned metadata files a run would fetch."""
-        paths = [(self.whoi_backup_dir / entry.sha256[:16] / entry.path, entry) for entry in self._metadata_entries()]
+        paths = [(self.whoi_backup_dir / entry.sha256[:16] / entry.path, entry) for entry in self._metadata_entries_to_read()]
         return [path for path, entry in paths if not path.is_file() or source_backup.pin_problem(path, entry)]
 
     def ensure_sidecars(self) -> dict[str, Path]:
@@ -3190,7 +3197,7 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
         Under ``raw_files_from=backup_only`` :meth:`fetch_from_backup` raises instead.
         """
         files = {}
-        for entry in self._metadata_entries():
+        for entry in self._metadata_entries_to_read():
             path = self.fetch_from_backup(entry, directory=self.whoi_backup_dir)
             if path is not None:
                 files[entry.name] = path

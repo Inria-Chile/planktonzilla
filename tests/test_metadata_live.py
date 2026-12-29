@@ -434,3 +434,19 @@ def test_whoi_header_cache_keeps_the_line_ends_the_dashboard_serves(tmp_path):
     context = MetadataContext(extractor, session=session)
     assert [live.WHOIMetadata._whoi_header(context, bin_id) for _ in range(2)] == [served, served]
     assert len(session.seen) == 1
+
+
+def test_whoi_asks_for_no_sidecar_while_its_metadata_table_is_current(tmp_path, monkeypatch):
+    importer = WHOIPlanktonDatasetImporter(
+        data_dir=tmp_path, hf_dataset_name="whoi-plankton", push_to_hub=False, backup_source="whoi"
+    )
+    fetched = []
+    monkeypatch.setattr(importer, "fetch_from_backup", lambda entry, directory: fetched.append(entry.name))
+
+    monkeypatch.setattr(importer, "metadata_table_is_current", lambda: True)
+    assert importer.missing_sidecars() == [] and importer.ensure_sidecars() == {} and fetched == []
+
+    monkeypatch.setattr(importer, "metadata_table_is_current", lambda: False)
+    assert len(importer.missing_sidecars()) == 3
+    importer.ensure_sidecars()
+    assert len(fetched) == 3

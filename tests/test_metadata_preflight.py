@@ -122,3 +122,16 @@ def test_a_metadata_url_is_given_longer_than_a_short_check_timeout(tmp_path, mon
     _source(tmp_path).probe_downloads(timeout=5)
 
     assert waited == {ARCHIVE: 5, TABLE: di.METADATA_PROBE_TIMEOUT}
+
+
+def test_an_outage_line_of_the_backup_keeps_its_kind_among_the_metadata_probes(tmp_path, monkeypatch):
+    source = _source(tmp_path)
+    outage = di.ProbeResult(kind="backup", location="https://huggingface.co/datasets/o/r", ok=True, detail="down", warning="x")
+    fallback = di.ProbeResult(kind="url", location=TABLE, ok=True, detail="HTTP 200", size=100)
+    monkeypatch.setattr(source, "backup_entry_for", lambda url: object())
+    monkeypatch.setattr(source, "backup_target", lambda entry: ("backup", "pinned"))
+    monkeypatch.setattr(source, "_probe_with_backup", lambda targets, **kwargs: [outage, fallback])
+
+    results = source._probe_metadata_urls({ARCHIVE}, timeout=5, session=None)
+
+    assert [(result.kind, result.size) for result in results] == [("backup", None), ("metadata", None)]

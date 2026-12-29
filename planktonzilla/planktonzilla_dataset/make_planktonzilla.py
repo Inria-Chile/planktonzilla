@@ -1194,7 +1194,8 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
         results = [result for result in results if not _is_backup_outage(result)]
 
         failures = [result for result in results if not result.ok]
-        blocking = blocking or (name in pending and any(result.kind == "metadata" for result in failures))
+        metadata_only = scope != "all" and name not in wanted
+        blocking = blocking or (name in pending and any(metadata_only or result.kind == "metadata" for result in failures))
         sizes = [result.size for result in results if result.size]
         if name in wanted:
             total += sum(sizes)
@@ -1210,8 +1211,9 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             # Nothing stands for what this source would fetch instead (a Tara Pacific
             # source re-pages EcoTaxa): saying «0 target(s) reachable» would read as a verdict.
             checks.append(Check(f"download:{name}", True, "no publisher target to probe; see the backup check"))
-        elif scope != "all" and name not in wanted:
-            detail = f"imagefolder reused; {len(results)} metadata URL(s) reachable"
+        elif metadata_only:
+            reached = [result for result in results if not (result.kind == "backup" and result.warning)]
+            detail = f"imagefolder reused; {len(reached)} metadata URL(s) reachable{_backup_route(reached)}"
             checks.append(Check(f"download:{name}", True, detail))
         else:
             # A backup copy the run does without (its warning follows) is not a target

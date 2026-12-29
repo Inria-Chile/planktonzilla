@@ -177,8 +177,8 @@ class WHOIMetadata(MetadataExtractor):
         """The backup's copies: outside ``raw_dir`` and the metadata cache, which cleanup and redownload remove."""
         return Path(self.data_dir) / "whoi_metadata"
 
-    def backup_metadata_urls(self) -> tuple[str, ...]:
-        return self.metadata_urls
+    def backup_metadata_urls(self) -> tuple[tuple[str, str], ...]:
+        return (WHOI_EXPORT_URL, WHOI_EXPORT_FILE), (MVCO_TEMPERATURE_URL, MVCO_TEMPERATURE_FILE)
 
     @staticmethod
     def whoi_bin_id(original_path: str) -> str:

@@ -381,8 +381,8 @@ class MetadataExtractor:
         """
         return False
 
-    def backup_metadata_urls(self) -> tuple[str, ...]:
-        """The publisher URLs :meth:`backup_metadata_files` reads, for the backup's dry run to probe."""
+    def backup_metadata_urls(self) -> tuple[tuple[str, str], ...]:
+        """``(url, cached file name)`` of what :meth:`backup_metadata_files` downloads, for the backup's dry run."""
         return ()
 
     def backup_metadata_files(self, context: MetadataContext, archives: list[Path], staging: Path) -> list:

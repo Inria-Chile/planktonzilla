@@ -1467,7 +1467,12 @@ def _probe_source(entry, importer, cfg) -> list[ProbeResult]:
             else:
                 results.append(probe_local_file(location, kind=kind))
         if isinstance(importer, MetadataExtractor):
-            for url in importer.backup_metadata_urls():
+            for url, file_name in importer.backup_metadata_urls():
+                cached = importer.metadata_cache_dir / file_name
+                if cached.is_file() and not importer.force_download:
+                    detail = f"already on disk ({naturalsize(cached.stat().st_size)}): nothing to download"
+                    results.append(ProbeResult(kind="url", location=url, ok=True, detail=detail))
+                    continue
                 timeout = max(cfg.check_timeout, METADATA_PROBE_TIMEOUT)
                 results.append(probe_url(url, timeout=timeout, session=session, user_agent=importer.http_user_agent))
     return results
