@@ -112,10 +112,10 @@ of the resized image to whole grey levels, which can change the class of an imag
 base model is from timm, you can avoid this: give the processor `torchvision.transforms.functional.to_tensor(image)` instead
 of `image`.
 
-Models uploaded by an older version of `pz_train` do not have these settings, except the `zooscannet_*` and `whoi_*` models
-of `project-oceania`, which were corrected later. Without them, `AutoImageProcessor` stops with an error or, if the base
-model is from timm, prepares images as for the base model. For such a model, use the `transform` of its training dataset in
-`configs/dataset/` instead.
+Models uploaded by an older version of `pz_train` do not have these settings, except `timm-eva02-large-m38m-ft-planktonzilla`
+and the `zooscannet_*` and `whoi_*` models of `project-oceania`, which were corrected later. Without them,
+`AutoImageProcessor` stops with an error or, if the base model is from timm, prepares images as for the base model. For such a
+model, use the `transform` of its training dataset in `configs/dataset/` instead.
 
 ## Project Structure
 
