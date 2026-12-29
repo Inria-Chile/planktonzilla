@@ -36,6 +36,7 @@ from safetensors.torch import load_file, save_file
 from timm.data import create_transform, resolve_data_config
 from torch import nn
 from torchvision.transforms import InterpolationMode, v2
+from torchvision.transforms.functional import to_tensor
 from transformers import (
     AutoImageProcessor,
     AutoModelForImageClassification,
@@ -408,6 +409,19 @@ def test_timm_finds_the_preprocessing_of_the_run_too():
     for use_test_size in (False, True):
         options = resolve_data_config(pretrained_cfg=model.config.pretrained_cfg, use_test_size=use_test_size)
         assert_same_pixels(create_transform(**options), transform)
+
+
+def test_a_timm_model_rounds_no_pixels_of_a_tensor(tmp_path):
+    """The README recommends it, because the rounding costs some models accuracy."""
+    transform = v2.Compose([CONVERT, RESIZE, NORMALIZE])
+    config = TimmWrapperConfig(pretrained_cfg=OF_A_BASE_MODEL)
+    train.build_image_processor(transform, SimpleNamespace(config=config))
+    config.save_pretrained(tmp_path)
+
+    noise = np.random.default_rng(0).integers(0, 256, (50, 90, 3), dtype=np.uint8)
+    prepared = as_the_readme_says(tmp_path)(to_tensor(noise))
+
+    torch.testing.assert_close(prepared, transform(PILImage.fromarray(noise)), atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize(
