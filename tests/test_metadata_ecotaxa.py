@@ -165,22 +165,23 @@ def test_zooscan_maps_old_ids_and_keeps_them_as_objid(tmp_path, monkeypatch):
     first, second, unknown = records(source, ["/a/87.png", "/b/88.png", "/b/89.png"])
 
     assert first["ObjID"] == "87" and first["ecotaxa_objid"] == 104000000001
-    assert first["Timestamp"] == "2019-05-02" and first["ecotaxa_objtime"] == "12:00:00"
+    assert first["Timestamp"] == "2019-05-02T12:00:00" and "ecotaxa_objtime" not in first
     assert (first["Latitude"], first["Depth_min"], first["Depth_max"]) == (43.5, 0.0, 75.0)
-    assert first["ship"] == "sagitta" and not {"duration", "ship_speed", "nb_jar"} & set(first)
-    assert first["pixel_size_um"] == 10.6
+    # Placeholders are what the source wrote: kept, and flagged by the build.
+    assert (first["ship"], first["net_duration"], first["ship_speed"], first["nb_jar"]) == ("sagitta", "99999", "9999", "999")
+    assert first["particle_pixel_size_mm"] == 0.0106
     assert "position_source" in first
-    assert second["Timestamp"] == "2019-05-02T10:15:30+00:00"
-    assert "Latitude" not in second and "position_source" not in second and "pixel_size_um" not in second
+    assert second["Timestamp"] == "2019-05-02T10:15:30"
+    assert "Latitude" not in second and "position_source" not in second and "particle_pixel_size_mm" not in second
     assert unknown == {"ObjID": "89"}
     assert not any("operator" in url or "annot" in url for url in fake.urls)
 
 
-def test_zooscan_midnight_is_no_time_of_day(tmp_path, monkeypatch):
+def test_zooscan_midnight_is_kept_as_written(tmp_path, monkeypatch):
     fake = FakeEcoTaxa(objects={1040: [obj(104000000001, objtime="00:00:00", acquisid=1)]}, migrated={"87": 104000000001})
     source = importer(dataset_importer.ZooScanNetDatasetImporter, tmp_path, monkeypatch, fake, ["a/87.png"])
     (record,) = records(source, ["/a/87.png"])
-    assert record["Timestamp"] == "2019-05-02" and record["ecotaxa_objtime"] == "00:00:00"
+    assert record["Timestamp"] == "2019-05-02T00:00:00" and "ecotaxa_objtime" not in record
 
 
 def test_flowcam_time_is_not_a_time_of_day(tmp_path, monkeypatch):
@@ -192,14 +193,14 @@ def test_flowcam_time_is_not_a_time_of_day(tmp_path, monkeypatch):
     assert record["sampling_project"] == "tara"
 
 
-def test_uvp6_pixel_size_in_one_unit(tmp_path, monkeypatch):
+def test_uvp6_pixel_size_is_kept_as_written(tmp_path, monkeypatch):
     fake = FakeEcoTaxa(
         objects={4591: [obj(459100000001, pixel="0.073"), obj(459100000002, pixel="73", depth_min=None, depth_max=None)]},
         migrated={"1": 459100000001, "2": 459100000002},
     )
     source = importer(dataset_importer.UVP6NetDatasetImporter, tmp_path, monkeypatch, fake, ["a/1.png", "a/2.png"])
     first, second = records(source, ["/a/1.png", "/a/2.png"])
-    assert first["pixel_size_um"] == second["pixel_size_um"] == 73
+    assert (first["pixel"], second["pixel"]) == ("0.073", "73")
     assert "Depth_min" not in second
 
 
@@ -260,7 +261,8 @@ def features(tmp_path, folder, columns, rows):
 
 
 @pytest.mark.parametrize(
-    ("written", "timestamp"), [("2201", "2016-05-01T00:22:01+00:00"), ("0", "2016-05-01"), ("000000", "2016-05-01")]
+    ("written", "timestamp"),
+    [("2201", "2016-05-01T00:22:01"), ("0", "2016-05-01T00:00:00"), ("000000", "2016-05-01T00:00:00")],
 )
 def test_zoocam_joins_on_measurements(tmp_path, monkeypatch, written, timestamp):
     measured = [2857, 2857, 494823, 72, 239, 239, 58.950602, 173.19671, 550.416306]
@@ -291,11 +293,11 @@ def test_zoocam_joins_on_measurements(tmp_path, monkeypatch, written, timestamp)
     found, missing = records(source, ["/a/11.png", "/a/12.png"])
     assert found["ObjID"] == "11" and found["ecotaxa_objid"] == 415347546
     assert found["Timestamp"] == timestamp
-    assert ("no time of day" in found["timestamp_source"]) is (written != "2201")
+    assert "time zone not stated" in found["timestamp_source"]
     assert (found["Latitude"], found["Longitude"], found["Depth_min"]) == (43.6686, -2.3383, 0.0)
     assert "Depth_max" not in found
     assert found["ship"] == "Thalassa" and found["pixel_size_um"] == 10.3
-    assert found["sampling_gear"] == "WP2_200µm"
+    assert found["sampling_gear"] == "WP2_200Âµm"  # as the file writes it
     assert missing == {"ObjID": "12"}
 
 
@@ -320,6 +322,6 @@ def test_isiis_joins_on_measurements(tmp_path, monkeypatch):
     assert found["ObjID"] == "21" and found["ecotaxa_objid"] == 336400000001 and found["ecotaxa_project"] == 3364
     assert found["water_temperature"] == 26.45 and "water_temperature_source" in found
     assert (found["Depth_min"], found["Depth_max"]) == (1.96, 1.96)
-    assert found["Timestamp"] == "2019-05-02T10:15:30+00:00"
+    assert found["Timestamp"] == "2019-05-02T10:15:30"
     assert missing == {"ObjID": "22"}
     assert json.dumps(found)

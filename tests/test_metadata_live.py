@@ -128,8 +128,17 @@ def test_whoi_record_and_cached_headers(tmp_path):
     records, session = _run(extractor, _whoi_routes())
 
     record = records[f"{_BIN}_00002"]
-    assert (record["BinID"], record["Timestamp"], record["Latitude"], record["Depth"]) == (_BIN, "2006-10-07", 41.325, 0.0)
-    assert (record["instrument_temperature"], record["Humidity"], record["water_temperature"]) == (19.05, 14.76, 18.21)
+    assert (record["BinID"], record["Timestamp"], record["Latitude"], record["Depth"]) == (
+        _BIN,
+        "2006-10-07T01:04:03+00:00",
+        41.325,
+        0.0,
+    )
+    assert (record["instrument_temperature"], record["instrument_humidity"], record["water_temperature"]) == (
+        19.05,
+        14.76,
+        18.21,
+    )
     assert record["bin_tags"] == "reagent_damaged"
     assert record["instrument_temperature_source"] and record["position_source"] and record["water_temperature_source"]
     assert session.seen.count(live.WHOI_HDR_URL.format(bin_id=_BIN)) == 1
@@ -204,7 +213,7 @@ def _condtemp_zip() -> bytes:
     return buffer.getvalue()
 
 
-def test_jedi_times_are_utc_and_the_sensor_is_joined(tmp_path):
+def test_jedi_times_keep_their_offset_and_the_sensor_is_joined(tmp_path):
     extractor = _extractor(live.JEDIOceansMetadata, tmp_path)
     records, _ = _run(
         extractor,
@@ -212,7 +221,7 @@ def test_jedi_times_are_utc_and_the_sensor_is_joined(tmp_path):
     )
 
     first = records[extractor.metadata_key("/LClass_a/20141001_131452.622.0.png")]
-    assert first["Timestamp"] == "2014-10-01T04:14:52.622000+00:00"
+    assert first["Timestamp"] == "2014-10-01T13:14:52.622000+09:00"
     assert (first["water_temperature"], first["salinity"], first["conductivity"]) == (23.203, 34.123, 50.059)
     assert first["water_temperature_source"] and first["position_source"]
     assert "ObjID" not in first
@@ -222,7 +231,7 @@ def test_jedi_times_are_utc_and_the_sensor_is_joined(tmp_path):
     assert spike["water_temperature"] == 20.068
     # The archive names one class folder with a trailing underscore the CSV does not have.
     assert extractor.metadata_key("/LClass_a_/20141001_131452.622.0.png") in records
-    assert "salinity" not in spike and "conductivity" not in spike
+    assert (spike["salinity"], spike["conductivity"]) == (79.0, 45.4)  # kept, spike or not
 
 
 # --- FREPJ ----------------------------------------------------------------------------
@@ -248,10 +257,11 @@ def test_frepj_join(tmp_path):
         "magnification": "40",
         "site": "akigawadam",
         "site_name": "Akigawa Dam",
-        "Latitude": "35.4",
-        "Longitude": "137.4",
+        "Latitude": 35.4,
+        "Longitude": 137.4,
         "position_source": records["40_1"]["position_source"],
         "Timestamp": "2018-03-15",
+        "sampling_date": "2018.03.15",
         "upstream_others": "male",
     }
     other = records["100_2"]
@@ -352,10 +362,10 @@ def test_tara_record_and_no_annotator_names(tmp_path):
         1344,
         "2016-09-01T10:20:30",
     )
-    assert (record["Latitude"], record["Depth_max"]) == ("-23.4212", "0.16")
+    assert (record["Latitude"], record["Depth_max"]) == (-23.4212, 0.16)
     assert (record["water_temperature"], record["stationid"], record["net_mesh_um"]) == (23.09845, "i06oa053", "333")
     assert "underway-tsg" in record["water_temperature_source"]
-    assert "salinity" not in record and "net_duration" not in record
+    assert record["salinity"] == "nav" and record["net_duration"] == "99999"  # both flagged by the build
     assert not any("somebody" in str(value) for value in record.values())
     cached = "".join(path.read_text() for path in (tmp_path / "metadata_sources").rglob("*.json"))
     assert "somebody" not in cached
@@ -383,8 +393,11 @@ def test_match_sample(orig_id, expected):
         # Some bins have the header line and no value line.
         ('"Temp Humidity BinarizeThresh"\r\n', {}),
         # A value line without commas is split on blanks.
-        ('"Temp Humidity BinarizeThresh"\r\n 32.5 10.8 40\r\n', {"instrument_temperature": 32.5, "Humidity": 10.8}),
-        ('"Temp Humidity BinarizeThresh"\r\n" n/a"," 10.8"," 40"\r\n', {"Humidity": 10.8}),
+        ('"Temp Humidity BinarizeThresh"\r\n 32.5 10.8 40\r\n', {"instrument_temperature": 32.5, "instrument_humidity": 10.8}),
+        (
+            '"Temp Humidity BinarizeThresh"\r\n" n/a"," 10.8"," 40"\r\n',
+            {"instrument_temperature": " n/a", "instrument_humidity": 10.8},
+        ),
     ],
 )
 def test_parse_ifcb_hdr_variants(text, expected):

@@ -14,7 +14,8 @@ The taxonomy/ID re-sync only updates columns that already exist, and every synce
 column must be present — a missing one is an error, not a skip. The license columns
 are the one addition, and they are appended without reading the image column at all
 (see ``add_license_columns``). A ``Temperature`` column is migrated to ``water_temperature``
-(``make_planktonzilla.migrate_water_temperature``, KI-42). No rows are added or removed by either step.
+and a ``Humidity`` column moved to ``custom_metadata``, and ``validation_issues`` is said
+for every row (``make_planktonzilla.migrate_base_metadata``, KI-42). No rows are added or removed.
 
 The re-sync is a full-table ``map``: it rewrites every row, taxonomy columns included,
 from the current CSV. To add *only* the license columns — leaving the published taxonomy
@@ -261,7 +262,7 @@ def main(cfg: DictConfig) -> None:
     else:
         # The CSV is never even read: no lookup is built, no full-table map runs, and the
         # published taxonomy/ID columns are carried through byte for byte. The license columns
-        # are then the only addition, beside the Temperature migration below.
+        # are then the only addition, beside the metadata migration below.
         logger.info("sync_taxonomy=false: leaving the published taxonomy and external IDs untouched.")
         dataset_final = ds
 
@@ -271,11 +272,10 @@ def main(cfg: DictConfig) -> None:
 
     # As `pz_planktonzilla base=hub sources=[]` does, so that the two commands write one schema.
     # Imported here because that module imports this one.
-    from planktonzilla.planktonzilla_dataset.make_planktonzilla import ensure_custom_metadata, migrate_water_temperature
+    from planktonzilla.planktonzilla_dataset.make_planktonzilla import ensure_custom_metadata, migrate_base_metadata
 
-    if "Temperature" in dataset_final.column_names:
-        dataset_final = ensure_custom_metadata(dataset_final, where=repo_id)
-        dataset_final = migrate_water_temperature(dataset_final, where=repo_id)
+    dataset_final = ensure_custom_metadata(dataset_final, where=repo_id)
+    dataset_final = migrate_base_metadata(dataset_final, where=repo_id)
 
     logger.info(f"Saving dataset to disk ({output_dir})...")
     dataset_final.save_to_disk(output_dir)

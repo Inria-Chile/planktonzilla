@@ -125,6 +125,7 @@ NO_LINEAGE_RENAMED = "no lineage, another label"
 WATER_TEMPERATURE_NOTE = "Named water_temperature: the water temperature each source records, where it records one."
 
 # What the two columns that are filled for WHOI alone hold (:func:`schema`, :func:`differences`).
+HUMIDITY_MOVED_NOTE = "No column here: it is the humidity inside the instrument, kept as custom_metadata.instrument_humidity."
 IFCB_READINGS_NOTE = (
     "Filled for the WHOI images only, from the `Temp Humidity` line of the header of each IFCB sample bin: "
     "readings the instrument records with the bin."
@@ -619,7 +620,8 @@ def schema(metadata_dir: str | os.PathLike) -> pl.DataFrame:
         note = ""
         column = temperature if feature == "Temperature" and temperature else feature
         if feature == "Humidity":
-            note = f"The sixth geo-environmental variable; the text of section 2.1 calls it salinity. {IFCB_READINGS_NOTE}"
+            readings = IFCB_READINGS_NOTE if feature in published else HUMIDITY_MOVED_NOTE
+            note = f"The sixth geo-environmental variable; the text of section 2.1 calls it salinity. {readings}"
         elif column == "water_temperature":
             note = f'Table 4 describes it as "{reference.TABLE_4_TEMPERATURE}". {WATER_TEMPERATURE_NOTE}'
         elif feature == "Temperature":
@@ -857,13 +859,13 @@ def differences(counts: pl.DataFrame, *, metadata_dir: str | os.PathLike | None 
     unnamed = [column for column in GEO_ENVIRONMENTAL_COLUMNS if column not in TEXT_VARIABLE_COLUMNS.values()]
     if missing:
         where = "Table 4 and the published dataset have" if published is not None else "Table 4 has"
-        add(
-            "Section 2.1 (text), Table 4",
-            "geo-environmental variables",
-            ", ".join(missing),
-            ", ".join(unnamed),
-            f"{where} no column for {', '.join(missing)}; the sixth variable there is {', '.join(unnamed)}.",
-        )
+        note = f"{where} no column for {', '.join(missing)}; the sixth variable there is {', '.join(unnamed)}."
+        if published is not None and "Humidity" not in available:
+            note = (
+                f"Table 4 and this copy have no column for {', '.join(missing)}; the sixth variable of Table 4 is "
+                "Humidity, which is in Table 4 only: the build keeps it as custom_metadata.instrument_humidity."
+            )
+        add("Section 2.1 (text), Table 4", "geo-environmental variables", ", ".join(missing), ", ".join(unnamed), note)
 
     # A build's copy names the column water_temperature and holds what Table 4 describes.
     held = "Temperature"

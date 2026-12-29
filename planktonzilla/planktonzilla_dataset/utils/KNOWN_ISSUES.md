@@ -98,7 +98,7 @@ otherwise.
 | KI-38 | decision log | none (same rows) | Fairdata moved its Download API and asks for a solved proof-of-work challenge; the resolver solves it, and no longer takes a partial package |
 | KI-39 | decision log | none (same rows) | a build takes every source's raw files from the Hub backup of the sources, pinned by checksum to one commit; the publishers are the fallback |
 | KI-40 | open, documented | none (17M) / MEDIUM on a rebuild of `global_uvp5` | the deposit's UVP5 depths are 1.2 m deeper than the published ones |
-| KI-42 | open, documented | schema (a build or a spliced base) | `Temperature` is now `water_temperature` and holds water only; the instrument's reading is `custom_metadata.instrument_temperature` |
+| KI-42 | open, documented | schema (a build or a spliced base) | `water_temperature` holds water only; the instrument's readings are in `custom_metadata`; values are kept as recorded and flagged in `validation_issues` |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -1984,44 +1984,67 @@ it downloads from the publishers, and stops under `raw_files_from=backup_only`. 
 refuses a name that answers as another repo. Deleting the empty repo is left to its owner. Entries
 above that name `mofomo/` mean the repo now at `project-oceania/`.
 
-## KI-42 — `Temperature` became `water_temperature`: the schema differs from the published dataset
+## KI-42 — `Temperature` became `water_temperature` and `Humidity` left the columns: the schema differs from the published dataset
 
-**The published `planktonzilla-17M`** has a column `Temperature`. It is filled for `whoi` alone, with
-the `Temp` of each IFCB sample bin's `.hdr`: a reading the instrument records about itself (values
-from −65.5 to 94.6), not the temperature of the water. The published dataset is unchanged.
+**The published `planktonzilla-17M`** has the columns `Temperature` and `Humidity`, filled for `whoi` alone
+from each IFCB sample bin's `.hdr`: readings the instrument records about itself (temperatures from
+−65.5 to 94.6), not of the water or the place. The published dataset is unchanged.
 
-**A build** has `water_temperature` instead, and it holds water temperature only, in [−2, 40] °C. For
-`whoi` it is the MVCO daily value of the sampling day. The instrument's reading is
-`custom_metadata.instrument_temperature` (with `instrument_temperature_source`), in [−50, 100].
-`Humidity` stays a column, unchanged: like that reading, it is the **instrument's**, not the
-environment's.
+**A build** has `water_temperature` instead, which holds water temperature only (for `whoi`, the MVCO
+daily value of the sampling day), and no `Humidity`. The instrument's readings are
+`custom_metadata.instrument_temperature` (with `instrument_temperature_source`) and
+`custom_metadata.instrument_humidity`.
 
-**A base that has `Temperature`** is migrated when it is loaded
-(`make_planktonzilla.migrate_water_temperature`, also run by `pz_update_planktonzilla`): the column is
-renamed, and so are the `temperature_source` and `temperature_time_offset_s` keys of the other sources
-(a value outside [−2, 40] is left out, with those keys); for `whoi` rows the old value moves to `custom_metadata.instrument_temperature` (dropped when
-outside its range) and `water_temperature` comes from `custom_metadata.water_temperature`, else null.
-The published base has no `custom_metadata`, so **splicing into it leaves `water_temperature` null for
-every carried `whoi` row**; rebuild `whoi` to fill it. The migration renames and moves only: rows
-carried from a base built before this change keep their other `custom_metadata` keys and formats until
-their source is rebuilt. Publish the result on a `push_revision`.
+**No source value is altered or dropped.** A record keeps what the source wrote;
+`dataset_import.metadata.normalise_record` only leaves out what was not recorded (None, blank, NaN).
+Placeholders (99999, 999, 12:00:00, ...), out-of-range readings, single coordinates, pixel sizes in the
+source's unit and key, and recorded wall times are all kept. No time zone is converted or added: an offset
+is written only where the source or its documentation states the zone, and
+`custom_metadata.timestamp_timezone` is `"not stated"` for a time without one (`"assumed UTC"` where the
+time was read from a file name whose convention states no zone). `metadata_version` is 3, so cached tables
+are extracted again.
 
-**Shared format.** Every extracted record passes `dataset_import.metadata.normalise_record`: finite
-numbers in range or nothing; a position only as a pair other than 0/0; no depth placeholders or
-negative depths; `Timestamp` as `YYYY-MM-DD` or `...THH:MM:SS[.ffffff]+00:00`, with
-`custom_metadata.timestamp_timezone = "assumed UTC"` where no zone is stated; `depth_source` beside
-every depth. `metadata_version` is 2, so cached tables are extracted again.
+**Cases that need saying.** The Tara Pacific environmental table writes `nav`, `npr` or `nap` for "no
+value": the next method is read, and where none gives anything else the code is what is recorded
+(`water_temperature` is then null and quoted, `salinity` and the other keys hold the code, flagged). Its
+`net_mesh` and `net_mesh_um` share `net_mesh_um`; where both are given and differ, `net_mesh` keeps its own
+key. **FREPJ positions are derived:** a site's position is the centroid of its `Table_S1` rows that have both
+axes as numbers, and a site whose rows are more than 10 km apart has none; neither a row left out nor a
+withheld position is said in `validation_issues`.
 
-Paper code (`planktonzilla/paper`) reads either column name; the statements it and
-`docs/REPRODUCING_THE_PAPER.md` make about `Temperature` are about the published dataset.
+**`validation_issues`** (every row; a JSON list of messages, `[]` when none, never null) says what is wrong:
+non-numeric text (the float column is then null and the message quotes the text); positions out of range,
+half recorded or 0/0; depth placeholders, negative depths, `Depth_min` above `Depth_max`;
+`water_temperature` outside [−2, 40], `instrument_temperature` outside [−50, 100], humidity outside
+[0, 100], salinity outside [0, 42]; a `timestamp` that is not ISO 8601, is before 1990 or in the future, or
+disagrees with the date in the file name; placeholders and wrongly encoded text of particular sources.
+An unstated time zone is not an issue. The checks are in `planktonzilla_dataset/validation.py`, and each
+build logs the number of flagged rows per source.
+
+**A base that has `Temperature` or `Humidity`** is migrated when it is loaded
+(`make_planktonzilla.migrate_base_metadata`, also run by `pz_update_planktonzilla`): `Temperature` is
+renamed, and so are the `temperature_source` and `temperature_time_offset_s` keys of the other sources; for
+`whoi` rows the old value moves to `custom_metadata.instrument_temperature` and `water_temperature` comes
+from `custom_metadata.water_temperature`, else null; `Humidity` moves to
+`custom_metadata.instrument_humidity`. The carried rows are then validated like built ones. The published
+base has no `custom_metadata`, so **splicing into it leaves `water_temperature` null for every carried
+`whoi` row**; rebuild `whoi` to fill it. Rows carried from a base built before this change keep what that
+build wrote, including values it had converted or left out, until their source is rebuilt: **only a build
+from scratch holds the values as recorded.** Publish the result on a `push_revision`.
+
+Paper code (`planktonzilla/paper`) reads both schemas; the statements it and
+`docs/REPRODUCING_THE_PAPER.md` make about `Temperature` and `Humidity` are about the published dataset.
 
 **`custom_metadata` keys renamed to one name:** `station`/`sampling_station` → `stationid`;
-`net_type`/`samplinggear` → `sampling_gear`; `pixel_size_mm` → `pixel_size_um` (×1000);
+`net_type`/`samplinggear` → `sampling_gear`;
 `temperature_time_offset_s` → `water_temperature_time_offset_s`; and the names the Tara Pacific code
 already gave the same EcoTaxa columns: `tot_vol` → `total_volume`, `tot_vol_qc` → `total_volume_qc`,
 `net_mesh` → `net_mesh_um`, `net_surf` → `net_surface`, `tow_nb` → `tow_number`, `duration` →
 `net_duration`, `barcode` → `sample_barcode`; FlowCam `serialno` → `instrument_serial_number`.
 `ecotaxa_project` is an integer everywhere.
+
+**Pixel sizes keep their source's key and unit:** `particle_pixel_size_mm` (ZooScan, mm), `pixel_size`
+(UVP5, mm), `pixel` (UVP6, mm or µm as recorded), `pixel_size_um` (µm).
 
 **Left apart, because nothing shows they are the same quantity or unit:** `cruise` / `cruise_name`;
 `sampling_project` / `program`; `min_mesh`, `max_mesh` / `minimum_mesh`, `maximum_mesh` /

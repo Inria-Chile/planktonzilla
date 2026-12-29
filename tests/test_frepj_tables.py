@@ -75,10 +75,10 @@ def test_read_site_coordinates_east_latitude_is_longitude():
     assert coords["Haji Dam"] == (pytest.approx(34.7), pytest.approx(132.5))
 
 
-def test_read_site_coordinates_out_of_range_is_none():
-    """A row whose lat/lon fall outside valid ranges resolves to (None, None)."""
+def test_read_site_coordinates_out_of_range_is_kept():
+    """A coordinate outside its range is what the source wrote: kept, and flagged in the build."""
     coords = frepj_tables.read_site_coordinates(S1)
-    assert coords["Bad Site"] == (None, None)
+    assert coords["Bad Site"] == (999.0, 500.0)
 
 
 def test_read_site_coordinates_conflicting_duplicate_site_resolves_to_null(tmp_path):

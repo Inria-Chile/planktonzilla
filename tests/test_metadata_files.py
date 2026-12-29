@@ -92,7 +92,7 @@ def test_uvp5_joins_objects_with_their_profile(tmp_path, monkeypatch):
     assert first["ObjID"] == "13018578"
     assert first["Depth"] == 6.2
     assert (first["Latitude"], first["Longitude"]) == (41.25017, 7.23283)
-    assert first["Timestamp"] == "2013-02-13T14:10:42+00:00"
+    assert first["Timestamp"] == "2013-02-13T14:10:42Z"
     assert "start of the UVP5 profile" in first["timestamp_source"]
     assert first["cruise"] == "uvp5_sn005_dewex_2013_winter"
     assert first["depth_bin_water_volume_imaged_l"] == 59.22
@@ -238,8 +238,8 @@ def test_zoolake_times_depth_platform_and_sensors(tmp_path):
     assert summer["timestamp_source"] == "epoch in the SPC file name"
     assert winter["Timestamp"] == "2020-02-18T10:09:38.470828+00:00"
     (unnamed,) = importer.metadata_for(["/ceratium/no_epoch_in_this_name.jpeg"])
-    assert unnamed["Timestamp"] == "2018-07-01T12:00:00+00:00"
-    assert unnamed["timestamp_source"] == "features.tsv, converted from Swiss local time"
+    assert unnamed["Timestamp"] == "2018-07-01T14:00:00"
+    assert unnamed["timestamp_source"] == "features.tsv, time zone not stated"
     assert before["Timestamp"] == "2018-10-28T00:30:00+00:00"
     assert after["Timestamp"] == "2018-10-28T01:30:00+00:00"
     assert summer["Depth"] == 3.0
@@ -274,7 +274,7 @@ ISIIS = (
 )
 
 
-def test_planktonset_joins_the_minute_and_converts_the_clock(tmp_path):
+def test_planktonset_joins_the_minute_and_keeps_the_camera_clock(tmp_path):
     importer = PlanktonSet1DatasetImporter(data_dir=tmp_path)
     cached(importer, "654159_v1_florida_straits_isiis_data.csv", ISIIS)
     paths = [
@@ -287,10 +287,10 @@ def test_planktonset_joins_the_minute_and_converts_the_clock(tmp_path):
     joined, unmatched, unnamed = records(importer, *(f"/{path}" for path in paths))
 
     assert importer.file_name_timestamps is False
-    assert joined["Timestamp"] == "2014-06-07T03:41:05.254000+00:00"
+    assert joined["Timestamp"] == "2014-06-06T23:41:05.254000-04:00"
     assert (joined["Depth_min"], joined["Depth_max"]) == (45.0, 54.0)
-    assert joined["Latitude"] == 24.343
-    assert joined["water_temperature"] == 26.7
+    assert joined["Latitude"] == pytest.approx(24.343)
+    assert joined["water_temperature"] == pytest.approx(26.7)
     assert joined["transect"] == "OST14-L1"
     assert "irradiance" not in joined and "Humidity" not in joined
     assert set(unmatched) == {"Timestamp", "timestamp_source", "instrument", "cruise"}

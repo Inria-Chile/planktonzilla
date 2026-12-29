@@ -208,6 +208,9 @@ def test_frepj_redefiner_offline_attaches_geodata_and_nulls_unresolved(monkeypat
         if latitude is not None:
             expected |= {"site_name": custom.get("site_name"), "position_source": custom.get("position_source")}
             assert custom["site_name"] and custom["position_source"]
+        # The sampling date as the table writes it stays beside the normalised one.
+        if "sampling_date" in custom:
+            expected["sampling_date"] = custom["sampling_date"]
         assert custom == expected
         # The upstream sampling date normalized to ISO, or null when it cannot be read.
         assert rec["timestamp"] == timestamp

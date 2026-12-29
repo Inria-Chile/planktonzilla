@@ -217,8 +217,8 @@ def rebuild(tmp_path, monkeypatch):
 
 
 def _numbers(row):
-    """The six numeric metadata columns of a row."""
-    columns = ("Latitude", "Longitude", "Depth_min", "Depth_max", "water_temperature", "Humidity")
+    """The five numeric metadata columns of a row."""
+    columns = ("Latitude", "Longitude", "Depth_min", "Depth_max", "water_temperature")
     return tuple(row[column] for column in columns)
 
 
@@ -244,9 +244,9 @@ def test_an_ecotaxa_source_gets_the_values_of_the_objects_the_service_knows_and_
 
     _, rows = rebuild(ZooScanNetDatasetImporter, "zooscan", ["Copepoda/87.png", "detritus/88.png"], fake)
 
-    assert _numbers(rows["87.png"]) == (-9.5, -92.25, 0.0, 5.5, None, None)
-    assert (rows["87.png"]["ObjID"], rows["87.png"]["timestamp"]) == ("87", "2019-05-02T10:15:30+00:00")
-    assert _numbers(rows["88.png"]) == (None,) * 6
+    assert _numbers(rows["87.png"]) == (-9.5, -92.25, 0.0, 5.5, None)
+    assert (rows["87.png"]["ObjID"], rows["87.png"]["timestamp"]) == ("87", "2019-05-02T10:15:30")
+    assert _numbers(rows["88.png"]) == (None,) * 5
     assert (rows["88.png"]["ObjID"], rows["88.png"]["timestamp"]) == ("88", None)
     assert rows["88.png"][constants.CUSTOM_METADATA_COL] == constants.EMPTY_CUSTOM_METADATA
 
@@ -261,16 +261,17 @@ def test_a_whoi_source_asks_once_per_bin_and_gives_every_image_of_a_bin_the_same
 
     assert sorted(session.seen) == sorted(live_fakes._whoi_routes())
     for name in (f"{first}_00001.png", f"{first}_00002.png"):
-        assert _numbers(rows[name]) == pytest.approx((41.325, -70.5667, 0.0, 0.0, 18.21, 14.76))
+        assert _numbers(rows[name]) == pytest.approx((41.325, -70.5667, 0.0, 0.0, 18.21))
         custom = json.loads(rows[name][constants.CUSTOM_METADATA_COL])
         assert custom["instrument_temperature"] == 19.05 and "timestamp_timezone" not in custom
+        assert custom["instrument_humidity"] == 14.76
         assert rows[name]["ObjID"] == first
-        # The bin's day, refined to the second by the file name.
+        # The export's sample time, with the offset it states.
         assert rows[name]["timestamp"].startswith("2006-10-07T")
     assert importer.fetch_report.as_dict() == {"requests": 3, "ok": 3} | NO_REQUEST_FAILED
 
 
-def test_jedi_rows_keep_the_recorded_utc_time_and_not_the_japan_clock_of_the_file_name(rebuild):
+def test_jedi_rows_keep_the_recorded_time_and_offset_and_not_the_japan_clock_of_the_file_name(rebuild):
     """``file_name_timestamps`` is false for JEDI: the name's time would replace the recorded one on the same day."""
     session = _LiveSession(
         {
@@ -283,8 +284,8 @@ def test_jedi_rows_keep_the_recorded_utc_time_and_not_the_japan_clock_of_the_fil
     _, rows = rebuild(JEDISystemsOceansCPICSDatasetImporter, "jedioceans", files, session)
 
     row = rows["20141001_131452.622.0.png"]
-    assert row["timestamp"] == "2014-10-01T04:14:52.622000+00:00"
-    assert _numbers(row) == pytest.approx((34.682718, 139.444779, 20.0, 20.0, 23.203, None))
+    assert row["timestamp"] == "2014-10-01T13:14:52.622000+09:00"
+    assert _numbers(row) == pytest.approx((34.682718, 139.444779, 20.0, 20.0, 23.203))
     assert row["ObjID"] is None
 
 
@@ -381,7 +382,7 @@ WITHOUT_COUNTS = "carried_over_without_counts"
 def _rows(*sources):
     """Two rows of each source, with the columns a base has to hold for its rows to be carried over as they are."""
     names = [source for source in sources for _ in range(2)]
-    columns = (*constants.LICENSE_COLS, constants.CUSTOM_METADATA_COL)
+    columns = (*constants.LICENSE_COLS, constants.CUSTOM_METADATA_COL, constants.VALIDATION_COL)
     return datasets.Dataset.from_dict({"dataset": names, **{column: [""] * len(names) for column in columns}})
 
 

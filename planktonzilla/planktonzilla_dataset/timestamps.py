@@ -17,9 +17,10 @@ Reading the file name is offline, deterministic and costs no request, so a sourc
 matches a known convention keeps its capture time whatever its sidecar records. An importer whose
 file-name dates are wrong or not UTC sets ``file_name_timestamps = False``.
 
-INVARIANT: this module never *replaces* a recorded timestamp with a different date.
-:func:`merge_timestamp` upgrades a value only when the path agrees with it to the day;
-a disagreement keeps the recorded value and is counted as a conflict. A regex that
+INVARIANT: this module never *replaces* a recorded value. :func:`merge_timestamp` fills a
+missing timestamp, and adds the time of day to a recorded date without one when the path
+agrees on the day; a recorded time of day is kept, and a disagreement on the date is
+counted as a conflict (and said in ``validation_issues``). A regex that
 starts matching the wrong digits therefore shows up as a conflict count in the build
 log rather than as silently rewritten provenance.
 
@@ -203,15 +204,15 @@ def merge_timestamp(recorded: str | None, derived: str | None) -> tuple[str | No
 
     Returns:
         ``(value, outcome)`` where outcome is one of ``kept`` (nothing to add),
-        ``filled`` (there was no recorded value), ``refined`` (same day, better
-        precision) or ``conflict`` (different days — the recorded value wins).
+        ``filled`` (there was no recorded value), ``refined`` (a recorded date, given the
+        time of day of the same day) or ``conflict`` (different days — the recorded value wins).
     """
     if derived is None:
         return recorded, "kept"
     if recorded in (None, ""):
         return derived, "filled"
     if recorded[:10] == derived[:10]:
-        return derived, "refined"
+        return (derived, "refined") if len(recorded) == 10 else (recorded, "kept")
     return recorded, "conflict"
 
 

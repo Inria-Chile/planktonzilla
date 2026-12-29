@@ -247,7 +247,6 @@ IDENTITY_COLS = ("dataset", "original_label", "original_path")
 # RedefineDataset._flatten_metadata produces them.
 METADATA_COLS = (
     "Latitude",
-    "Humidity",
     "water_temperature",
     "Longitude",
     "ObjID",
@@ -255,6 +254,10 @@ METADATA_COLS = (
     "Depth_min",
     "timestamp",
 )
+
+# What is wrong with a row's metadata, as a JSON list of messages ("[]" when nothing), never
+# null. The values themselves are left as the sources recorded them (planktonzilla_dataset.validation).
+VALIDATION_COL = "validation_issues"
 
 # Source-specific metadata that has no consolidated column of its own, kept as ONE JSON
 # object per row so a source can carry what only it knows (FREPJ: the magnification and
@@ -281,6 +284,7 @@ CONSOLIDATED_COLUMNS = (
     *ID_STR_COLS,
     *ID_NUM_COLS,
     *METADATA_COLS,
+    VALIDATION_COL,
     *LICENSE_COLS,
     CUSTOM_METADATA_COL,
 )

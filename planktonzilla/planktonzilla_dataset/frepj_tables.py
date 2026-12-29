@@ -50,6 +50,7 @@ from pathlib import Path
 import polars as pl
 from datasets.download import DownloadConfig, DownloadManager
 
+from planktonzilla.dataset_import.metadata import finite_number
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -140,20 +141,11 @@ def _read_csv(path: str | Path) -> tuple[pl.DataFrame, dict[str, str]]:
     return df, stripped
 
 
-def _parse_coord(raw: str | None, lo: float, hi: float) -> float | None:
-    """Coerce a raw coordinate string to float, rejecting blanks / out-of-range to None."""
+def _parse_coord(raw: str | None) -> float | None:
+    """Coerce a raw coordinate string to a finite float, else None. The range is not judged here."""
     if raw is None:
         return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        value = float(text)
-    except ValueError:
-        return None
-    if value < lo or value > hi:
-        return None
-    return value
+    return finite_number(str(raw).strip())
 
 
 # --- Duplicate-site conflict detection (CR-01, refined) --------------------------------
@@ -183,7 +175,7 @@ def haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
     lat2, lon2 = radians(b[0]), radians(b[1])
     dlat, dlon = lat2 - lat1, lon2 - lon1
     h = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
-    return 2 * _EARTH_RADIUS_KM * asin(sqrt(h))
+    return 2 * _EARTH_RADIUS_KM * asin(sqrt(min(1.0, max(0.0, h))))  # clamped for out-of-range input
 
 
 def read_site_coordinates(s1_path: str | Path) -> dict[str, tuple[float | None, float | None]]:
@@ -191,9 +183,9 @@ def read_site_coordinates(s1_path: str | Path) -> dict[str, tuple[float | None, 
 
     ``North latitude`` -> latitude and ``East latitude`` -> LONGITUDE (the ``East
     latitude`` header is a source typo; it holds longitude — see 15-RESEARCH.md).
-    A row whose latitude falls outside ``[-90, 90]`` or longitude outside
-    ``[-180, 180]`` (or is unparseable) contributes no coordinate for that row, never
-    a guessed one; a site with no valid row resolves to ``(None, None)``.
+    A row whose latitude or longitude is not a number contributes no coordinate for that
+    row, never a guessed one; a site with no such row resolves to ``(None, None)``. A value
+    outside its range is kept as written and flagged in the build's ``validation_issues``.
 
     ``Table_S1.csv`` has one row per ``(site, date)``, so a repeatedly-sampled site has
     multiple rows. When every valid row for a site agrees to within
@@ -222,8 +214,8 @@ def read_site_coordinates(s1_path: str | Path) -> dict[str, tuple[float | None, 
         if not site:
             continue
         seen_sites.add(site)
-        lat = _parse_coord(row["lat"], -90.0, 90.0)
-        lon = _parse_coord(row["lon"], -180.0, 180.0)
+        lat = _parse_coord(row["lat"])
+        lon = _parse_coord(row["lon"])
         if lat is not None and lon is not None:
             valid_pairs[site].append((lat, lon))
         # A single bad axis contributes no coordinate for THIS row (never a

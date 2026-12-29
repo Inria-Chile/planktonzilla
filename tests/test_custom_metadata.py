@@ -98,7 +98,6 @@ def test_every_consumed_key_is_excluded(flatten):
             "Depth_min": "1",
             "Latitude": "1",
             "Longitude": "2",
-            "Humidity": "3",
             "water_temperature": "4",
             "Timestamp": "2020-01-01",
         }

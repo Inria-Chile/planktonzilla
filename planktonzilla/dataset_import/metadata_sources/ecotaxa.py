@@ -21,9 +21,10 @@ Only the columns named below are ever requested: the projects also hold the name
 operators and annotators, which are never asked for, and morphometric and grey-level
 columns, which are only used to match images and are not copied.
 
-The sources do not state the time zone of their capture times; they are yielded without one,
-so that :func:`~planktonzilla.dataset_import.metadata.normalise_record` writes them as UTC
-and records ``timestamp_timezone``.
+Every value is yielded as recorded: placeholders such as 99999, 999 or 12:00:00 are kept
+(and flagged by ``planktonzilla_dataset.validation``), and no pixel size is converted to
+another unit. The sources do not state the time zone of their capture times, so none is
+added.
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ import json
 import os
 import shutil
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
 
@@ -47,6 +47,8 @@ from planktonzilla.dataset_import.metadata import (
     MetadataError,
     MetadataExtractor,
     discard_if_unreadable,
+    finite_number,
+    number_or_text,
 )
 from planktonzilla.utils.logger import get_pylogger
 
@@ -55,9 +57,6 @@ logger = get_pylogger(__name__)
 # migrated_ids answers 502 to URLs of about 8 000 characters, which 800 ids reach.
 MIGRATED_BATCH = 700
 WINDOW_SIZE = 20_000
-
-# What Zooprocess and the EcoTaxa uploaders write where nothing was measured.
-_PLACEHOLDERS = frozenset({"", "nan", "none", "na", "n/a", "null", "unknown", "99999", "999999"})
 
 # The columns asked of every project, and the name each one gets here.
 _OBJECT_FIELDS = (
@@ -72,25 +71,18 @@ _OBJECT_FIELDS = (
 
 
 def _value(value):
-    """A free-column value, or None for a placeholder."""
+    """A recorded value (text without surrounding blanks), or None when nothing is recorded."""
     if isinstance(value, str):
         value = value.strip()
-        return None if value.lower() in _PLACEHOLDERS else value
+        return None if value.lower() in ("", "nan") else value
     return value
 
 
-def _number(value) -> float | None:
-    value = _value(value)
-    return None if value is None else float(value)
-
-
 def _timestamp(date: str | None, time: str | None) -> str | None:
-    """``YYYY-MM-DD``, or ``YYYY-MM-DDTHH:MM:SS`` (no zone: none is stated) when there is a time of day."""
+    """The recorded date and time of day as ISO 8601 text, without an offset: none is stated."""
     if not date:
         return None
-    if not time:
-        return datetime.strptime(date, "%Y-%m-%d").date().isoformat()
-    return datetime.strptime(f"{date} {time[:8]}", "%Y-%m-%d %H:%M:%S").isoformat()
+    return f"{date}T{time}" if time else str(date)
 
 
 def _write_json_gz(path: Path, payload) -> None:
@@ -223,7 +215,7 @@ class _EcoTaxaBase(MetadataExtractor):
                 mapping.update({str(old): int(new) for old, new in _read_json_gz(path).items()})
         return mapping
 
-    def _pixel_sizes(self, context: MetadataContext, acquisition_ids: set, column: str) -> dict[int, float]:
+    def _pixel_sizes(self, context: MetadataContext, acquisition_ids: set, column: str) -> dict:
         """``column`` of the process record of each acquisition (a process has its acquisition's id).
 
         The object query cannot return process columns, so there is one request per
@@ -238,7 +230,7 @@ class _EcoTaxaBase(MetadataExtractor):
                 response = context.request("get", url, ok_statuses=(200, 404))
                 columns = _json(response, url).get("free_columns", {}) if response.status_code == 200 else {}
                 _write_json_gz(path, {column: columns.get(column)})
-            return acquisid, _number(_read_json_gz(path).get(column))
+            return acquisid, number_or_text(_read_json_gz(path).get(column))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=context.workers) as executor:
             return {acquisid: size for acquisid, size in executor.map(fetch, sorted(acquisition_ids)) if size is not None}
@@ -251,16 +243,14 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
     and how much of the date, time, position and depth it records can be taken as is.
     """
 
-    column_placeholders: ClassVar[dict[str, frozenset]] = {}
     ecotaxa_project: ClassVar[int]
     sample_columns: ClassVar[tuple[str, ...]] = ()
     acquisition_columns: ClassVar[tuple[str, ...]] = ()
     # EcoTaxa name -> record key, where the bare name would be ambiguous.
     renamed_columns: ClassVar[dict[str, str]] = {}
-    # (process column, record key) of the pixel size, when no acquisition column holds it.
+    # (process column, record key) of the pixel size, when no acquisition column holds it. The
+    # value keeps the column's unit, so the key is renamed only where that unit is µm.
     pixel_column: ClassVar[tuple[str, str] | None] = None
-    # What turns the recorded pixel size into the unit of its record key.
-    pixel_scale: ClassVar[float] = 1
     position_note: ClassVar[str] = "recorded per sample"
     depth_note: ClassVar[str] = "depth range recorded for the sample"
     # How objects are found: through migrated_ids, or by their orig_id.
@@ -270,7 +260,7 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
         """The time of day to put in the timestamp, and what ``timestamp_source`` says."""
         if not objtime:
             return None, "EcoTaxa objdate"
-        return objtime, "EcoTaxa objdate and objtime; time zone not stated by the source, written as UTC"
+        return objtime, "EcoTaxa objdate and objtime; time zone not stated by the source"
 
     def extract_metadata(self, context: MetadataContext):
         """Yield one record per image, with what the EcoTaxa project records about its object."""
@@ -326,8 +316,7 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
                 if objects[stem] > 1:
                     del record["ecotaxa_objid"]
                 if self.pixel_column and row["_acquisid"] in pixels:
-                    size = pixels[row["_acquisid"]] * self.pixel_scale
-                    record[self.pixel_column[1]] = round(size, 4)
+                    record[self.pixel_column[1]] = pixels[row["_acquisid"]]
             yield stem, record
 
     def _record(self, row: dict) -> dict:
@@ -336,24 +325,21 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
         if not self.by_orig_id:
             record["ecotaxa_orig_id"] = row["orig_id"]
 
-        latitude, longitude = _number(row["latitude"]), _number(row["longitude"])
-        if latitude is not None and longitude is not None:
+        latitude, longitude = number_or_text(row["latitude"]), number_or_text(row["longitude"])
+        if latitude is not None or longitude is not None:
             record.update(Latitude=latitude, Longitude=longitude, position_source=f"{source}, {self.position_note}")
-        depth_min, depth_max = _number(row["depth_min"]), _number(row["depth_max"])
+        depth_min, depth_max = number_or_text(row["depth_min"]), number_or_text(row["depth_max"])
         if depth_min is not None or depth_max is not None:
             record.update(Depth_min=depth_min, Depth_max=depth_max, depth_source=f"{source}, {self.depth_note}")
 
+        time, note = self._time_of_day(row["objtime"])
         if row["objdate"]:
-            time, note = self._time_of_day(row["objtime"])
             record.update(Timestamp=_timestamp(row["objdate"], time), timestamp_source=note)
-            if row["objtime"] and not time:
-                record["ecotaxa_objtime"] = row["objtime"]
+        if row["objtime"] and not (time and row["objdate"]):
+            record["ecotaxa_objtime"] = row["objtime"]
 
         for name in ("instrument", *self.sample_columns, *self.acquisition_columns):
-            value = _value(row[name])
-            if value in self.column_placeholders.get(name, ()):
-                value = None
-            record[self.renamed_columns.get(name, name)] = value
+            record[self.renamed_columns.get(name, name)] = _value(row[name])
         return record
 
 
@@ -393,29 +379,7 @@ class ZooScanEcoTaxaMetadata(_EcoTaxaProjectMetadata):
         "tow_nb": "tow_number",
         "duration": "net_duration",
     }
-    pixel_column = ("particle_pixel_size_mm", "pixel_size_um")
-    pixel_scale = 1000
-    # This project also writes 999 and 9999 where nothing was noted. Per column, because
-    # elsewhere either number could be a measurement.
-    column_placeholders: ClassVar[dict[str, frozenset]] = dict.fromkeys(
-        ("ship", "bottomdepth", "tot_vol", "duration", "ship_speed", "nb_jar", "max_mesh", "zmax", "zmin"),
-        frozenset({"999", "9999"}),
-    )
-
-    def _record(self, row):
-        record = super()._record(row)
-        # The depths of the object carry the same placeholders as the sample's columns.
-        for key in ("Depth_min", "Depth_max"):
-            if record.get(key) in (999, 9999):
-                record[key] = None
-        return record
-
-    def _time_of_day(self, objtime):
-        # Nearly every sample of the project says 12:00:00: entered where no time was noted.
-        # A few whole acquisitions say 00:00:00, read the same way.
-        if objtime in ("12:00:00", "00:00:00"):
-            return None, f"EcoTaxa objdate; the recorded time {objtime} is taken for a placeholder"
-        return super()._time_of_day(objtime)
+    pixel_column = ("particle_pixel_size_mm", "particle_pixel_size_mm")
 
 
 class FlowCamEcoTaxaMetadata(_EcoTaxaProjectMetadata):
@@ -473,17 +437,10 @@ class UVP6EcoTaxaMetadata(_EcoTaxaProjectMetadata):
         "argoid",
     )
     acquisition_columns = ("sn", "volimage", "aa", "exp", "pixel", "gain", "threshold")
+    # "pixel" is kept under its own name: some acquisitions give it in mm (0.073), others in µm (73).
     renamed_columns: ClassVar[dict[str, str]] = {"sn": "instrument_serial_number"}
     position_note = "recorded per profile or deployment"
     depth_note = "depth recorded for the object"
-
-    def _record(self, row):
-        record = super()._record(row)
-        # Some acquisitions give the pixel in mm (0.073), others in µm (73).
-        size = _number(record.pop("pixel", None))
-        if size is not None:
-            record["pixel_size_um"] = round(size * 1000, 3) if size < 1 else size
-        return record
 
 
 class PlanktoScopeEcoTaxaMetadata(_EcoTaxaProjectMetadata):
@@ -619,29 +576,27 @@ class ZooCAMPelgasMetadata(_EcoTaxaBase):
         record = {key: _value(row["pelgas_objid" if column == "objid" else column]) for column, key in self.CONTEXT.items()}
         record["metadata_match"] = source
         # The keys other sources share keep their type: an integer id, a number of micrometres.
-        record["ecotaxa_objid"] = int(record["ecotaxa_objid"]) if record["ecotaxa_objid"] is not None else None
-        record["pixel_size_um"] = _number(record["pixel_size_um"])
-        if record["sampling_gear"] is not None:
-            record["sampling_gear"] = record["sampling_gear"].replace("Âµ", "µ")  # double-encoded in the deposit
-        latitude, longitude = _number(row["object_lat"]), _number(row["object_lon"])
-        if latitude is not None and longitude is not None:
+        eid = record["ecotaxa_objid"]
+        record["ecotaxa_objid"] = int(eid) if eid is not None and eid.isdigit() else eid
+        record["pixel_size_um"] = number_or_text(record["pixel_size_um"])
+        latitude, longitude = number_or_text(row["object_lat"]), number_or_text(row["object_lon"])
+        if latitude is not None or longitude is not None:
             record.update(Latitude=latitude, Longitude=longitude, position_source=f"{source}; recorded per sample")
-        depth_min, depth_max = _number(row["object_depth_min"]), _number(row["object_depth_max"])
-        if depth_min is not None and depth_max is not None and depth_max < depth_min:
-            depth_max = None  # two hauls of the deposit record -0.3 m below a start at 0 m
+        depth_min, depth_max = number_or_text(row["object_depth_min"]), number_or_text(row["object_depth_max"])
         if depth_min is not None or depth_max is not None:
             record.update(Depth_min=depth_min, Depth_max=depth_max, depth_source=f"{source}; net haul depth range")
-        if date := _value(row["object_date"]):
-            date = f"{date[:4]}-{date[4:6]}-{date[6:8]}"
-            time = _value(row["object_time"])
-            # The deposit writes 0 where no time was noted (every PELGAS2017 sample).
-            if time and time.strip("0"):
-                time = time.zfill(6)
-                record["Timestamp"] = _timestamp(date, f"{time[:2]}:{time[2:4]}:{time[4:6]}")
-                record["timestamp_source"] = f"{source}; recorded per sample, time zone not stated, written as UTC"
-            else:
-                record["Timestamp"] = _timestamp(date, None)
-                record["timestamp_source"] = f"{source}; date recorded per sample, no time of day"
+        date, time = _value(row["object_date"]), _value(row["object_time"])
+        if date:
+            if len(date) == 8 and date.isdigit():
+                date = f"{date[:4]}-{date[4:6]}-{date[6:8]}"
+            if time and time.isdigit():
+                # HHMMSS without its leading zeros; the 0 written where no time was noted is kept.
+                time = f"{time.zfill(6)[:2]}:{time.zfill(6)[2:4]}:{time.zfill(6)[4:]}"
+            record["Timestamp"] = _timestamp(date, time)
+            when = "recorded per sample, time zone not stated" if time else "date recorded per sample, no time of day"
+            record["timestamp_source"] = f"{source}; {when}"
+        elif time:
+            record["pelgas_object_time"] = time
         return record
 
 
@@ -678,20 +633,25 @@ class ISIISEcoTaxaMetadata(_EcoTaxaBase):
         measured = list(self.MEASURED)
         sensors = ["temp", *self.SENSORS]
         specs = [*_OBJECT_FIELDS, *((f"fre.{name}", name) for name in (*measured, *sensors))]
+        recorded = [name for _, name in _OBJECT_FIELDS]
         schema = {
             "eid": pl.Int64,
             "project": pl.Int64,
-            **{name: pl.String for name in ("orig_id", "objdate", "objtime")},
-            **{name: pl.Float64 for name in ("latitude", "longitude", "depth_min", "depth_max", *measured, *sensors)},
+            # What is copied stays as written; only what images are matched on is a number.
+            **{name: pl.String for name in (*recorded, *sensors)},
+            **{name: pl.Float64 for name in measured},
         }
 
         def match(rows: list) -> pl.DataFrame:
-            columns = {name: [row[name] for row in rows] for name in ("orig_id", "objdate", "objtime")}
+            columns = {
+                name: [None if (value := _value(row[name])) is None else str(value) for row in rows]
+                for name in (*recorded, *sensors)
+            }
             columns["eid"] = [row["_objid"] for row in rows]
             columns["project"] = [row["_project"] for row in rows]
             for name, dtype in schema.items():
                 if dtype == pl.Float64:
-                    columns[name] = [_number(row[name]) for row in rows]
+                    columns[name] = [finite_number(row[name]) for row in rows]
             theirs = pl.DataFrame(columns, schema=schema).with_columns(pl.col("moments_hu-0").round(9).alias("hu"))
             joined = ours.join(theirs.drop("moments_hu-0"), on=["area", "convex_area", "hu"], how="inner", suffix="_e")
             return joined.filter(
@@ -739,20 +699,26 @@ class ISIISEcoTaxaMetadata(_EcoTaxaBase):
             "ecotaxa_orig_id": row["orig_id"],
             "metadata_match": source,
         }
-        if row["latitude"] is not None and row["longitude"] is not None:
-            record.update(Latitude=row["latitude"], Longitude=row["longitude"], position_source=source)
-        if row["depth_min"] is not None:
-            depth_max = row["depth_min"] if row["depth_max"] is None else row["depth_max"]
+        latitude, longitude = number_or_text(row["latitude"]), number_or_text(row["longitude"])
+        if latitude is not None or longitude is not None:
+            record.update(Latitude=latitude, Longitude=longitude, position_source=source)
+        depth_min, depth_max = number_or_text(row["depth_min"]), number_or_text(row["depth_max"])
+        if depth_min is not None or depth_max is not None:
+            # A single recorded depth is both ends of the range.
             record.update(
-                Depth_min=row["depth_min"], Depth_max=depth_max, depth_source=f"{source}; depth recorded for the object"
+                Depth_min=depth_max if depth_min is None else depth_min,
+                Depth_max=depth_min if depth_max is None else depth_max,
+                depth_source=f"{source}; depth recorded for the object",
             )
         if row["objdate"]:
             record["Timestamp"] = _timestamp(row["objdate"], row["objtime"])
-            record["timestamp_source"] = f"{source}; time zone not stated by the source, written as UTC"
-        if row["temp"] is not None:
-            record.update(water_temperature=row["temp"], water_temperature_source=f"ISIIS sensor value in {source}")
+            record["timestamp_source"] = f"{source}; time zone not stated by the source"
+        elif row["objtime"]:
+            record["ecotaxa_objtime"] = row["objtime"]
+        if (temp := number_or_text(row["temp"])) is not None:
+            record.update(water_temperature=temp, water_temperature_source=f"ISIIS sensor value in {source}")
         for column, key in self.SENSORS.items():
-            record[key] = row[column]
+            record[key] = number_or_text(row[column])
         if any(row[column] is not None for column in self.SENSORS):
             record["sensor_source"] = f"ISIIS sensor values in {source}"
         return record

@@ -33,6 +33,8 @@ from planktonzilla.dataset_import.metadata import (
     MetadataError,
     MetadataExtractor,
     discard_if_unreadable,
+    finite_number,
+    number_or_text,
 )
 from planktonzilla.utils.logger import get_pylogger
 
@@ -45,15 +47,6 @@ def _write_atomically(path: Path, text: str) -> None:
     partial = path.with_name(path.name + ".tmp")
     partial.write_bytes(text.encode("utf-8"))  # bytes: a .hdr's CRLF line ends are kept as served
     os.replace(partial, path)
-
-
-def _number(value) -> float | None:
-    """``value`` as a finite float, or None."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if np.isfinite(number) else None
 
 
 def _require_columns(found, needed, what: str) -> None:
@@ -135,7 +128,7 @@ def read_header_archive(path: Path) -> dict[str, str | None]:
 
 
 def parse_ifcb_hdr(text: str) -> dict:
-    """``{"instrument_temperature": ..., "Humidity": ...}`` from a legacy IFCB ``.hdr``, as far as it records them."""
+    """``{"instrument_temperature": ..., "instrument_humidity": ...}`` from a legacy IFCB ``.hdr``, as written."""
     lines = text.splitlines()
     for index, line in enumerate(lines[:-1]):
         if "Temp Humidity" in line:
@@ -144,7 +137,10 @@ def parse_ifcb_hdr(text: str) -> dict:
             if len(values) < len(names):
                 values = lines[index + 1].replace('"', "").split()
             mapping = dict(zip(names, values))
-            found = {"instrument_temperature": _number(mapping.get("Temp")), "Humidity": _number(mapping.get("Humidity"))}
+            found = {
+                "instrument_temperature": number_or_text(mapping.get("Temp")),
+                "instrument_humidity": number_or_text(mapping.get("Humidity")),
+            }
             return {name: value for name, value in found.items() if value is not None}
     return {}
 
@@ -157,7 +153,7 @@ def read_mvco_temperature(path: Path) -> dict[str, float]:
         _require_columns(reader.fieldnames, ("Date", column), "The MVCO temperature table")
         daily = {}
         for row in reader:
-            value = _number(row[column])
+            value = number_or_text(row[column])
             if value is not None:
                 daily[datetime.strptime(row["Date"].strip(), "%d-%b-%Y").date().isoformat()] = value
     return daily
@@ -166,7 +162,7 @@ def read_mvco_temperature(path: Path) -> dict[str, float]:
 class WHOIMetadata(MetadataExtractor):
     """Per bin: time and position from the dashboard export, Temp/Humidity from the ``.hdr``.
 
-    ``instrument_temperature`` and ``Humidity`` are the instrument's own header values.
+    ``instrument_temperature`` and ``instrument_humidity`` are the instrument's own header values.
     ``water_temperature`` is the MVCO daily value of the sampling day.
     """
 
@@ -310,18 +306,18 @@ class WHOIMetadata(MetadataExtractor):
             return record
 
         for source, column in (("latitude", "Latitude"), ("longitude", "Longitude"), ("depth", "Depth")):
-            value = _number(row.get(source))
+            value = number_or_text(row.get(source))
             if value is not None:
                 record[column] = value
         if "Depth" in record:
             record["depth_source"] = "per bin in the IFCB dashboard export (MVCO, a fixed installation)"
-        if "Latitude" in record:
+        if "Latitude" in record or "Longitude" in record:
             record["position_source"] = "MVCO station coordinates, per bin in the IFCB dashboard export"
 
         sample_time = (row.get("sample_time") or "").strip()
         if sample_time:
             day = sample_time[:10]
-            record["Timestamp"] = day
+            record["Timestamp"] = sample_time.replace(" ", "T", 1)
             record["sample_time"] = sample_time
             if day in water:
                 record["water_temperature"] = water[day]
@@ -330,7 +326,7 @@ class WHOIMetadata(MetadataExtractor):
         if row.get("ifcb"):
             record["instrument"] = f"IFCB{row['ifcb']}"
         for source, name in (("ml_analyzed", "ml_analyzed"), ("n_images", "bin_n_images")):
-            value = _number(row.get(source))
+            value = number_or_text(row.get(source))
             if value is not None:
                 record[name] = value
         for name in ("trigger_selection", "cruise", "cast", "niskin", "sample_type"):
@@ -339,8 +335,8 @@ class WHOIMetadata(MetadataExtractor):
         tags = [row[name] for name in ("tag1", "tag2", "tag3", "tag4") if row.get(name)]
         if tags:
             record["bin_tags"] = ",".join(tags)
-        if row.get("skip") == "1":
-            record["bin_skip"] = True
+        if skip := row.get("skip"):
+            record["bin_skip"] = {"1": True, "0": False}.get(skip, skip)
         return record
 
 
@@ -351,15 +347,13 @@ JEDI_CSV_URL = f"{JEDI_BASE_URL}/OCEANS_cpis_validated.csv.zip"
 JEDI_CONDTEMP_URL = f"{JEDI_BASE_URL}/OCEANS_CondTemp.zip"
 # How far from the image the nearest CondTemp sample may be (it records about once a second).
 JEDI_SENSOR_TOLERANCE_S = 60.0
-# The sensor series holds spikes (a salinity of 79 on 2014-11-30): outside these a value is left out.
-JEDI_PLAUSIBLE_TEMPERATURE = (-2.0, 40.0)
-JEDI_PLAUSIBLE_SALINITY = (0.0, 42.0)
-
 _JEDI_FILE_TIME = re.compile(r"^\d{8}_(\d{6})\.(\d{3})\.")
 
 
 def parse_condtemp(text: str) -> tuple[np.ndarray, np.ndarray]:
     """One daily CondTemp file as ``(epoch seconds, [[conductivity, temperature, salinity], ...])``.
+
+    The values are as recorded (None where nothing is written), spikes included.
 
     A data line is ``2014/10/01, 00:00:16.350, pval,50.059,23.203,34.123,0``; some days carry
     an extra voltage column before the last one, so the three values are read by their
@@ -373,17 +367,17 @@ def parse_condtemp(text: str) -> tuple[np.ndarray, np.ndarray]:
         parts = [part.strip() for part in line.split(",")]
         if len(parts) < 6 or parts[2] != "pval":
             continue
-        triple = [_number(part) for part in parts[3:6]]
+        triple = [number_or_text(part) for part in parts[3:6]]
         try:
             when = datetime.strptime(f"{parts[0]} {parts[1]}", "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=UTC)
         except ValueError:
             continue
-        if None in triple:
+        if all(value is None for value in triple):
             continue
         times.append(when.timestamp())
         values.append(triple)
     order = np.argsort(times, kind="stable")
-    return np.asarray(times)[order], np.asarray(values).reshape(-1, 3)[order]
+    return np.asarray(times)[order], np.asarray(values, dtype=object).reshape(-1, 3)[order]
 
 
 def nearest_index(times: np.ndarray, when: float, tolerance: float) -> int | None:
@@ -399,7 +393,7 @@ class JEDIOceansMetadata(MetadataExtractor):
     """Per image: the published metadata CSV, joined in time with the observatory's CondTemp sensor.
 
     The dates in the file names are Japan local time, so they are not read as UTC:
-    ``Timestamp`` is the CSV's ``event_date`` converted to UTC.
+    ``Timestamp`` is the CSV's ``event_date``, with the offset it states (+0900).
     """
 
     file_name_timestamps = False
@@ -432,17 +426,14 @@ class JEDIOceansMetadata(MetadataExtractor):
                 record = self._jedi_record(row)
                 found = nearest_index(times, when.timestamp(), JEDI_SENSOR_TOLERANCE_S)
                 if found is not None:
-                    conductivity, temperature, salinity = (float(v) for v in values[found])
+                    conductivity, temperature, salinity = values[found]
                     source = (
                         f"OCEANS CondTemp sensor, nearest sample within {JEDI_SENSOR_TOLERANCE_S:.0f} s, "
                         "sensor clock taken as UTC"
                     )
-                    low, high = JEDI_PLAUSIBLE_TEMPERATURE
-                    if low <= temperature <= high:
+                    if temperature is not None:
                         record.update(water_temperature=temperature, water_temperature_source=source)
-                    low, high = JEDI_PLAUSIBLE_SALINITY
-                    # The salinity is computed from the conductivity, so the two are kept or left out together.
-                    if low <= salinity <= high:
+                    if salinity is not None or conductivity is not None:
                         record.update(salinity=salinity, conductivity=conductivity, salinity_source=source)
                     matched += 1
                 yield self.metadata_key(row["associated_media"]), record
@@ -481,7 +472,8 @@ class JEDIOceansMetadata(MetadataExtractor):
 
     @staticmethod
     def _jedi_record(row: dict) -> dict:
-        when = row["when"]
+        # The recorded wall time and offset: nothing is converted.
+        when = datetime.fromisoformat(row["event_date"])
         # The file name repeats the local time to the millisecond.
         match = _JEDI_FILE_TIME.match(row["associated_media"].rsplit("/", 1)[-1])
         if match and match.group(1) == row["event_date"][11:19].replace(":", ""):
@@ -534,12 +526,16 @@ class FREPJMetadata(MetadataExtractor):
                 record["site"] = token
                 latitude, longitude = coordinates.get(token, (None, None))
                 if latitude is not None:
-                    record["Latitude"] = str(latitude)
+                    record["Latitude"] = number_or_text(latitude)
                 if longitude is not None:
-                    record["Longitude"] = str(longitude)
+                    record["Longitude"] = number_or_text(longitude)
                 if latitude is not None or longitude is not None:
-                    record["position_source"] = "site coordinates of FREPJ Table_S1, matched through the site crosswalk"
+                    record["position_source"] = (
+                        "site coordinates of FREPJ Table_S1 (centroid of the site's rows), matched through the site crosswalk"
+                    )
                     record["site_name"] = sites.get(token)
+            if raw_date.strip():
+                record["sampling_date"] = raw_date
             date = frepj_tables.parse_sampling_date(raw_date, site_dates.get(sites.get(token)))
             if date is not None:
                 record["Timestamp"] = date
@@ -573,8 +569,8 @@ TARA_SAMPLE_COLUMNS = {
     "ship": "ship",
     "barcode": "sample_barcode",
     "net_type": "sampling_gear",
-    "net_mesh": "net_mesh_um",
     "net_mesh_um": "net_mesh_um",
+    "net_mesh": "net_mesh_um",
     "net_surf": "net_surface",
     "net_surf_m2": "net_surface_m2",
     "tot_vol": "total_volume",
@@ -590,7 +586,9 @@ TARA_SAMPLE_COLUMNS = {
     "depth_qc": "depth_qc",
     "sample_qc": "sample_qc",
 }
-_TARA_MISSING = frozenset({"", "nan", "nav", "npr", "nap", "99999", "none"})
+# The codes of the environmental table for "no value": the next method is then read, and the code
+# is what is recorded when no method gives anything else.
+_TARA_ENV_MISSING = frozenset({"nav", "npr", "nap"})
 
 _ENV_PREFIX = "mean_{quantity}_2m-below-sea-surface_observed-with_{method}_{unit}"
 # Measured water temperature and salinity, best first.
@@ -626,16 +624,23 @@ def environment_values(barcode: str, environment: dict[str, dict]) -> dict:
         ("water_temperature", "temperature", "degree-celsius", TARA_TEMPERATURE_METHODS, "water_temperature_source"),
         ("salinity", "salinity", "practical-salinity-unit", TARA_SALINITY_METHODS, "salinity_source"),
     ):
+        chosen = code = None
         for method in methods:
-            value = _number(row.get(_ENV_PREFIX.format(quantity=quantity, method=method, unit=unit)))
-            if value is not None:
-                record[name] = value
-                record[source_key] = (
-                    f"Tara Pacific environmental context (Zenodo 6299409), {method}, 2 m below the surface, sample mean"
-                )
-                break
+            value = number_or_text(row.get(_ENV_PREFIX.format(quantity=quantity, method=method, unit=unit)))
+            if value is None:
+                continue
+            if str(value).strip().lower() in _TARA_ENV_MISSING:
+                code = code or (value, method)
+                continue
+            chosen = (value, method)
+            break
+        if found := chosen or code:
+            record[name], method = found
+            record[source_key] = (
+                f"Tara Pacific environmental context (Zenodo 6299409), {method}, 2 m below the surface, sample mean"
+            )
     for column, name in TARA_ENVIRONMENT_EXTRAS.items():
-        value = _number(row.get(column))
+        value = number_or_text(row.get(column))
         if value is not None:
             record[name] = value
     return record
@@ -701,7 +706,7 @@ class TaraPacificMetadata(MetadataExtractor):
                 record = self._object_record(row, project_id, instrument)
                 if sample:
                     record.update(contexts[sample])
-                    matched_environment += "water_temperature" in contexts[sample]
+                    matched_environment += finite_number(contexts[sample].get("water_temperature")) is not None
                 listed.add(str(row["objid"]))
                 yield str(row["objid"]), record
             if rows and not tally["sample"]:
@@ -757,8 +762,10 @@ class TaraPacificMetadata(MetadataExtractor):
         record = {}
         for column, name in TARA_SAMPLE_COLUMNS.items():
             value = str(sample.get(column, "")).strip()
-            if value.lower() not in _TARA_MISSING:
-                record[name] = value
+            if value.lower() in ("", "nan"):
+                continue
+            # net_mesh shares the key of net_mesh_um, listed first: a net_mesh that differs keeps its own name.
+            record[column if record.get(name, value) != value else name] = value
         record.update(environment_values(record.get("sample_barcode", ""), environment))
         return record
 
@@ -777,8 +784,8 @@ class TaraPacificMetadata(MetadataExtractor):
             ("depth_max", "Depth_max"),
         ):
             if row.get(source) not in (None, ""):
-                record[column] = str(row[source])
-        if "Latitude" in record:
+                record[column] = number_or_text(row[source])
+        if "Latitude" in record or "Longitude" in record:
             record["position_source"] = "EcoTaxa object record (one position per net sample)"
         if "Depth_min" in record or "Depth_max" in record:
             record["depth_source"] = "EcoTaxa object record (one depth range per net sample)"
@@ -786,10 +793,7 @@ class TaraPacificMetadata(MetadataExtractor):
         date = (row.get("objdate") or "").strip()
         time = (row.get("objtime") or "").strip()
         if date:
-            record["Timestamp"] = date
-            if time:
-                try:
-                    record["Timestamp"] = datetime.fromisoformat(f"{date}T{time}").isoformat()
-                except ValueError:
-                    pass  # not a time of day: the date alone, set above, is kept
+            record["Timestamp"] = f"{date}T{time}" if time else date
+        elif time:
+            record["ecotaxa_objtime"] = time
         return record

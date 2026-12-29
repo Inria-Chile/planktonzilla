@@ -24,24 +24,11 @@ from zoneinfo import ZoneInfo
 import polars as pl
 from datasets.download import DownloadConfig, DownloadManager
 
-from planktonzilla.dataset_import.metadata import MetadataContext, MetadataError, MetadataExtractor
+from planktonzilla.dataset_import.metadata import MetadataContext, MetadataError, MetadataExtractor, number_or_text
 from planktonzilla.planktonzilla_dataset.timestamps import extract_path_timestamp
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
-
-
-def _number(text) -> float | None:
-    """The number written in ``text``, or None when nothing usable is written there."""
-    try:
-        value = float(text)
-    except (TypeError, ValueError):
-        return None
-    return value if value == value and abs(value) != float("inf") else None
-
-
-def _rounded(value, digits: int) -> float | None:
-    return None if value is None else round(value, digits)
 
 
 def _stem(path: str) -> str:
@@ -137,20 +124,17 @@ def uvp5_records(archive: ZipFile):
             "cruise": project,
             "instrument": "UVP5",
             "uvp_model": model,
-            "pixel_size_um": None if _number(pixel_size) is None else round(_number(pixel_size) * 1000, 3),
+            "pixel_size": number_or_text(pixel_size),  # as the deposit writes it (mm)
         }
-        latitude, longitude = _number(lat), _number(lon)
-        if latitude is not None and longitude is not None:
+        latitude, longitude = number_or_text(lat), number_or_text(lon)
+        if latitude is not None or longitude is not None:
             profile.update(Latitude=latitude, Longitude=longitude, position_source="position of the UVP5 profile")
         if when:
-            profile.update(
-                Timestamp=datetime.fromisoformat(when).isoformat(),  # normalise_record converts it to UTC
-                timestamp_source="start of the UVP5 profile, not the time of the image",
-            )
+            profile.update(Timestamp=when, timestamp_source="start of the UVP5 profile, not the time of the image")
         profiles[sample_id] = profile
 
     volumes = {
-        (sample_id, mid): _number(volume)
+        (sample_id, mid): number_or_text(volume)
         for sample_id, mid, volume in _tsv_rows(
             archive, "samples_volume.tsv.gz", ("sample_id", "mid_depth_bin", "water_volume_imaged")
         )
@@ -164,12 +148,12 @@ def uvp5_records(archive: ZipFile):
         if profile is None:
             orphans += 1
             profile = {"sample_id": sample_id}
-        record = {**profile, "ObjID": object_id, "object_name": object_name, "Depth": _number(depth)}
+        record = {**profile, "ObjID": object_id, "object_name": object_name, "Depth": number_or_text(depth)}
         record["depth_source"] = "measured per object during the UVP5 profile"
         volume = volumes.get((sample_id, mid))
         if volume is not None:
             # Water imaged by this profile in the 5 m bin that holds the object.
-            record.update(depth_bin_mid_m=_number(mid), depth_bin_water_volume_imaged_l=volume)
+            record.update(depth_bin_mid_m=number_or_text(mid), depth_bin_water_volume_imaged_l=volume)
         yield object_id, record
     if orphans:
         logger.warning(f"global_uvp5: {orphans:,} objects name a profile that samples.tsv.gz does not list.")
@@ -220,7 +204,8 @@ class MedPlanktonSetMetadata(MetadataExtractor):
                     latitude, longitude = self.STATION_POSITIONS[station]
                     record.update(Latitude=latitude, Longitude=longitude, position_source=_NEREA_POSITION)
             else:
-                logger.warning(f"MedPlanktonSet: {roi} is listed at several stations; none is recorded.")
+                record["sampling_stations_listed"] = ", ".join(sorted(found))
+                logger.warning(f"MedPlanktonSet: {roi} is listed at several stations; no position is recorded.")
             yield roi, record
 
 
@@ -271,8 +256,11 @@ class ZooLakeMetadata(MetadataExtractor):
     and so are not the dataset's ``Humidity``.
 
     The SPC file names hold the UTC epoch in microseconds, which is used where there is
-    one. ``features.tsv`` writes Swiss local time (it differs from that epoch by one hour
-    in winter and two in summer). The sensor files state no time zone and are read as UTC.
+    one; ``features_timestamp`` keeps what ``features.tsv`` writes. Without an epoch,
+    ``Timestamp`` is that wall time, without an offset. It looks like Swiss local time (it
+    differs from the epochs by one hour in winter and two in summer), which is assumed
+    only to find the sensor readings nearest in time. The sensor files state no time zone
+    and are read as UTC for the same purpose.
     """
 
     CTD_URL: ClassVar[str] = f"{_EAWAG}/077f6c20-df90-4924-a147-4bf380f61456/download/ctd_2018-2023.csv"
@@ -294,22 +282,32 @@ class ZooLakeMetadata(MetadataExtractor):
         if not tables:
             raise MetadataError("ZooLake: no features.tsv under data/zooplankton_0p5x")
 
-        times: dict[str, datetime | None] = {}
-        from_name: set[str] = set()
+        times: dict[str, datetime | None] = {}  # naive UTC, to join the sensors
+        stamps: dict[str, dict] = {}  # what is recorded
         for table in tables:
             with open(table, newline="", encoding="utf-8") as handle:
                 reader = csv.DictReader(handle, delimiter="\t")
                 _require_columns(reader.fieldnames, ("url", "timestamp"), f"ZooLake {table.parent.name}/features.tsv")
                 for row in reader:
                     name = row["url"].rsplit("/", 1)[-1]
+                    key = _stem(name)
+                    if key in times:
+                        continue
+                    written = (row["timestamp"] or "").strip()
+                    record = stamps[key] = {}
+                    if written:
+                        record["features_timestamp"] = row["timestamp"]
                     stamp, _pattern = extract_path_timestamp(name)
                     if stamp:
-                        from_name.add(_stem(name))
-                        times.setdefault(
-                            _stem(name), datetime.fromisoformat(stamp).astimezone(timezone.utc).replace(tzinfo=None)
-                        )
+                        times[key] = datetime.fromisoformat(stamp).astimezone(timezone.utc).replace(tzinfo=None)
+                        record.update(Timestamp=stamp, timestamp_source="epoch in the SPC file name")
                     else:
-                        times.setdefault(_stem(name), self._utc(row["timestamp"]))
+                        times[key] = self._utc(written)
+                        if written:
+                            record.update(
+                                Timestamp=written.replace(" ", "T", 1),
+                                timestamp_source="features.tsv, time zone not stated",
+                            )
 
         images = pl.DataFrame(
             [(key, when) for key, when in times.items() if when is not None],
@@ -320,12 +318,15 @@ class ZooLakeMetadata(MetadataExtractor):
         water = self._sensor_table(
             context.download(self.CTD_URL, "ctd_2018-2023.csv"),
             ("timestamp", "Press", "Temp"),
-            pl.col("Press").is_between(2.5, 3.5) & pl.col("Temp").is_between(-2, 40),
+            # Press picks the readings at the camera's depth; it judges no value.
+            pl.col("Press").cast(pl.Float64, strict=False).is_between(2.5, 3.5),
+            values=("Temp",),
         )
         air = self._sensor_table(
             context.download(self.METEO_URL, "meteo_2018-2023.csv"),
             ("timestamp", "air_temperature", "rel_humidity"),
-            pl.col("rel_humidity").is_between(0, 100),
+            pl.lit(True),
+            values=("air_temperature", "rel_humidity"),
         )
         joined = images.join_asof(
             water.select(pl.col("time").alias("water_time"), "Temp"),
@@ -352,22 +353,19 @@ class ZooLakeMetadata(MetadataExtractor):
                 "stationid": "Greifensee monitoring platform",
                 "instrument": "Dual Scripps Plankton Camera (DSPC)",
             }
+            record.update(stamps[key])
             row = rows.get(key)
             if row is not None:
-                record["Timestamp"] = row["time"].replace(tzinfo=timezone.utc).isoformat()
-                record["timestamp_source"] = (
-                    "epoch in the SPC file name" if key in from_name else "features.tsv, converted from Swiss local time"
-                )
                 if row["water_time"] is not None:
                     record.update(
-                        water_temperature=row["Temp"],
+                        water_temperature=number_or_text(row["Temp"]),
                         water_temperature_source="platform CTD at 2.5-3.5 m, nearest in time (zone not stated, read as UTC)",
                         water_temperature_time_offset_s=int((row["water_time"] - row["time"]).total_seconds()),
                     )
                 if row["air_time"] is not None:
                     record.update(
-                        air_relative_humidity=row["rel_humidity"],
-                        air_temperature=row["air_temperature"],
+                        air_relative_humidity=number_or_text(row["rel_humidity"]),
+                        air_temperature=number_or_text(row["air_temperature"]),
                         air_measurement_source="platform weather station above the lake, nearest in time (read as UTC)",
                         air_time_offset_s=int((row["air_time"] - row["time"]).total_seconds()),
                     )
@@ -376,23 +374,20 @@ class ZooLakeMetadata(MetadataExtractor):
     def _utc(self, local: str) -> datetime | None:
         """``local`` Swiss time as naive UTC (the first of the two in the hour repeated in autumn)."""
         try:
-            wall = datetime.strptime(local.strip(), "%Y-%m-%d %H:%M:%S")
+            wall = datetime.strptime(local, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             return None
         return wall.replace(tzinfo=self.ZONE).astimezone(timezone.utc).replace(tzinfo=None)
 
-    def _sensor_table(self, path: Path, columns: tuple[str, ...], keep: pl.Expr) -> pl.DataFrame:
-        """The usable readings of one sensor file, sorted by ``time``."""
+    def _sensor_table(self, path: Path, columns: tuple[str, ...], select: pl.Expr, *, values: tuple[str, ...]) -> pl.DataFrame:
+        """The readings of one sensor file that hold any of ``values``, as written, sorted by ``time``."""
         with open(path, newline="", encoding="utf-8-sig") as handle:
             _require_columns(next(csv.reader(handle), []), columns, f"ZooLake {path.name}", path)
         table = (
-            pl.scan_csv(path, null_values=["NA", ""], infer_schema=False)
+            pl.scan_csv(path, null_values=["NA", "NaN", "nan", ""], infer_schema=False)
             .select(columns)
-            .with_columns(
-                pl.col("timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us", strict=False).alias("time"),
-                *(pl.col(column).cast(pl.Float64, strict=False) for column in columns[1:]),
-            )
-            .filter(pl.col("time").is_not_null() & keep)
+            .with_columns(pl.col("timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us", strict=False).alias("time"))
+            .filter(pl.col("time").is_not_null() & select & pl.any_horizontal(pl.col(c).is_not_null() for c in values))
             .sort("time")
             .collect()
         )
@@ -407,9 +402,10 @@ class ZooLakeMetadata(MetadataExtractor):
 class PlanktonSet1Metadata(MetadataExtractor):
     """PlanktonSet-1: the ISIIS physical data of cruise WS1406 (BCO-DMO 654159), joined on the minute.
 
-    The file names hold the camera clock, which ran on local time (EDT, as BCO-DMO's
-    ``ISO_DateTime_Local``), so they are not the UTC the path timestamps would take them
-    for. The towed vehicle undulates and the table has no seconds: depth is the range of
+    The file names hold the camera clock, which ran on local time, EDT as BCO-DMO documents
+    for ``ISO_DateTime_Local``: ``Timestamp`` is that wall time with the offset -04:00, not
+    converted, and the path timestamps, which would take it for UTC, are off. The towed vehicle
+    undulates and the table has no seconds: depth is the range of
     the minute, the other values its median. Names without a time get no record.
     """
 
@@ -418,16 +414,16 @@ class PlanktonSet1Metadata(MetadataExtractor):
     file_name_timestamps: ClassVar[bool] = False
 
     CRUISE: ClassVar[str] = "WS1406"
-    ZONE: ClassVar[ZoneInfo] = ZoneInfo("America/New_York")
-    # table column -> (record key, decimals)
-    MEDIANS: ClassVar[dict[str, tuple[str, int]]] = {
-        "lat": ("Latitude", 6),
-        "lon": ("Longitude", 6),
-        "temp": ("water_temperature", 3),
-        "sal": ("salinity", 3),
-        "chl": ("chlorophyll", 4),
-        "irradiance": ("irradiance", 9),
-        "density": ("seawater_density_kg_m3", 3),
+    UTC_OFFSET: ClassVar[str] = "-04:00"  # EDT
+    # table column -> record key
+    MEDIANS: ClassVar[dict[str, str]] = {
+        "lat": "Latitude",
+        "lon": "Longitude",
+        "temp": "water_temperature",
+        "sal": "salinity",
+        "chl": "chlorophyll",
+        "irradiance": "irradiance",
+        "density": "seawater_density_kg_m3",
     }
 
     def extract_metadata(self, context: MetadataContext):
@@ -439,8 +435,8 @@ class PlanktonSet1Metadata(MetadataExtractor):
                 continue
             local = datetime.strptime(stamp.group(1), "%Y%m%d%H%M%S").replace(microsecond=int(stamp.group(2)) * 1000)
             record = {
-                "Timestamp": local.replace(tzinfo=self.ZONE).astimezone(timezone.utc).isoformat(),
-                "timestamp_source": "camera clock in the file name (EDT), converted to UTC",
+                "Timestamp": f"{local.isoformat()}{self.UTC_OFFSET}",
+                "timestamp_source": "camera clock in the file name (local time, EDT)",
                 "instrument": "ISIIS",
                 "cruise": self.CRUISE,
             }
@@ -482,12 +478,12 @@ class PlanktonSet1Metadata(MetadataExtractor):
 
         minutes = {}
         for row in table.iter_rows(named=True):
-            record = {key: _rounded(row[column], digits) for column, (key, digits) in self.MEDIANS.items()}
+            record = {key: row[column] for column, key in self.MEDIANS.items()}
             record.update(
                 Depth_min=row["Depth_min"],
                 Depth_max=row["Depth_max"],
                 cruise_name=row["cruise_name"],
-                transect=row["transects"][0] if len(row["transects"]) == 1 else None,
+                transect=", ".join(sorted(t for t in row["transects"] if t)),
                 position_source="ISIIS vehicle, median of the image's minute (BCO-DMO 654159)",
                 depth_source="ISIIS vehicle, range over the image's minute (BCO-DMO 654159)",
                 water_temperature_source="ISIIS vehicle, median of the image's minute (BCO-DMO 654159)",

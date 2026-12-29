@@ -378,8 +378,9 @@ def test_sync_taxonomy_false_adds_only_the_license_columns(monkeypatch, tmp_path
         expected = [True] if col == "plankton" else ["frozen-value"]
         assert saved[col] == expected, f"{col} was modified by a license-only run"
 
-    # The only new columns are the two license ones.
-    assert set(saved.column_names) == {"dataset", "original_label", *up.SYNC_COLS, *up.LICENSE_COLS}
+    # The only new columns are the license ones and those of the metadata migration.
+    added = {"custom_metadata", "validation_issues"}
+    assert set(saved.column_names) == {"dataset", "original_label", *up.SYNC_COLS, *up.LICENSE_COLS, *added}
 
 
 def test_add_license_columns_stamps_each_source():

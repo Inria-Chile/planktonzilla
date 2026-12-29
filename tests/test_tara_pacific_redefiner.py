@@ -188,7 +188,8 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
     assert first["Depth_min"] == pytest.approx(0.0)
     assert first["Depth_max"] == pytest.approx(1.0)
     # objdate refined by objtime into one ISO timestamp.
-    assert first["timestamp"] == "2016-06-09T09:40:00+00:00"
+    assert first["timestamp"] == "2016-06-09T09:40:00"
+    assert json.loads(first["custom_metadata"])["timestamp_timezone"] == "not stated"
     # The taxonomy join still happened, keyed on the class dir.
     assert first["Class"] == "copepoda"
     # The facts only this source has, sorted by key.
@@ -220,8 +221,8 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
         ({"objdate": "2016-06-09", "objtime": "09:40:00"}, "2016-06-09T09:40:00"),
         ({"objdate": "2016-06-09", "objtime": ""}, "2016-06-09"),
         ({"objdate": "2016-06-09", "objtime": None}, "2016-06-09"),
-        # A malformed time is dropped, not guessed at: the date alone is still true.
-        ({"objdate": "2016-06-09", "objtime": "not-a-time"}, "2016-06-09"),
+        # A malformed time is kept as written; validation_issues says it is not ISO 8601.
+        ({"objdate": "2016-06-09", "objtime": "not-a-time"}, "2016-06-09Tnot-a-time"),
         ({"objdate": "", "objtime": "09:40:00"}, None),
         ({"objdate": None, "objtime": None}, None),
     ],

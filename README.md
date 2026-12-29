@@ -809,9 +809,14 @@ belongs on a new `push_revision`, not over the frozen one.
 
 The published column `Temperature` is named `water_temperature` in a build and holds water
 temperature only; the WHOI instrument readings it held move to
-`custom_metadata.instrument_temperature`. A base that still has `Temperature` is migrated when it is
-loaded, so the command above renames that column as well as adding the license ones. `Humidity`
-(the instrument's) is unchanged. See KI-42 in
+`custom_metadata.instrument_temperature`. The column `Humidity`, which is the instrument's too, moves to
+`custom_metadata.instrument_humidity`. A base that still has those columns is migrated when it is
+loaded, so the command above does that as well as adding the license ones.
+
+Metadata values are the ones each source recorded: nothing is range checked away, replaced or converted
+to another unit or time zone. What is wrong with a row is said in the column `validation_issues`, a JSON
+list of short messages (`[]` when there is none, never null). To filter out flagged rows:
+`ds.filter(lambda issues: issues == "[]", input_columns=["validation_issues"])`. See KI-42 in
 [`KNOWN_ISSUES.md`](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md).
 
 `push_revision` targets a branch; `version` tags it. Tag the frozen state *first* so `v1.0`

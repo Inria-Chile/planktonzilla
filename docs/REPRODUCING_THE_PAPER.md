@@ -271,9 +271,10 @@ rows over from a base names the rows the table was applied to. The line stays wi
 
 - **Row order.** Published: GlobalUVP5Net, PlanktoScope, SykeIFCB2022 and PlanktonSet 1.0 first, then the other
   eleven sources alphabetically. A build: the order of the registry.
-- **Columns.** Published: 28. A build: 31 (`license`, `license_url` and `custom_metadata` were added since), in
-  another order. The published `Temperature` is `water_temperature` in a build and holds water temperature
-  only (KI-42).
+- **Columns.** Published: 28. A build: 31 (`license`, `license_url`, `custom_metadata` and `validation_issues` were
+  added since, and `Humidity` moved to `custom_metadata.instrument_humidity`), in another order. The published
+  `Temperature` is `water_temperature` in a build and holds water temperature only (KI-42). A build keeps every
+  recorded value and says what is wrong with it in `validation_issues`.
 - **`original_path`.** The published values keep the split directory for Lensless and Zoolake and are a bare
   file name for GlobalUVP5Net; a build writes `/<class>/<file>` for every source. 7,438,809 rows (42.7%).
 - **`timestamp`.** Published: 3,561,936 WHOI rows and 4 PlanktoScope rows, as dates. A build also fills it from

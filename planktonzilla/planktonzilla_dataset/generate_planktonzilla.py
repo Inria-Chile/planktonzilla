@@ -7,7 +7,8 @@ For each source dataset it builds the imagefolder with Hydra, assigns the
 taxonomy and external IDs from the taxonomy CSV, stamps the source's redistribution
 terms (``license`` / ``license_url``, from ``constants.DATASET_LICENSES``), attaches
 the metadata its importer extracted (latitude, longitude, depth, temperature, humidity,
-date and what else the source records) and, at the end, concatenates everything, drops the corrupt examples and saves
+date and what else the source records), says what is wrong with those values in
+``validation_issues`` without changing them and, at the end, concatenates everything, drops the corrupt examples and saves
 the result to disk. When ``push_to_hub`` is set it then also pushes the consolidated
 dataset to the HuggingFace Hub.
 
@@ -76,8 +77,8 @@ from tqdm import tqdm
 
 from planktonzilla.dataset_import import source_backup
 from planktonzilla.dataset_import.dataset_importer import resolve_imagefolder_glob
-from planktonzilla.dataset_import.metadata import ASSUMED_UTC, CONSUMED_KEYS, FetchReport
-from planktonzilla.planktonzilla_dataset import constants
+from planktonzilla.dataset_import.metadata import ASSUMED_UTC, CONSUMED_KEYS, FetchReport, finite_number
+from planktonzilla.planktonzilla_dataset import constants, validation
 from planktonzilla.planktonzilla_dataset.timestamps import extract_path_timestamp, merge_timestamp
 from planktonzilla.utils.logger import get_pylogger
 
@@ -241,6 +242,10 @@ _CONSUMED_METADATA_KEYS = CONSUMED_KEYS
 # source has 7.4 million rows, which as dicts all at once would not fit in memory.
 _METADATA_BATCH = 200_000
 
+# The offset at the end of a time, and what custom_metadata says of a time without one.
+_ZONE = r"(Z|[+-]\d{2}(:?\d{2})?)$"
+ZONE_NOT_STATED = "not stated"
+
 
 def _flag_assumed_utc(custom_metadata: str) -> str:
     """``custom_metadata`` saying that the zone of its row's capture time was assumed.
@@ -248,7 +253,7 @@ def _flag_assumed_utc(custom_metadata: str) -> str:
     Unchanged when the source states the zone, as the ``sample_time`` of the IFCB export does.
     """
     extra = orjson.loads(custom_metadata or constants.EMPTY_CUSTOM_METADATA)
-    if re.search(r"(Z|[+-]\d{2}:?\d{2})$", str(extra.get("sample_time", ""))):
+    if re.search(_ZONE, str(extra.get("sample_time", ""))[10:]):
         return custom_metadata
     extra["timestamp_timezone"] = ASSUMED_UTC
     return json.dumps(extra, sort_keys=True, ensure_ascii=False)
@@ -284,7 +289,6 @@ class RedefineDataset:
         # Columns flattened out of the metadata JSON.
         self.metadata_cols_final = [
             "Latitude",
-            "Humidity",
             "water_temperature",
             "Longitude",
             "ObjID",
@@ -347,23 +351,35 @@ class RedefineDataset:
             obj = md.get("ObjID") if md.get("ObjID") is not None else md.get("BinID")
             example["ObjID"] = str(obj) if obj not in (None, "") else None
 
-            # A source records a single depth or a range.
-            depth = md.get("Depth")
-            if depth not in (None, ""):
-                example["Depth_max"] = np.float32(depth)
-                example["Depth_min"] = np.float32(depth)
-            else:
-                d_max = md.get("Depth_max")
-                d_min = md.get("Depth_min")
-                example["Depth_max"] = np.float32(d_max) if d_max not in (None, "") else None
-                example["Depth_min"] = np.float32(d_min) if d_min not in (None, "") else None
+            # A value that is not a number leaves its column null and is quoted in validation_issues.
+            issues = []
 
-            for col in ["Latitude", "Humidity", "water_temperature", "Longitude"]:
-                v = md.get(col)
-                example[col] = np.float32(v) if v not in (None, "") else None
+            def number(field):
+                value = md.get(field)
+                if value in (None, ""):
+                    return None
+                if (parsed := finite_number(value)) is None:
+                    issues.append(validation.unparsed_issue(field, value))
+                    return None
+                with np.errstate(over="ignore"):
+                    narrow = np.float32(parsed)
+                if not np.isfinite(narrow):
+                    issues.append(validation.too_large_issue(field, value))
+                    return None
+                return narrow
+
+            # A source records a single depth or a range.
+            if md.get("Depth") not in (None, ""):
+                example["Depth_max"] = example["Depth_min"] = number("Depth")
+            else:
+                example["Depth_max"] = number("Depth_max")
+                example["Depth_min"] = number("Depth_min")
+
+            for col in ["Latitude", "water_temperature", "Longitude"]:
+                example[col] = number(col)
 
             ts = md.get("Timestamp")
-            example["timestamp"] = ts if ts not in (None, "") else None
+            example["timestamp"] = None if ts in (None, "") else str(ts)
 
             # Whatever the source knows that has no consolidated column of its own
             # (sampling context, instrument, where a value comes from) rides along as ONE JSON
@@ -371,7 +387,12 @@ class RedefineDataset:
             # dropped; a source with nothing to add gets the literal "{}" — never null —
             # so every row can be json.loads()-ed without a null check.
             extra = {k: md[k] for k in sorted(md) if k not in _CONSUMED_METADATA_KEYS and md[k] not in (None, "")}
+            # A time of day written without an offset stays so: none is added.
+            clock = (example["timestamp"] or "")[10:]
+            if clock[:1] in ("T", " ") and not re.search(_ZONE, clock):
+                extra.setdefault("timestamp_timezone", ZONE_NOT_STATED)
             example[constants.CUSTOM_METADATA_COL] = json.dumps(extra, sort_keys=True, ensure_ascii=False)
+            example[constants.VALIDATION_COL] = json.dumps(issues, ensure_ascii=False)
 
             return example
 
@@ -379,7 +400,8 @@ class RedefineDataset:
         # type it `null`, and the first later batch that has one would fail. The order is
         # the order `extract` adds the columns in.
         added = {c: Value("string" if c in ("ObjID", "timestamp") else "float32") for c in self.metadata_cols_final}
-        features = Features({**ds.features, **added, constants.CUSTOM_METADATA_COL: Value("string")})
+        text = {constants.CUSTOM_METADATA_COL: Value("string"), constants.VALIDATION_COL: Value("string")}
+        features = Features({**ds.features, **added, **text})
         ds = ds.map(extract, desc="Flattening metadata", num_proc=num_proc, features=features)
         return ds.remove_columns("metadata")
 
@@ -490,6 +512,7 @@ class RedefineDataset:
             "ObjID",
             "timestamp",
             constants.CUSTOM_METADATA_COL,
+            constants.VALIDATION_COL,
             *constants.LICENSE_COLS,
             *self.ID_STR_COLS,
             *self.ID_NUM_COLS,
@@ -501,7 +524,7 @@ class RedefineDataset:
         if "plankton" in features:
             features["plankton"] = Value("bool")
 
-        for c in ["Latitude", "Longitude", "water_temperature", "Humidity", "Depth_max", "Depth_min"]:
+        for c in ["Latitude", "Longitude", "water_temperature", "Depth_max", "Depth_min"]:
             if c in features:
                 features[c] = Value("float32")
 
@@ -576,6 +599,7 @@ class RedefineDataset:
 
             ds = ds.cast_column("image", Image(decode=True))
             ds = self._cast_scalar_types(ds)
+            ds = validation.add_validation_issues(ds, where=split, check_file_date=importer.file_name_timestamps)
 
             parts.append(ds)
 
