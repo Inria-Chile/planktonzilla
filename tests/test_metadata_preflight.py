@@ -108,3 +108,17 @@ def test_import_dataset_extracts_the_metadata_before_cleaning_up(tmp_path, monke
     source.import_dataset()
 
     assert order == ["metadata", "cleanup"]
+
+
+def test_a_metadata_url_is_given_longer_than_a_short_check_timeout(tmp_path, monkeypatch):
+    waited = {}
+
+    def probe(url, *, timeout, **kwargs):
+        waited[url] = timeout
+        return di.ProbeResult(kind="url", location=url, ok=True, detail="HTTP 200", size=100)
+
+    monkeypatch.setattr(di, "probe_url", probe)
+
+    _source(tmp_path).probe_downloads(timeout=5)
+
+    assert waited == {ARCHIVE: 5, TABLE: di.METADATA_PROBE_TIMEOUT}

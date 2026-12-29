@@ -1099,6 +1099,10 @@ def _content_type(response) -> str:
     return (response.headers.get("Content-Type", "").split(";")[0].strip() or "unknown").lower()
 
 
+# The least time, in seconds, the pre-flight waits for a metadata URL, whatever check_timeout says.
+METADATA_PROBE_TIMEOUT: Final = 90
+
+
 def probe_url(url: str, *, timeout: int = 30, session=None, user_agent: Optional[str] = None) -> ProbeResult:
     """Check that ``url`` would download, without downloading it.
 
@@ -2185,6 +2189,9 @@ class DatasetImporter(MetadataExtractor):
         warning; not so under ``force_download``, which extracts again.
         """
         results = []
+        # Some of these are generated per request: WHOI's export takes about 25 s to send its
+        # first byte, too close to the default check_timeout of 30 s.
+        timeout = max(timeout, METADATA_PROBE_TIMEOUT)
         for url in self.metadata_urls:
             if url in probed:
                 continue
