@@ -64,6 +64,7 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -352,7 +353,7 @@ def migrate_water_temperature(ds: Dataset, *, where: str) -> Dataset:
         batch = source[start : start + _MIGRATION_BATCH]
         water, custom = [], []
         for name, value, text in zip(*(batch[column].to_pylist() for column in ("dataset", "Temperature", custom_column))):
-            value = None if value is None or value != value else value  # NaN: nothing recorded
+            value = None if value is None or math.isnan(value) else value  # NaN: nothing recorded
             if name == "whoi":
                 extra = json.loads(text or constants.EMPTY_CUSTOM_METADATA)
                 source_note = extra.pop("temperature_source", None)
@@ -414,7 +415,7 @@ def migrate_instrument_humidity(ds: Dataset, *, where: str) -> Dataset:
         batch = source[start : start + _MIGRATION_BATCH]
         custom = []
         for value, text in zip(batch["Humidity"].to_pylist(), batch[custom_column].to_pylist()):
-            if value is not None and value == value:
+            if value is not None and not math.isnan(value):
                 extra = json.loads(text or constants.EMPTY_CUSTOM_METADATA)
                 extra["instrument_humidity"] = _as_written(value)
                 text = json.dumps(extra, sort_keys=True, ensure_ascii=False)
