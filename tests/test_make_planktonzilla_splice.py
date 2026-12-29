@@ -11,13 +11,15 @@ building them one at a time must produce the same rows, with the same values, in
 same ORDER. That is the property the registry-order reassembly exists to provide, and
 without it a per-source refresh could not be trusted against the published artifact.
 
-Offline by construction: both fixtures use ``redefiner: none``
-(``NoMetadataRedefiner``), which never touches the network, and both imagefolders are
-pre-created so ``import_dataset()`` is never invoked. ``requests`` is monkeypatched to
-raise, to PROVE it.
+Offline by construction: the metadata of ``isiisnet`` is switched off (``lensless`` has none;
+extraction is tested in ``test_metadata_*.py``), and both imagefolders are pre-created so
+``import_dataset()`` is never invoked. ``requests`` is monkeypatched to raise, to PROVE it.
 """
 
+import json
+
 import pyrootutils
+import requests
 
 root = pyrootutils.setup_root(
     search_from=__file__,
@@ -35,6 +37,8 @@ from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
 from PIL import Image as PILImage
 
+from planktonzilla.dataset_import.dataset_importer import ISIISNetDatasetImporter
+from planktonzilla.dataset_import.metadata import MetadataExtractor
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
@@ -76,6 +80,7 @@ def _make_imagefolder(data_dir, folder_name, class_pngs):
 def offline(monkeypatch):
     """Force the whole run offline and make any network call an immediate failure."""
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(ISIISNetDatasetImporter, "extract_metadata", MetadataExtractor.extract_metadata)
     monkeypatch.setenv("HF_DATASETS_OFFLINE", "1")
     monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", True, raising=False)
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True, raising=False)
@@ -83,10 +88,10 @@ def offline(monkeypatch):
     def _no_network(*args, **kwargs):
         raise AssertionError("network called")
 
-    monkeypatch.setattr(gp.requests, "get", _no_network)
-    monkeypatch.setattr(gp.requests.Session, "get", _no_network)
+    monkeypatch.setattr(requests, "get", _no_network)
+    monkeypatch.setattr(requests.Session, "get", _no_network)
 
-    # Determinism: the module-level global read by _serialize / _flatten_metadata.
+    # Determinism: the module-level global read by _flatten_metadata.
     monkeypatch.setattr(gp, "num_proc", 1)
 
 
@@ -880,7 +885,9 @@ def test_frepj_joins_a_base_that_predates_it_as_the_last_source(offline, two_sou
 
     rows = {r["original_path"].split("/")[-1]: r for r in after if r["dataset"] == "frepj"}
     assert {r[constants.CUSTOM_METADATA_COL] for r in after if r["dataset"] != "frepj"} == {constants.EMPTY_CUSTOM_METADATA}
-    assert rows["40_101.png"][constants.CUSTOM_METADATA_COL] == '{"magnification": "40", "site": "akigawadam"}'
+    custom = json.loads(rows["40_101.png"][constants.CUSTOM_METADATA_COL])
+    assert (custom.pop("magnification"), custom.pop("site"), custom.pop("site_name")) == ("40", "akigawadam", "Akigawa Dam")
+    assert list(custom) == ["position_source"]
     assert rows["40_101.png"]["timestamp"] == "2018-03-15"
     assert rows["40_101.png"]["Latitude"] is not None
     assert rows["100_202.png"]["Latitude"] is None and rows["100_202.png"]["Longitude"] is None

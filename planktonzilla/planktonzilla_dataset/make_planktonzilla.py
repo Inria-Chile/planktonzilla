@@ -87,8 +87,8 @@ from planktonzilla.dataset_import import source_backup
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     LOOKUP_COLS,
-    REDEFINERS,
     REFRESH_MODES,
+    RedefineDataset,
     build_overrides,
     build_taxonomy_lookup,
     clean_corrupt_examples_optimized,
@@ -966,13 +966,20 @@ def ensure_source_sidecars(importers) -> dict:
     return obtained
 
 
+def _metadata_pending(importer) -> bool:
+    """Whether a run would have to extract this source's metadata, imagefolder or not."""
+    # Compared with `is`: a stand-in importer answers every attribute with something truthy.
+    return getattr(importer, "has_metadata", False) is True and importer.metadata_table_is_current() is False
+
+
 def report_source_state(importers, cfg) -> tuple:
     """Report each source's imagefolder, hand-downloaded archives and sidecar inputs.
 
     Returns ``(checks, fetch_names)`` — the second being the sources a real run would
     actually download, decided exactly as ``import_and_redefine_source`` decides it: a
     non-empty imagefolder short-circuits the import unless ``refresh=redownload``
-    removes it first — or a sidecar input it lacks makes it fetch regardless.
+    removes it first — or a sidecar input it lacks, or a metadata table whose extraction
+    needs raw files that are gone, makes it fetch regardless.
     """
     checks, fetch_names = [], []
 
@@ -985,10 +992,17 @@ def report_source_state(importers, cfg) -> tuple:
 
         logger.info(f"╰─ {name:16s} {imagefolder} [{state}]{removal}")
 
+        pending = exists and cfg.refresh != "redownload" and _metadata_pending(importer)
+        refetch = pending and importer.metadata_needs_raw_download() is True
+        if pending:
+            raw = ", which downloads its raw files again" if refetch else ""
+            logger.info(f"   metadata: no current table -> would be extracted{raw}")
+            checks.append(Check(f"metadata:{name}", True, f"no current table on disk: it would be extracted{raw}"))
+
         # A source that needs a hand-downloaded archive only fails once the run reaches
         # it, which on a full build can be hours in. Report it now, while the whole plan
         # is on screen and nothing has been downloaded yet.
-        if not exists or cfg.refresh == "redownload":
+        if not exists or cfg.refresh == "redownload" or refetch:
             fetch_names.append(name)
             missing = importer.missing_manual_downloads()
             if missing:
@@ -1108,8 +1122,16 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
     downloaded, so the free-space check is not inflated by an ``all``-scope audit.
     """
     wanted = set(fetch_names)
-    targets = [(entry["name"], importer) for entry, importer in importers if scope == "all" or entry["name"] in wanted]
-    skipped = [entry["name"] for entry, _ in importers if scope != "all" and entry["name"] not in wanted]
+    # Sources whose imagefolder is reused but whose metadata table is still to be extracted:
+    # their metadata services are asked whatever the scope, and can block the run.
+    pending = {entry["name"] for entry, importer in importers if entry["name"] not in wanted and _metadata_pending(importer)}
+    targets = [
+        (entry["name"], importer)
+        for entry, importer in importers
+        if scope == "all" or entry["name"] in wanted or (entry["name"] in pending and importer.metadata_urls)
+    ]
+    probed_names = {name for name, _ in targets}
+    skipped = [entry["name"] for entry, _ in importers if entry["name"] not in probed_names]
 
     checks, total = [], 0
     # The backup's address -> (why it is out of reach, the sources that said so). By the
@@ -1126,14 +1148,20 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
         which is exactly what this pre-flight exists to avoid.
         """
         name, importer = target
+
+        def probe(own):
+            if scope != "all" and name not in wanted:
+                return importer._probe_metadata_urls(set(), timeout=timeout, session=own)
+            return importer.probe_downloads(timeout=timeout, session=own)
+
         try:
             if session is not None:
-                return importer.probe_downloads(timeout=timeout, session=session)
+                return probe(session)
             # One session per source rather than one shared across the pool: requests'
             # Session is not documented as thread-safe, and per-source is where the reuse
             # that matters happens anyway (whoi alone is 9 URLs on one host).
             with requests.Session() as own_session:
-                return importer.probe_downloads(timeout=timeout, session=own_session)
+                return probe(own_session)
         except Exception as e:
             logger.warning(f"Probing «{name}» raised {type(e).__name__}: {e}")
             return e
@@ -1166,6 +1194,7 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
         results = [result for result in results if not _is_backup_outage(result)]
 
         failures = [result for result in results if not result.ok]
+        blocking = blocking or (name in pending and any(result.kind == "metadata" for result in failures))
         sizes = [result.size for result in results if result.size]
         if name in wanted:
             total += sum(sizes)
@@ -1177,16 +1206,22 @@ def check_source_downloads(importers, fetch_names, *, scope, timeout, session=No
             if not blocking:
                 detail += " (not blocking: this run reuses the imagefolder it already has)"
             checks.append(Check(f"download:{name}", False, detail, blocking))
-        elif whole_backup and not results:
+        elif whole_backup and all(result.kind == "metadata" for result in results):
             # Nothing stands for what this source would fetch instead (a Tara Pacific
             # source re-pages EcoTaxa): saying «0 target(s) reachable» would read as a verdict.
             checks.append(Check(f"download:{name}", True, "no publisher target to probe; see the backup check"))
+        elif scope != "all" and name not in wanted:
+            detail = f"imagefolder reused; {len(results)} metadata URL(s) reachable"
+            checks.append(Check(f"download:{name}", True, detail))
         else:
             # A backup copy the run does without (its warning follows) is not a target
             # that is reachable: the file is counted once, where the run takes it. Only
             # those leave the count. A mirror the run moves past stays in it, as on the
             # publisher route, whose line must read as it always did.
-            counted = [result for result in results if not (result.kind == "backup" and result.warning)]
+            # The metadata URLs are probed too, and are not among the targets counted.
+            counted = [
+                result for result in results if result.kind != "metadata" and not (result.kind == "backup" and result.warning)
+            ]
             volume = f", {naturalsize(sum(sizes))}" if sizes else ""
             detail = f"{len(counted)} target(s) reachable{volume}{_backup_route(counted)}"
             checks.append(Check(f"download:{name}", True, detail))
@@ -1398,7 +1433,7 @@ def report_metadata_fetches(
             without_counts = [name for name in carried if name in named_by_the_base and name not in kept]
 
     if asked:
-        logger.info("Metadata fetch report, one count per request to EcoTaxa or WHOI:")
+        logger.info("Metadata fetch report, one count per request to the metadata services:")
         for name, report in asked.items():
             report.log(name)
 
@@ -1735,15 +1770,13 @@ def main(cfg: DictConfig) -> None:
     # must name the table that was applied, not one put in its place meanwhile.
     taxonomy_table = f"{Path(taxo_csv_path).name} (sha256 {taxonomy_table_sha256(taxo_csv_path)})"
 
-    # Every selected importer and redefiner, built BEFORE the first import. Construction
-    # is free (compose + dataclass; the CSV lookup is cached) and it is where a source's
-    # build-time inputs become known — a sidecar table its redefiner needs on every run,
-    # a committed crosswalk that is gone. Obtaining them now means the last source cannot
-    # fail hours in on an 8 MB file.
+    # Every selected importer, built BEFORE the first import. Construction is free
+    # (compose + dataclass) and it is where a source's build-time inputs become known — a
+    # sidecar table it needs on every run, a committed crosswalk that is gone. Obtaining
+    # them now means the last source cannot fail hours in on an 8 MB file.
     importers = instantiate_selected(selected, cfg)
-    redefiners = {entry["name"]: REDEFINERS[entry["redefiner"]](csv_taxonomies_path=taxo_csv_path) for entry in selected}
-    for name, sidecars in ensure_source_sidecars(importers).items():
-        redefiners[name].attach_sidecars(sidecars)
+    ensure_source_sidecars(importers)
+    redefiner = RedefineDataset(csv_taxonomies_path=taxo_csv_path)
 
     fresh = {}
     for entry, importer in importers:
@@ -1753,7 +1786,7 @@ def main(cfg: DictConfig) -> None:
         part = import_and_redefine_source(
             entry,
             data_dir=cfg.data_dir,
-            redefiner=redefiners[name],
+            redefiner=redefiner,
             num_proc_arg=num_proc_arg,
             refresh=cfg.refresh,
             import_overrides=list(cfg.import_overrides),
@@ -1809,7 +1842,7 @@ def main(cfg: DictConfig) -> None:
     logger.info(f"Saving consolidated Planktonzilla dataset ({len(ds)} rows) to {output_dir}.")
     atomic_replace(ds, output_dir)
     report_metadata_fetches(
-        {name: redefiner.fetch_report for name, redefiner in redefiners.items()},
+        {entry["name"]: importer.fetch_report for entry, importer in importers},
         output_dir,
         carried=carried_sources,
         # A base read from the Hub brings no report: the Hub holds the dataset and not the file beside it.

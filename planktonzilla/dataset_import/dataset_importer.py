@@ -60,6 +60,22 @@ from tqdm import tqdm
 import planktonzilla.dataset_import.public_data as public_data
 from planktonzilla.dataset import compute_mean_and_std_dev
 from planktonzilla.dataset_import import source_backup
+from planktonzilla.dataset_import.metadata import MetadataExtractor
+from planktonzilla.dataset_import.metadata_sources.ecotaxa import (
+    FlowCamEcoTaxaMetadata,
+    ISIISEcoTaxaMetadata,
+    PlanktoScopeEcoTaxaMetadata,
+    UVP6EcoTaxaMetadata,
+    ZooCAMPelgasMetadata,
+    ZooScanEcoTaxaMetadata,
+)
+from planktonzilla.dataset_import.metadata_sources.files import (
+    GlobalUVP5Metadata,
+    MedPlanktonSetMetadata,
+    PlanktonSet1Metadata,
+    ZooLakeMetadata,
+)
+from planktonzilla.dataset_import.metadata_sources.live import JEDIOceansMetadata, WHOIMetadata
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -1390,7 +1406,7 @@ def is_valid_image_file(image_filename):
 
 
 @dataclass
-class DatasetImporter:
+class DatasetImporter(MetadataExtractor):
     """Abstract base for importing a public plankton dataset into HuggingFace format.
 
     Each concrete subclass corresponds to one source dataset and need only implement
@@ -1460,6 +1476,9 @@ class DatasetImporter:
     # declared in configs/dataset_import/default.yaml to be overridable at all, where a
     # concrete default would then hard-code this machine's core count into the config.
     num_proc: Optional[int] = None
+
+    # How many requests extract_metadata may have in flight at a metadata service.
+    metadata_workers: Optional[int] = 8
 
     # download-related configs
     force_download: Optional[bool] = False
@@ -2149,10 +2168,32 @@ class DatasetImporter:
             ]
 
         if any(kind == "backup" for kind, _ in targets):
-            return self._probe_with_backup(targets, timeout=timeout, session=session)
-        return self._settle_alternatives(
-            [self._probe_target(kind, location, timeout=timeout, session=session) for kind, location in targets]
-        )
+            results = self._probe_with_backup(targets, timeout=timeout, session=session)
+        else:
+            results = self._settle_alternatives(
+                [self._probe_target(kind, location, timeout=timeout, session=session) for kind, location in targets]
+            )
+        probed = {location for _, location in targets}
+        return results + self._probe_metadata_urls(probed, timeout=timeout, session=session)
+
+    def _probe_metadata_urls(self, probed: set, *, timeout: int, session) -> list[ProbeResult]:
+        """Probe the :attr:`metadata_urls` that are not already among the download targets.
+
+        Reported as kind ``metadata``, without a size: they are not extracted and do not
+        enter the disk estimate. ``raw_files_from`` does not apply to them. With a current
+        metadata table on disk a run does not ask for them, so a failure is then a
+        warning; not so under ``force_download``, which extracts again.
+        """
+        results = []
+        for url in self.metadata_urls:
+            if url in probed:
+                continue
+            result = probe_url(url, timeout=timeout, session=session, user_agent=self.http_user_agent)
+            warning = None  # what probe_url warns about concerns the download of an archive
+            if not result.ok and not self.force_download and self.metadata_table_is_current():
+                warning = f"{result.detail} (the metadata table already on disk is reused)"
+            results.append(replace(result, kind="metadata", size=None, ok=result.ok or warning is not None, warning=warning))
+        return results
 
     def _probe_target(self, kind: str, location: str, *, timeout: int, session) -> ProbeResult:
         """Probe one target that is not a backup copy: a URL, a mirror, a Fairdata PID or a local file."""
@@ -2837,6 +2878,12 @@ class DatasetImporter:
 
         need_to_build_imagefolder = not self.imagefolder_is_complete() or self.force_imagefolder_preparation
 
+        # A table extracted before the imagefolder changes, or before a re-download, does not
+        # describe what follows. It is removed first: a failure below must not leave it for
+        # the next run to reuse.
+        if need_to_build_imagefolder or self.force_download:
+            self.invalidate_metadata(downloads=self.force_download)
+
         if need_to_build_imagefolder:
             if raw_exists:
                 logger.info(f"Raw data already exists at {self.raw_dir}, resolving extracted paths from cache.")
@@ -2921,6 +2968,9 @@ class DatasetImporter:
 
             cleanup_imagefolder_empty_dirs(self.imagefolder_dir)
 
+        # While the raw files are still on disk: cleanup() below removes them.
+        self.ensure_metadata(refresh=self.force_download)
+
         logger.info(f"Loading imagefolder in {self.imagefolder_dir} as HuggingFace dataset.")
 
         root = Path(self.imagefolder_dir)
@@ -2997,7 +3047,7 @@ class LenslessDatasetImporter(DatasetImporter):
         (self.imagefolder_dir / "TEST_IMAGE").rename(self.imagefolder_dir / "test")
 
 
-class ZooLakeDatasetImporter(DatasetImporter):
+class ZooLakeDatasetImporter(ZooLakeMetadata, DatasetImporter):
     """Importer for the ZooLake dataset (lake zooplankton, predefined splits).
 
     The source ships ``train``/``val``/``test`` filename manifests that index into a
@@ -3052,7 +3102,7 @@ class ZooLakeDatasetImporter(DatasetImporter):
                         )
 
 
-class ZooScanNetDatasetImporter(DatasetImporter):
+class ZooScanNetDatasetImporter(ZooScanEcoTaxaMetadata, DatasetImporter):
     """Importer for ZooScanNet (single, unsplit set of per-class folders).
 
     Copies each class folder under ``ZooScanNet/imgs`` into the imagefolder root.
@@ -3068,7 +3118,7 @@ class ZooScanNetDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class WHOIPlanktonDatasetImporter(DatasetImporter):
+class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
     """Importer for the WHOI plankton dataset (multiple per-release archives).
 
     Iterates the extracted release folders and copies each release's per-class ``.png``
@@ -3108,7 +3158,7 @@ class WHOIPlanktonDatasetImporter(DatasetImporter):
             rmtree(self.raw_dir / release_folder, ignore_errors=True)
 
 
-class JEDISystemsOceansCPICSDatasetImporter(DatasetImporter):
+class JEDISystemsOceansCPICSDatasetImporter(JEDIOceansMetadata, DatasetImporter):
     """Importer for the JEDI Systems / Oceans CPICS validated dataset (nested zips).
 
     The ``CPICS_Validated`` payload contains nested per-release zips: this unzips each,
@@ -3163,7 +3213,7 @@ class JEDISystemsOceansCPICSDatasetImporter(DatasetImporter):
             rmtree(release_dir, ignore_errors=True)
 
 
-class UVP6NetDatasetImporter(DatasetImporter):
+class UVP6NetDatasetImporter(UVP6EcoTaxaMetadata, DatasetImporter):
     """Importer for UVP6Net; copies each class folder under ``imgs`` into the root."""
 
     def _prepare_imagefolder(self):
@@ -3176,7 +3226,7 @@ class UVP6NetDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class ZooCAMNetDatasetImporter(DatasetImporter):
+class ZooCAMNetDatasetImporter(ZooCAMPelgasMetadata, DatasetImporter):
     """Importer for ZooCamNet; copies each class folder under ``ZooCamNet/imgs``."""
 
     def _prepare_imagefolder(self):
@@ -3189,7 +3239,7 @@ class ZooCAMNetDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class FlowCAMNetDatasetImporter(DatasetImporter):
+class FlowCAMNetDatasetImporter(FlowCamEcoTaxaMetadata, DatasetImporter):
     """Importer for FlowCamNet; copies each class folder under ``FlowCamNet/imgs``."""
 
     def _prepare_imagefolder(self):
@@ -3202,7 +3252,7 @@ class FlowCAMNetDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class ISIISNetDatasetImporter(DatasetImporter):
+class ISIISNetDatasetImporter(ISIISEcoTaxaMetadata, DatasetImporter):
     """Importer for ISIISNet; copies each class folder under ``ISIISNet/imgs``."""
 
     def _prepare_imagefolder(self):
@@ -3215,7 +3265,7 @@ class ISIISNetDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class PlanktoScopeDatasetImporter(DatasetImporter):
+class PlanktoScopeDatasetImporter(PlanktoScopeEcoTaxaMetadata, DatasetImporter):
     """Importer for the PlanktoScope reference set.
 
     Copies each class folder under ``Planktoscope_reference/imgs``, skipping non-dirs
@@ -3239,7 +3289,7 @@ class PlanktoScopeDatasetImporter(DatasetImporter):
             copytree_filtered(plankton_class_dir, self.imagefolder_dir / plankton_class_dir.name)
 
 
-class GlobalUVP5NetDatasetImporter(DatasetImporter):
+class GlobalUVP5NetDatasetImporter(GlobalUVP5Metadata, DatasetImporter):
     """Importer for the Global UVP5 dataset, where labels come from a separate metadata file.
 
     The image archive has no class folders; instead an ``objects.tsv.gz`` (downloaded
@@ -3373,7 +3423,7 @@ class GlobalUVP5NetDatasetImporter(DatasetImporter):
             logger.info("No new images to copy.")
 
 
-class PlanktonSet1DatasetImporter(DatasetImporter):
+class PlanktonSet1DatasetImporter(PlanktonSet1Metadata, DatasetImporter):
     """Importer for PlanktonSet-1 (NOAA NCEI accession 0127422).
 
     Copies the 121 class folders of the labeled ``FINAL_Plankton_Segments_*`` tree —
@@ -3943,7 +3993,7 @@ class SYKEZooScan2024DatasetImporter(FairdataPackagedDatasetImporter):
         cleanup_imagefolder_empty_dirs(self.imagefolder_dir)
 
 
-class MedPlanktonSetDatasetImporter(DatasetImporter):
+class MedPlanktonSetDatasetImporter(MedPlanktonSetMetadata, DatasetImporter):
     """Importer for MedPlanktonSet — labeled IFCB images from the Mediterranean Sea.
 
     Source: ``IFCB_images.zip`` from Zenodo record 15471023 (see

@@ -1,23 +1,16 @@
 """
 (c) Inria
 
-Network-free tests for the geo-environmental metadata of a build (paper, Section 2.1): what
-``retrieve_ecotaxa_metadata`` and ``retrieve_whoi_metadata`` make of each kind of answer, the
-constant every JEDI row gets, and the report that counts what the two services answered.
+Network-free tests for the metadata of a build as a whole (paper, Section 2.1): a small source
+goes through its importer's extraction and the real ``RedefineDataset.redefine``, and the
+report counts what the metadata services answered. What each extractor makes of each answer is
+tested beside the extractors (``test_metadata_*.py``).
 
-The fetchers are frozen (utils/KNOWN_ISSUES.md, KI-1 and KI-2): a request that fails leaves
-NaN and the build goes on. The first half pins that answer by answer, oddities included, so
-that changing it is a decision and not an accident. The answers are those the services gave
-on 2026-12-27, cut down to the fields that are read.
+A request that fails stops the build (``MetadataError``) and is counted, so no row is written
+without values its source records.
 
-The report is what makes a service that has stopped answering visible. EcoTaxa answered 404
-for every object id of the published dataset that was tried that month (56 of 56), so the
-second half rebuilds a small source against such a service and checks two things: the rows
-are what they were before the report existed (NaN, the id kept), and the build now says how
-many requests failed, in its log and in a file beside its output.
-
-That file reports on the dataset beside it, and most runs build only a part of one: they
-splice a source into a base, drop one, or re-sync the taxonomy of what is there. The last
+The report is saved beside the dataset it reports on, and most runs build only a part of one:
+they splice a source into a base, drop one, or re-sync the taxonomy of what is there. The last
 part follows the file through such runs. The counts of a source stay for as long as its rows
 do, and a source whose rows come from a base without counts is named and not passed over,
 because an absent entry means that the source asked nothing.
@@ -34,8 +27,8 @@ root = pyrootutils.setup_root(
 
 import json
 import logging
-import math
 import pickle
+import shutil
 from unittest.mock import MagicMock
 
 import datasets
@@ -48,46 +41,23 @@ from hydra.core.global_hydra import GlobalHydra
 from omegaconf import open_dict
 from PIL import Image as PILImage
 
+from planktonzilla.dataset_import import metadata
+from planktonzilla.dataset_import.dataset_importer import (
+    JEDISystemsOceansCPICSDatasetImporter,
+    WHOIPlanktonDatasetImporter,
+    ZooScanNetDatasetImporter,
+)
+from planktonzilla.dataset_import.metadata import MetadataError
+from planktonzilla.dataset_import.metadata_sources import live
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
 from planktonzilla.planktonzilla_dataset import update_planktonzilla as up
 
+from . import test_metadata_ecotaxa as ecotaxa_fakes
+from . import test_metadata_live as live_fakes
+
 ECOTAXA = "https://ecotaxa.obs-vlfr.fr/api/object/"
-WHOI_BIN = "https://ifcb-data.whoi.edu/api/bin/"
-WHOI_HDR = "https://ifcb-data.whoi.edu/mvco/"
-
-# Object 1134100639690 as EcoTaxa answered it, but for depth_max: 0.0 there, changed here so
-# that the two depths cannot be swapped unseen.
-ECOTAXA_OBJECT = {
-    "objid": 1134100639690,
-    "latitude": -9.175166666666668,
-    "longitude": -92.16483333333333,
-    "depth_min": 0.0,
-    "depth_max": 5.5,
-    "objdate": "2016-08-22",
-    "objtime": "14:22:00",
-}
-ECOTAXA_NOT_FOUND = {"detail": "Object not found"}  # the body of the 404 for object 164727489
-
-# Bin IFCB1_2006_191_183259: the JSON of the bin and its .hdr, which ends in the line of values.
-WHOI_BIN_JSON = {
-    "lat": 41.325,
-    "lng": -70.5667,
-    "depth": 0.0,
-    "timestamp_iso": "2006-07-10T18:32:59+00:00",
-    "instrument": "IFCB1",
-}
-WHOI_HDR_TOP = (
-    '"Imaging FlowCytobot Acquisition Software version 1.0; October 2005"\r\n'
-    '"Heidi M. Sosik and Robert J. Olson"\r\n'
-    '"Woods Hole Oceanographic Institution"\r\n'
-    '"SyringeStatus =  127"\r\n'
-)
-WHOI_HDR_WITH_VALUES = WHOI_HDR_TOP + '"Temp Humidity BinarizeThresh"\r\n" 32.5220455932617"," 10.8762231445312"," 40"\r\n'
-# Bin IFCB1_2006_171_001337: the same header, and nothing after it.
-WHOI_HDR_WITHOUT_VALUES = WHOI_HDR_TOP + '"Temp Humidity Binarize_thresh"\r\n'
-
 NO_REQUEST_FAILED = {"not_found": 0, "other_status": 0, "transport_error": 0}
 
 TAXONOMY_HEADER = (
@@ -97,21 +67,10 @@ TAXONOMY_HEADER = (
 
 
 class Response:
-    """What ``requests`` hands back, cut down to what the fetchers read."""
+    """What ``requests`` hands back, cut down to what the report reads."""
 
-    def __init__(self, status_code=200, payload=None, text=""):
+    def __init__(self, status_code=200):
         self.status_code = status_code
-        self.text = text
-        self._payload = payload
-
-    @property
-    def ok(self):
-        return self.status_code < 400
-
-    def json(self):
-        if self._payload is None:
-            raise requests.exceptions.JSONDecodeError("Expecting value", "", 0)
-        return self._payload
 
 
 class Session:
@@ -122,12 +81,6 @@ class Session:
         self.otherwise = otherwise
         self.asked = []
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
     def get(self, url, **kwargs):
         self.asked.append((url, kwargs))
         answer = self.answers.get(url, self.otherwise)
@@ -136,225 +89,8 @@ class Session:
         return answer
 
 
-def _nan_named(info):
-    """Return ``info`` with every NaN replaced by the text ``"nan"``, so that two results compare with ``==``."""
-    return {key: "nan" if isinstance(value, float) and math.isnan(value) else value for key, value in info.items()}
-
-
 def _warnings(caplog):
     return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-
-
-# --------------------------------------------------------------------------- EcoTaxa, one object
-def test_an_ecotaxa_object_gives_its_position_its_two_depths_and_its_date():
-    """Four numbers and a date per image come from here: a wrong key or a swapped pair shifts every EcoTaxa source."""
-    session = Session({ECOTAXA + "1134100639690": Response(200, ECOTAXA_OBJECT)})
-
-    assert gp.retrieve_ecotaxa_metadata("1134100639690", session) == {
-        "Depth_max": 5.5,
-        "Depth_min": 0.0,
-        "Latitude": -9.175166666666668,
-        "Longitude": -92.16483333333333,
-        "Timestamp": "2016-08-22",
-        "ObjID": "1134100639690",
-    }
-    assert session.asked == [(ECOTAXA + "1134100639690", {"timeout": 10})]
-
-
-def test_an_ecotaxa_object_without_a_latitude_keeps_nan_there_and_its_other_fields():
-    """A field EcoTaxa has no value for is NaN on its own: it must not blank the fields that came with it."""
-    session = Session({ECOTAXA + "7": Response(200, ECOTAXA_OBJECT | {"latitude": None, "objdate": None})})
-
-    assert _nan_named(gp.retrieve_ecotaxa_metadata("7", session)) == {
-        "Depth_max": 5.5,
-        "Depth_min": 0.0,
-        "Latitude": "nan",
-        "Longitude": -92.16483333333333,
-        "Timestamp": None,
-        "ObjID": "7",
-    }
-
-
-@pytest.mark.parametrize("status", [404, 500, 429])
-def test_an_object_ecotaxa_does_not_serve_gets_nan_keeps_its_id_and_is_not_logged(status, caplog):
-    """404 is what EcoTaxa answers today for the published ids that were tried: NaN, the id kept, and no log line."""
-    session = Session({ECOTAXA + "164727489": Response(status, ECOTAXA_NOT_FOUND)})
-
-    assert _nan_named(gp.retrieve_ecotaxa_metadata("164727489", session)) == {
-        "Depth_max": "nan",
-        "Depth_min": "nan",
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Timestamp": None,
-        "ObjID": "164727489",
-    }
-    assert caplog.records == []
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [requests.Timeout("read timed out"), requests.ConnectionError("connection refused"), Response(200, payload=None)],
-    ids=["timeout", "refused", "unreadable body"],
-)
-def test_an_ecotaxa_request_that_fails_gets_nan_and_a_warning_and_does_not_stop_the_build(failure, caplog):
-    """A request that fails in transit is one image without metadata, never a build that stops: it warns and goes on."""
-    session = Session({ECOTAXA + "164727489": failure})
-
-    info = gp.retrieve_ecotaxa_metadata("164727489", session)
-
-    assert _nan_named(info) == {
-        "Depth_max": "nan",
-        "Depth_min": "nan",
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Timestamp": None,
-        "ObjID": "164727489",
-    }
-    assert len(_warnings(caplog)) == 1 and "EcoTaxa metadata fetch failed for obj 164727489" in _warnings(caplog)[0]
-
-
-def test_an_ecotaxa_field_that_is_not_a_number_ends_the_object_there(caplog):
-    """Frozen as it is: the fields read before the bad one stay, the bad one and those after it are NaN, with a warning."""
-    session = Session({ECOTAXA + "7": Response(200, ECOTAXA_OBJECT | {"latitude": "north"})})
-
-    assert _nan_named(gp.retrieve_ecotaxa_metadata("7", session)) == {
-        "Depth_max": 5.5,
-        "Depth_min": 0.0,
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Timestamp": None,
-        "ObjID": "7",
-    }
-    assert len(_warnings(caplog)) == 1
-
-
-# --------------------------------------------------------------------------- WHOI, one bin
-def _whoi(bin_answer, hdr_answer):
-    """Ask for bin B with these two answers; return what the fetcher made of them and the URLs it asked."""
-    session = Session({WHOI_BIN + "B": bin_answer, WHOI_HDR + "B.hdr": hdr_answer})
-    info = gp.retrieve_whoi_metadata("B", session)
-    return _nan_named(info), [url for url, _ in session.asked]
-
-
-def test_a_whoi_bin_gives_its_position_depth_and_date_and_its_header_the_temperature_and_humidity():
-    """The only temperature and humidity of the dataset come from this header: the value line has to be read by name."""
-    bin_id = "IFCB1_2006_191_183259"
-    answers = {
-        WHOI_BIN + bin_id: Response(200, WHOI_BIN_JSON),
-        WHOI_HDR + f"{bin_id}.hdr": Response(200, text=WHOI_HDR_WITH_VALUES),
-    }
-    session = Session(answers)
-
-    assert gp.retrieve_whoi_metadata(bin_id, session) == {
-        "Latitude": 41.325,
-        "Longitude": -70.5667,
-        "Depth": 0.0,
-        "Temperature": 32.5220455932617,
-        "Humidity": 10.8762231445312,
-        "Timestamp": "2006-07-10",
-        "BinID": bin_id,
-    }
-    assert session.asked == [(WHOI_BIN + bin_id, {"timeout": 10}), (WHOI_HDR + f"{bin_id}.hdr", {"timeout": 10})]
-
-
-def test_a_whoi_header_that_ends_before_its_values_leaves_temperature_and_humidity_nan():
-    """Some bins have the header and no value line: that is two NaN, not an error and not the next line's text."""
-    info, _ = _whoi(Response(200, WHOI_BIN_JSON), Response(200, text=WHOI_HDR_WITHOUT_VALUES))
-
-    assert (info["Temperature"], info["Humidity"]) == ("nan", "nan")
-    assert (info["Latitude"], info["Longitude"], info["Depth"], info["Timestamp"]) == (41.325, -70.5667, 0.0, "2006-07-10")
-
-
-def test_a_whoi_header_whose_values_are_separated_by_spaces_is_read_too():
-    """Frozen as it is: a value line without commas is split on blanks instead."""
-    info, _ = _whoi(Response(200, WHOI_BIN_JSON), Response(200, text='"Temp Humidity BinarizeThresh"\r\n 32.5 10.8 40\r\n'))
-
-    assert (info["Temperature"], info["Humidity"]) == (32.5, 10.8)
-
-
-def test_a_whoi_bin_the_service_fails_on_keeps_nan_for_its_position_and_still_reads_its_header():
-    """The two requests of a bin are independent: a 500 on the first must not cost the temperature of the second."""
-    info, asked = _whoi(Response(500), Response(200, text=WHOI_HDR_WITH_VALUES))
-
-    assert info == {
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Depth": "nan",
-        "Temperature": 32.5220455932617,
-        "Humidity": 10.8762231445312,
-        "Timestamp": None,
-        "BinID": "B",
-    }
-    assert asked == [WHOI_BIN + "B", WHOI_HDR + "B.hdr"]
-
-
-def test_a_whoi_bin_without_values_and_without_a_header_is_nan_throughout():
-    """Null fields in the JSON and a missing .hdr are the plain case of a bin with nothing: NaN, no date, no warning."""
-    info, _ = _whoi(Response(200, {"lat": None, "lng": None, "depth": None, "timestamp_iso": None}), Response(404))
-
-    assert info == {
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Depth": "nan",
-        "Temperature": "nan",
-        "Humidity": "nan",
-        "Timestamp": None,
-        "BinID": "B",
-    }
-
-
-@pytest.mark.parametrize(
-    "failure", [requests.ConnectionError("connection refused"), Response(200, payload=None)], ids=["refused", "unreadable body"]
-)
-def test_a_whoi_bin_whose_first_request_fails_is_left_nan_and_its_header_is_not_asked_for(failure, caplog):
-    """Frozen as it is: a failure on the bin ends that bin with a warning, the header request is never sent."""
-    info, asked = _whoi(failure, Response(200, text=WHOI_HDR_WITH_VALUES))
-
-    assert info == {
-        "Latitude": "nan",
-        "Longitude": "nan",
-        "Depth": "nan",
-        "Temperature": "nan",
-        "Humidity": "nan",
-        "Timestamp": None,
-        "BinID": "B",
-    }
-    assert asked == [WHOI_BIN + "B"]
-    assert len(_warnings(caplog)) == 1 and "WHOI metadata fetch failed for bin B" in _warnings(caplog)[0]
-
-
-def test_a_whoi_header_request_that_fails_keeps_what_the_bin_answered(caplog):
-    """A timeout on the header loses the temperature and the humidity, not the position the bin already gave."""
-    info, _ = _whoi(Response(200, WHOI_BIN_JSON), requests.Timeout("read timed out"))
-
-    assert info == {
-        "Latitude": 41.325,
-        "Longitude": -70.5667,
-        "Depth": 0.0,
-        "Temperature": "nan",
-        "Humidity": "nan",
-        "Timestamp": "2006-07-10",
-        "BinID": "B",
-    }
-    assert len(_warnings(caplog)) == 1
-
-
-def test_a_whoi_value_that_is_not_a_number_is_left_as_text_with_the_field_after_it(caplog):
-    """Frozen as it is, and worth knowing: the text is returned, and the flattening step downstream cannot cast it."""
-    info, _ = _whoi(
-        Response(200, WHOI_BIN_JSON), Response(200, text='"Temp Humidity BinarizeThresh"\r\n" n/a"," 10.8"," 40"\r\n')
-    )
-
-    assert info == {
-        "Latitude": 41.325,
-        "Longitude": -70.5667,
-        "Depth": 0.0,
-        "Temperature": " n/a",
-        "Humidity": " 10.8",
-        "Timestamp": "2006-07-10",
-        "BinID": "B",
-    }
-    assert len(_warnings(caplog)) == 1
 
 
 # --------------------------------------------------------------------------- the report
@@ -421,7 +157,7 @@ def test_a_redefiner_that_has_counted_requests_is_pickled_and_hashed_as_one_that
     """`datasets` pickles the redefiner into its workers and its cache keys: the counts must neither stop a map nor redo one."""
     taxonomy = tmp_path / "taxonomy.csv"
     taxonomy.write_text(f"{TAXONOMY_HEADER}\nflowcamnet,Copepoda,,,,,,,,Copepoda,True,living,,,,,,\n")
-    fresh, used = (gp.EcoTaxaRedefiner(csv_taxonomies_path=str(taxonomy)) for _ in range(2))
+    fresh, used = (gp.RedefineDataset(csv_taxonomies_path=str(taxonomy)) for _ in range(2))
     for outcome in ("ok", "not_found", "transport_error"):
         used.fetch_report.record(outcome, ECOTAXA + "1")
 
@@ -432,21 +168,34 @@ def test_a_redefiner_that_has_counted_requests_is_pickled_and_hashed_as_one_that
 
 
 # --------------------------------------------------------------------------- a source, rebuilt
+class _LiveSession(live_fakes._Session):
+    """The fake of ``test_metadata_live``, as the session an extraction opens for itself."""
+
+    def __init__(self, routes):
+        super().__init__(routes)
+        self.headers = {}
+
+    def mount(self, *args):
+        pass
+
+
 @pytest.fixture()
 def rebuild(tmp_path, monkeypatch):
-    """Rebuild a small source through the real ``redefine``, its metadata service played by a ``Session``."""
+    """Extract and ``redefine`` a small source, its metadata services played by a fake session."""
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HF_DATASETS_OFFLINE", "1")
     monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", True, raising=False)
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True, raising=False)
     monkeypatch.setattr(gp, "num_proc", 1)
 
-    def _rebuild(redefiner_class, source, files, session=None):
-        if session is not None:
-            monkeypatch.setattr(gp.requests, "Session", lambda: session)
+    def _rebuild(importer_class, source, files, session):
+        monkeypatch.setattr(metadata.requests, "Session", lambda: session)
+        importer = importer_class(
+            data_dir=tmp_path, hf_dataset_name="x", push_to_hub=False, show_progress=False, max_download_retries=1
+        )
         suffix = files[0].rsplit(".", 1)[-1]
         for file in files:
-            path = tmp_path / source / file
+            path = importer.imagefolder_dir / file
             path.parent.mkdir(parents=True, exist_ok=True)
             PILImage.new("RGB", (8, 8), (70, 110, 150)).save(path)
         labels = sorted({file.split("/")[0] for file in files})
@@ -455,85 +204,86 @@ def rebuild(tmp_path, monkeypatch):
             "\n".join([TAXONOMY_HEADER, *(f"{source},{label},,,,,,,,{label},False,detritus,,,,,," for label in labels)]) + "\n"
         )
 
-        redefiner = redefiner_class(csv_taxonomies_path=str(taxonomy))
-        images = {"train": str(tmp_path / source / f"*/*.{suffix}")}
+        importer.ensure_metadata()
+        redefiner = gp.RedefineDataset(csv_taxonomies_path=str(taxonomy))
+        images = {"train": str(importer.imagefolder_dir / f"*/*.{suffix}")}
         loaded = datasets.load_dataset("imagefolder", data_files=images, cache_dir=str(tmp_path / "cache"))
-        rows = redefiner.redefine(hf_dataset=loaded, dataset_name=source, num_proc=1).remove_columns("image").to_list()
-        return redefiner, {row["original_path"].rsplit("/", 1)[-1]: row for row in rows}
+        ds = redefiner.redefine(hf_dataset=loaded, dataset_name=source, num_proc=1, importer=importer)
+        assert set(ds.column_names) == set(constants.CONSOLIDATED_COLUMNS)
+        rows = ds.remove_columns("image").to_list()
+        return importer, {row["original_path"].rsplit("/", 1)[-1]: row for row in rows}
 
     return _rebuild
 
 
 def _numbers(row):
-    """The six numeric metadata columns of a row, NaN and null told apart."""
+    """The six numeric metadata columns of a row."""
     columns = ("Latitude", "Longitude", "Depth_min", "Depth_max", "Temperature", "Humidity")
-    return tuple("nan" if isinstance(row[column], float) and math.isnan(row[column]) else row[column] for column in columns)
+    return tuple(row[column] for column in columns)
 
 
-def test_an_ecotaxa_source_rebuilt_against_a_service_that_knows_no_id_is_all_nan_and_the_build_says_so(rebuild, caplog):
-    """What a rebuild of flowcamnet meets today: the rows are as they would have been, and they are no longer silent."""
-    files = ["Copepoda/164727489.jpg", "Copepoda/164727490.jpg", "detritus/164727491.jpg"]
-    session = Session({}, otherwise=Response(404, ECOTAXA_NOT_FOUND))
+def test_an_ecotaxa_source_against_a_service_that_knows_nothing_stops_the_build_and_counts(tmp_path, monkeypatch):
+    """It is never written as a source without metadata: the failure is raised, counted and leaves no table."""
+    fake = ecotaxa_fakes.FakeEcoTaxa()
+    fake.get = lambda url, **kwargs: ecotaxa_fakes.Response(404)
+    source = ecotaxa_fakes.importer(ZooScanNetDatasetImporter, tmp_path, monkeypatch, fake, ["a/87.png"])
 
-    redefiner, rows = rebuild(gp.EcoTaxaRedefiner, "flowcamnet", files, session)
+    with pytest.raises(MetadataError, match="HTTP 404"):
+        source.ensure_metadata()
 
-    assert sorted(url for url, _ in session.asked) == [ECOTAXA + "164727489", ECOTAXA + "164727490", ECOTAXA + "164727491"]
-    for name in ("164727489", "164727490", "164727491"):
-        row = rows[f"{name}.jpg"]
-        assert _numbers(row) == ("nan", "nan", "nan", "nan", None, None)
-        assert (row["ObjID"], row["timestamp"]) == (name, None)
-    assert redefiner.fetch_report.as_dict() == {"requests": 3, "ok": 0, "not_found": 3, "other_status": 0, "transport_error": 0}
-    said = [message for message in _warnings(caplog) if message.startswith("Metadata requests for «flowcamnet»")]
-    assert len(said) == 1 and "3 requests: 0 ok, 3 not found, 0 other status, 0 transport error" in said[0]
+    assert source.fetch_report.as_dict() == {"requests": 1, "ok": 0, "not_found": 1, "other_status": 0, "transport_error": 0}
+    assert not source.metadata_table_path.exists()
 
 
-def test_an_ecotaxa_source_gets_the_values_of_the_objects_the_service_knows_and_nan_for_the_others(rebuild):
-    """The row of each image holds its own object's answer: one request per image, joined on the file name."""
-    files = ["Copepoda/164727489.jpg", "Copepoda/164727490.jpg", "detritus/164727491.jpg"]
-    answers = {ECOTAXA + "164727489": Response(200, ECOTAXA_OBJECT), ECOTAXA + "164727491": requests.Timeout("read timed out")}
+def test_an_ecotaxa_source_gets_the_values_of_the_objects_the_service_knows_and_keeps_every_id(rebuild):
+    """The row of each image holds its own object's record; ObjID is the file name, known or not."""
+    fake = ecotaxa_fakes.FakeEcoTaxa(
+        objects={1040: [ecotaxa_fakes.obj(104000000001, latitude=-9.5, longitude=-92.25, depth_max=5.5)]},
+        migrated={"87": 104000000001},
+    )
 
-    redefiner, rows = rebuild(gp.EcoTaxaRedefiner, "flowcamnet", files, Session(answers, otherwise=Response(404)))
+    _, rows = rebuild(ZooScanNetDatasetImporter, "zooscan", ["Copepoda/87.png", "detritus/88.png"], fake)
 
-    known = rows["164727489.jpg"]
-    assert _numbers(known) == pytest.approx((-9.175166666666668, -92.16483333333333, 0.0, 5.5, None, None))
-    assert (known["ObjID"], known["timestamp"]) == ("164727489", "2016-08-22")
-    assert _numbers(rows["164727490.jpg"]) == _numbers(rows["164727491.jpg"]) == ("nan", "nan", "nan", "nan", None, None)
-    assert redefiner.fetch_report.as_dict() == {"requests": 3, "ok": 1, "not_found": 1, "other_status": 0, "transport_error": 1}
+    assert _numbers(rows["87.png"]) == (-9.5, -92.25, 0.0, 5.5, None, None)
+    assert (rows["87.png"]["ObjID"], rows["87.png"]["timestamp"]) == ("87", "2019-05-02T10:15:30+00:00")
+    assert _numbers(rows["88.png"]) == (None,) * 6
+    assert (rows["88.png"]["ObjID"], rows["88.png"]["timestamp"]) == ("88", None)
+    assert rows["88.png"][constants.CUSTOM_METADATA_COL] == constants.EMPTY_CUSTOM_METADATA
 
 
-def test_a_whoi_source_asks_twice_per_bin_and_gives_every_image_of_a_bin_the_same_values(rebuild, caplog):
+def test_a_whoi_source_asks_once_per_bin_and_gives_every_image_of_a_bin_the_same_values(rebuild):
     """A bin holds hundreds of images: asking per image would be millions of requests, and per bin they must all agree."""
-    caplog.set_level(logging.INFO, logger=gp.logger.name)
-    first, second = "IFCB1_2006_191_183259", "IFCB1_2006_171_001337"
-    files = [f"Ciliate_mix/{first}_00001.png", f"detritus/{first}_00002.png", f"Ciliate_mix/{second}_00005.png"]
-    answers = {
-        WHOI_BIN + first: Response(200, WHOI_BIN_JSON),
-        WHOI_HDR + f"{first}.hdr": Response(200, text=WHOI_HDR_WITH_VALUES),
-        WHOI_BIN + second: Response(200, WHOI_BIN_JSON | {"timestamp_iso": "2006-06-20T00:13:37+00:00"}),
-        WHOI_HDR + f"{second}.hdr": Response(200, text=WHOI_HDR_WITHOUT_VALUES),
-    }
-    session = Session(answers)
+    first = live_fakes._BIN
+    files = [f"Ciliate_mix/{first}_00001.png", f"detritus/{first}_00002.png"]
+    session = _LiveSession(live_fakes._whoi_routes())
 
-    redefiner, rows = rebuild(gp.WHOIRedefiner, "whoi", files, session)
+    importer, rows = rebuild(WHOIPlanktonDatasetImporter, "whoi", files, session)
 
-    assert sorted(url for url, _ in session.asked) == sorted(answers)
-    measured = pytest.approx((41.325, -70.5667, 0.0, 0.0, 32.5220455932617, 10.8762231445312))
-    assert _numbers(rows[f"{first}_00001.png"]) == measured and _numbers(rows[f"{first}_00002.png"]) == measured
-    without_values = _numbers(rows[f"{second}_00005.png"])
-    assert without_values[:4] == pytest.approx((41.325, -70.5667, 0.0, 0.0)) and without_values[4:] == ("nan", "nan")
-    assert {row["ObjID"] for row in rows.values()} == {first, second}
-    assert redefiner.fetch_report.as_dict() == {"requests": 4, "ok": 4} | NO_REQUEST_FAILED
-    assert "Metadata requests for «whoi»: 4 requests: 4 ok" in caplog.text and _warnings(caplog) == []
+    assert sorted(session.seen) == sorted(live_fakes._whoi_routes())
+    for name in (f"{first}_00001.png", f"{first}_00002.png"):
+        assert _numbers(rows[name]) == pytest.approx((41.325, -70.5667, 0.0, 0.0, 19.05, 14.76))
+        assert rows[name]["ObjID"] == first
+        # The bin's day, refined to the second by the file name.
+        assert rows[name]["timestamp"].startswith("2006-10-07T")
+    assert importer.fetch_report.as_dict() == {"requests": 3, "ok": 3} | NO_REQUEST_FAILED
 
 
-def test_every_jedi_row_gets_the_position_and_depth_of_the_one_deployment(rebuild):
-    """JEDI has no metadata per image: the coordinates of its 1.9 million rows are this constant, and no request."""
-    redefiner, rows = rebuild(gp.JediRedefiner, "jedioceans", ["Copepoda/a.jpg", "detritus/b.jpg"])
+def test_jedi_rows_keep_the_recorded_utc_time_and_not_the_japan_clock_of_the_file_name(rebuild):
+    """``file_name_timestamps`` is false for JEDI: the name's time would replace the recorded one on the same day."""
+    session = _LiveSession(
+        {
+            live.JEDI_CSV_URL: live_fakes._zip("oceans_cpis_validated.csv", live_fakes._JEDI_CSV),
+            live.JEDI_CONDTEMP_URL: live_fakes._condtemp_zip(),
+        }
+    )
+    files = ["LClass_a/20141001_131452.622.0.png", "LClass_b/20141001_230000.000.0.png"]
 
-    assert redefiner.metadata == {"Latitude": "34.682718", "Longitude": "139.444779", "Depth_min": "20", "Depth_max": "20"}
-    for row in rows.values():
-        assert _numbers(row) == pytest.approx((34.682718, 139.444779, 20.0, 20.0, None, None))
-    assert redefiner.fetch_report.requests == 0
+    _, rows = rebuild(JEDISystemsOceansCPICSDatasetImporter, "jedioceans", files, session)
+
+    row = rows["20141001_131452.622.0.png"]
+    assert row["timestamp"] == "2014-10-01T04:14:52.622000+00:00"
+    assert _numbers(row) == pytest.approx((34.682718, 139.444779, 20.0, 20.0, 23.203, None))
+    assert row["ObjID"] is None
 
 
 # --------------------------------------------------------------------------- the end of a build
@@ -586,7 +336,7 @@ def test_a_build_that_asked_no_service_does_not_leave_the_report_of_the_build_it
 
 
 def test_a_build_saves_what_the_services_answered_once_the_dataset_is_written(tmp_path, monkeypatch):
-    """The wiring of `pz_planktonzilla`: from the redefiner of each rebuilt source to the file beside the output."""
+    """The wiring of `pz_planktonzilla`: from the importer of each rebuilt source to the file beside the output."""
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_geo_metadata_fetch")
     output_dir = tmp_path / "out" / "planktonzilla"
@@ -594,14 +344,18 @@ def test_a_build_saves_what_the_services_answered_once_the_dataset_is_written(tm
     cfg = hydra.compose(config_name="planktonzilla", overrides=overrides)
     GlobalHydra.instance().clear()
 
-    def rebuilt_source(entry, *, redefiner, **kwargs):
+    def rebuilt_source(entry, *, importer, **kwargs):
         if entry["name"] == "flowcamnet":
             for _ in range(3):
-                redefiner.fetch_report.record("not_found", ECOTAXA + "1")
+                importer.fetch_report.record("not_found", ECOTAXA + "1")
         return datasets.Dataset.from_dict({"dataset": [entry["name"]]})
 
     monkeypatch.setattr(gp.hydra, "compose", lambda *args, **kwargs: MagicMock())
-    monkeypatch.setattr(gp.hydra.utils, "instantiate", lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}))
+    monkeypatch.setattr(
+        gp.hydra.utils,
+        "instantiate",
+        lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}, fetch_report=gp.FetchReport()),
+    )
     monkeypatch.setattr(mk, "import_and_redefine_source", rebuilt_source)
     monkeypatch.setattr(mk, "assert_consolidated_schema", lambda ds, **kwargs: None)
     monkeypatch.setattr(mk, "log_lookup_coverage", lambda *args, **kwargs: None)
@@ -660,16 +414,20 @@ def run(tmp_path, monkeypatch):
     """
     compose = hydra.compose  # kept from the patch below, which is for the importer configs and would take the run's too
     monkeypatch.setattr(gp.hydra, "compose", lambda *args, **kwargs: MagicMock())
-    monkeypatch.setattr(gp.hydra.utils, "instantiate", lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}))
+    monkeypatch.setattr(
+        gp.hydra.utils,
+        "instantiate",
+        lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}, fetch_report=gp.FetchReport()),
+    )
     monkeypatch.setattr(mk, "assert_consolidated_schema", lambda ds, **kwargs: None)
     monkeypatch.setattr(mk, "log_lookup_coverage", lambda *args, **kwargs: None)
     monkeypatch.setattr(mk, "clean_corrupt_examples_optimized", lambda ds, **kwargs: ds)
     requests_of = {}
 
-    def rebuilt_source(entry, *, redefiner, **kwargs):
+    def rebuilt_source(entry, *, importer, **kwargs):
         for outcome, times in requests_of.get(entry["name"], {}).items():
             for _ in range(times):
-                redefiner.fetch_report.record(outcome, ECOTAXA + "1")
+                importer.fetch_report.record(outcome, ECOTAXA + "1")
         return _rows(entry["name"])
 
     monkeypatch.setattr(mk, "import_and_redefine_source", rebuilt_source)
@@ -935,9 +693,9 @@ def test_sources_that_a_base_names_by_number_are_written_as_text_and_found_again
 def two_sources(tmp_path, monkeypatch):
     """The images and the taxonomy of a flowcamnet and a lensless of two images each, for the commands to build for real.
 
-    Nothing of a command is played but EcoTaxa, which answers what ``two_sources.session`` is
-    set to: import, redefinition, splice and re-sync are the command's own. The dataset goes
-    to ``<data_dir>/planktonzilla-17M``, where every one of the commands saves it by default.
+    Nothing of a command is played but EcoTaxa, ``two_sources.session``, which knows one of the
+    two flowcamnet images until a test says otherwise: import, redefinition, splice and re-sync are the
+    command's own. The dataset goes to ``<data_dir>/planktonzilla-17M``, where every one of the commands saves it by default.
     """
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HF_DATASETS_OFFLINE", "1")
@@ -947,7 +705,7 @@ def two_sources(tmp_path, monkeypatch):
 
     class Built:
         names = ("flowcamnet", "lensless")
-        session = Session({}, otherwise=Response(404, ECOTAXA_NOT_FOUND))
+        session = ecotaxa_fakes.FakeEcoTaxa(objects={3097: [ecotaxa_fakes.obj(1)]}, migrated={"164727489": 1})
         output_dir = tmp_path / "data" / "planktonzilla-17M"
         settings = (f"taxonomy_csv_path={tmp_path / 'taxonomy.csv'}", f"data_dir={tmp_path / 'data'}", "num_proc=1")
 
@@ -963,7 +721,7 @@ def two_sources(tmp_path, monkeypatch):
             return _report_beside(self.output_dir)
 
     built = Built()
-    monkeypatch.setattr(gp.requests, "Session", lambda: built.session)
+    monkeypatch.setattr(metadata.requests, "Session", lambda: built.session)
     images = {
         "flowcamnet": ["Copepoda/164727489.png", "detritus/164727490.png"],
         "lensless": ["copepoda/a.png", "diatom/b.png"],
@@ -981,27 +739,31 @@ def two_sources(tmp_path, monkeypatch):
     GlobalHydra.instance().clear()  # left initialised by the last run: the import of a source composes its own configuration
 
 
-def test_the_counts_of_a_real_build_are_still_there_after_the_splice_and_the_re_sync_that_follow(two_sources):
-    """The whole command, nothing played but an EcoTaxa that knows no id: import, redefinition, splice and re-sync are its own.
+def _all_answered(requests):
+    return {"requests": requests, "ok": requests} | NO_REQUEST_FAILED
 
-    The two later runs carry flowcamnet's rows over and ask EcoTaxa nothing, so the two requests
+
+def test_the_counts_of_a_real_build_are_still_there_after_the_splice_and_the_re_sync_that_follow(two_sources):
+    """The whole command, nothing played but EcoTaxa: import, redefinition, splice and re-sync are its own.
+
+    The two later runs carry flowcamnet's rows over and ask EcoTaxa nothing, so the requests
     of the build are all that was ever asked for those rows, and the file is where a reader of
-    the dataset finds that both failed.
+    the dataset finds how they ended.
     """
     session, output_dir = two_sources.session, two_sources.output_dir
 
     def run(*overrides):
         return two_sources.run("clean=none", *overrides)
 
-    both_failed = {"sources": {"flowcamnet": {"requests": 2, "ok": 0, "not_found": 2, "other_status": 0, "transport_error": 0}}}
-    assert run("sources=[flowcamnet,lensless]") == both_failed
-    assert run("sources=[lensless]", "base=local") == both_failed
-    assert run("sources=[]", "base=local") == both_failed
+    first = run("sources=[flowcamnet,lensless]")
+    asked = list(session.urls)
+    assert asked and first == {"sources": {"flowcamnet": _all_answered(len(asked))}}
+    assert run("sources=[lensless]", "base=local") == first
+    assert run("sources=[]", "base=local") == first
     assert _sources_of(output_dir) == ["flowcamnet", "lensless"]
-    assert sorted(url for url, _ in session.asked) == [ECOTAXA + "164727489", ECOTAXA + "164727490"]
+    assert session.urls == asked
 
 
-BOTH_ANSWERED = {"requests": 2, "ok": 2} | NO_REQUEST_FAILED
 BOTH_NOT_FOUND = {"requests": 2, "ok": 0, "not_found": 2, "other_status": 0, "transport_error": 0}
 
 
@@ -1012,16 +774,24 @@ def test_the_build_command_of_before_reports_on_the_dataset_it_saves(two_sources
     beside rows that all have their position, and the next splice would carry that over.
     """
     monkeypatch.setattr(gp, "clean_corrupt_examples_optimized", lambda ds, **kwargs: ds)
-    assert two_sources.run("sources=[flowcamnet,lensless]", "clean=none") == {"sources": {"flowcamnet": BOTH_NOT_FOUND}}
+    two_sources.run("sources=[flowcamnet,lensless]", "clean=none")
+    _report_file(two_sources.output_dir).write_text(json.dumps({"sources": {"flowcamnet": BOTH_NOT_FOUND}}), encoding="utf-8")
+    # Without its table and its cached answers, the source asks EcoTaxa again.
+    data_dir = two_sources.output_dir.parent
+    shutil.rmtree(data_dir / "metadata")
+    shutil.rmtree(data_dir / "metadata_sources", ignore_errors=True)
+    known = {"164727489": 1, "164727490": 2}
+    two_sources.session = ecotaxa_fakes.FakeEcoTaxa(
+        objects={3097: [ecotaxa_fakes.obj(objid, latitude=43.5) for objid in known.values()]}, migrated=known
+    )
 
-    two_sources.session = Session({}, otherwise=Response(200, ECOTAXA_OBJECT))
     after_the_command_of_before = two_sources.run(command=gp, config_name="generate_planktonzilla")
 
-    assert after_the_command_of_before == {"sources": {"flowcamnet": BOTH_ANSWERED}}
+    answered = _all_answered(len(two_sources.session.urls))
+    assert after_the_command_of_before == {"sources": {"flowcamnet": answered}}
     rows = datasets.load_from_disk(str(two_sources.output_dir)).remove_columns("image").to_list()
-    the_position_ecotaxa_gave = pytest.approx(ECOTAXA_OBJECT["latitude"], abs=1e-5)  # the column is a 32-bit float
-    assert [row["Latitude"] for row in rows if row["dataset"] == "flowcamnet"] == [the_position_ecotaxa_gave] * 2
-    assert two_sources.run("sources=[lensless]", "base=local", "clean=none") == {"sources": {"flowcamnet": BOTH_ANSWERED}}
+    assert [row["Latitude"] for row in rows if row["dataset"] == "flowcamnet"] == [43.5] * 2
+    assert two_sources.run("sources=[lensless]", "base=local", "clean=none") == {"sources": {"flowcamnet": answered}}
 
 
 def test_the_re_sync_command_of_before_leaves_the_report_its_replacement_leaves(tmp_path, monkeypatch):

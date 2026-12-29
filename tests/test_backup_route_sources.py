@@ -42,6 +42,8 @@ from .backup_route_helpers import (
     zip_bytes,
 )
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 
 @pytest.fixture(autouse=True)
 def no_ambient_token(monkeypatch):

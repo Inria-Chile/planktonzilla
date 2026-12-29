@@ -212,7 +212,7 @@ def read_manifest(path: str | Path) -> list[dict]:
     Only :data:`_INT_COLUMNS` are typed: they are the ids used as dict keys and compared
     against the class map, so their type has to survive the round trip. Everything else
     comes back as TEXT — a coordinate the API returned as ``-6.8826`` reads back as
-    ``"-6.8826"`` — which is exactly what the consumers want: the redefiner hands
+    ``"-6.8826"`` — which is exactly what the consumers want: the metadata step hands
     coordinates, dates and depths to the shared metadata path as strings anyway.
 
     Raises:

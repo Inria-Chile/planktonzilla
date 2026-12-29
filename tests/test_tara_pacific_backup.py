@@ -66,6 +66,8 @@ from .backup_doubles import (
 from .backup_route_helpers import FAKE_TOKEN, Probes, compose_importer, registry, tree
 from .test_tara_pacific_importer import FIXTURE_CLASSES, _manifest_row
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes", "no_metadata_extraction")
+
 SOURCE = "tara_pacific_hsn"
 PROJECT = 11292
 

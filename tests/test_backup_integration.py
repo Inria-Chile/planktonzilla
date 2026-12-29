@@ -62,6 +62,8 @@ from .test_backup_sources import FakeApi
 from .test_tara_pacific_backup import FakeEcoTaxa, _build
 from .test_tara_pacific_importer import _manifest_row
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 # Routes of the pins that stand for no file an importer fetches: an archive that ships
 # with the package, the list of vignettes EcoTaxa's vault did not serve, a file somebody
 # placed by hand.

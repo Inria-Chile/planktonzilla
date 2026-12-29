@@ -276,23 +276,29 @@ rows over from a base names the rows the table was applied to. The line stays wi
 - **`original_path`.** The published values keep the split directory for Lensless and Zoolake and are a bare
   file name for GlobalUVP5Net; a build writes `/<class>/<file>` for every source. 7,438,809 rows (42.7%).
 - **`timestamp`.** Published: 3,561,936 WHOI rows and 4 PlanktoScope rows, as dates. A build also fills it from
-  EcoTaxa's `objdate` and from file names, with the time of day for WHOI.
-- **Geo-environmental metadata.** It is asked of two live services during the build; see below.
+  what each source records and from file names, with the time of day where there is one.
+- **Geo-environmental metadata.** Each importer extracts it from its source's own records, so a build has values
+  that the published dataset lacks or holds differently; see below.
 - **JEDI labels.** The published paths name 111 class folders for 95 labels: 16 folders differ from a label by
   letter case only (1,609 rows). The importer makes one class per folder, so on a case-sensitive file system a
   build would give 111 labels, 16 of them without a row in the table. This is inferred from the published paths
   and the code; the 23 GB archive was not downloaded.
 - **Zoolake and JEDI.** No completed import with the present importers is on record (KI-24).
 
-The build itself was not run for this guide: about 100 GB of archives and 9,981,638 requests to EcoTaxa. What
+The build itself was not run for this guide: about 100 GB of archives, and the metadata of each source. What
 was run is the plan, the pre-flight, and builds of small synthetic sources through the same code, in the tests.
 
-**Geo-environmental metadata.** Position and depth of FlowCAMNet, UVP6Net, ZooScanNet, GlobalUVP5Net and
-PlanktoScope are asked of EcoTaxa, one request per image, under the object id in the file name. WHOI-plankton
-asks the IFCB dashboard twice per bin: for position and depth, and for the instrument's temperature and
-humidity readings. Every JEDI row gets one constant (34.682718° N, 139.444779° E, 20 m). The eight other
-sources have none. A request that fails leaves its fields empty and the build goes on; that behaviour is frozen
-(KI-1, KI-2). What used to be silent is now counted:
+**Geo-environmental metadata.** Each importer extracts the records of its own source
+(`planktonzilla/dataset_import/metadata.py` and `metadata_sources/`): from its archive, from tables published
+beside it, from EcoTaxa (old object ids are mapped by `migrated_ids` and the projects are read in pages, not one
+request per image), from the WHOI IFCB dashboard (one export, then one `.hdr` per bin) and from the file names.
+A value that a source does not record is left empty, and one that is constant for a station, joined in time from
+a sensor or taken from a paper says so in `custom_metadata`. `syke_ifcb_2022`, `sykezooscan2024` and `lensless`
+record nothing per image. The depths of GlobalUVP5Net in the deposit read today are 1.2 m deeper than the
+published ones (KI-40).
+
+A request that still fails after its retries stops the build, as does an extraction that yields nothing. The
+table of each source is kept in `<data_dir>/metadata/`, and the requests are counted:
 
 - each source ends with a line such as
   `Metadata requests for «flowcamnet»: 3 requests: 1 ok, 2 not found, 0 other status, 0 transport error.`,
@@ -316,11 +322,10 @@ services answered for the rows carried over is not known, and their sources are 
 rebuilds or drops them. A file with nothing left to say is removed. A report that cannot be read or written
 costs a warning, not the run.
 
-This matters today. In December 2026 EcoTaxa answered 404 for 56 of 56 object ids sampled from the published
-dataset over four sources, while an id of the form it uses today (1134100639690) is served. If it answers the
-other ids alike, a rebuild sends about ten million requests and leaves without coordinates the 7,510,409 rows
-that have them in the published dataset (FlowCAMNet 301,247, UVP6Net 634,459, ZooScanNet 1,451,470,
-GlobalUVP5Net 5,123,233). WHOI still answers: on 40 bins the live values were the published ones for position,
+The published values of FlowCAMNet, UVP6Net, ZooScanNet and GlobalUVP5Net were asked of EcoTaxa one image at a
+time, under the object id in the file name. In December 2026 EcoTaxa answered 404 for 56 of 56 such ids sampled
+from the published dataset, because it has renumbered its objects since; the importers look them up through
+`migrated_ids` instead. WHOI still answers: on 40 bins the live values were the published ones for position,
 depth, temperature and humidity (40 of 40), and for the date on 35.
 
 **Counting the published dataset again.**
@@ -1212,8 +1217,8 @@ class names.
   table at the head of the repository, which labels 364 of the 1,482 classes otherwise
   ([above](#building-the-composite-from-its-sources)).
 - Section 2.1 presents the geo-environmental metadata as retrieved from EcoTaxa, the IFCB dashboard and JEDI.
-  EcoTaxa answered 404 for all 56 published object ids sampled in December 2026: that part of the dataset may
-  no longer be obtainable from the service, and the published values stand.
+  EcoTaxa answered 404 for all 56 published object ids sampled in December 2026: it has renumbered its objects,
+  and a rebuild reaches them through its `migrated_ids` map.
 - The lineages were retrieved from WoRMS "using the original annotations": WoRMS matches 819 of the 1,293
   annotations that have a lineage as they are written (793 as one record, 26 as homonyms); 474, among them all
   those of JEDI-Oceans and all but one of PlanktonSet 1.0, are not names it knows.
@@ -1333,6 +1338,6 @@ The commands of this guide were written and checked on a machine with four cores
   needs a GPU. Tables 3 and 7 have therefore not been recomputed at all: no stored array covers the hold-out.
 - `pz_paper materialize` and `pz_paper export-clip` over the whole dataset: five of the 75 shards that hold
   images of the splits were copied, 304,001 of the 3,748,889 images.
-- The build of the composite from its sources: about 100 GB of archives and ten million requests to EcoTaxa.
+- The build of the composite from its sources: about 100 GB of archives and the metadata of each source.
 - SLURM itself, a multi-process training step on GPUs or of a CLIP run, the loading of the four starting
   weights, an upload to the Hub.

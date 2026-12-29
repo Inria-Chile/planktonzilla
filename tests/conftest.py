@@ -15,6 +15,8 @@ from huggingface_hub import constants as hub_constants
 from hydra.core.global_hydra import GlobalHydra
 
 from planktonzilla.dataset_import import source_backup
+from planktonzilla.dataset_import.dataset_importer import DatasetImporter
+from planktonzilla.dataset_import.metadata import MetadataExtractor
 from planktonzilla.planktonzilla_dataset import backup_sources
 
 try:
@@ -464,3 +466,21 @@ def pytest_runtest_makereport(item, call):
     if unnamed:
         report.sections.insert(0, ("Refused by no_real_http", "\n".join(refusal(address) for address in unnamed)))
     return report
+
+
+@pytest.fixture
+def no_metadata_probes(monkeypatch):
+    """Leave ``metadata_urls`` out of the pre-flight, for the tests of the routes of the raw files.
+
+    What the pre-flight asks for metadata is tested in ``test_metadata_preflight.py``.
+    """
+    monkeypatch.setattr(DatasetImporter, "_probe_metadata_urls", lambda self, probed, **kwargs: [])
+
+
+@pytest.fixture
+def no_metadata_extraction(monkeypatch):
+    """Switch off the metadata step of ``import_dataset``, for the tests of the raw files and the imagefolder.
+
+    The extractors are tested in ``test_metadata_*.py``.
+    """
+    monkeypatch.setattr(MetadataExtractor, "ensure_metadata", lambda self, *, refresh=False: None)

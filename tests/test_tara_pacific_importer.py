@@ -42,6 +42,8 @@ from planktonzilla.dataset_import.tara_pacific_importer import (
     TaraPacificMantaDatasetImporter,
 )
 
+pytestmark = pytest.mark.usefixtures("no_metadata_extraction")
+
 # A tiny stand-in class map: two taxa under each of the two sources the tests exercise, so
 # no test depends on the 600-row committed file staying exactly as it is.
 FIXTURE_CLASSES = "\n".join(

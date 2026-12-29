@@ -4,7 +4,7 @@
 md5-verified fetch + pure CSV parsers for the three shipped FREPJ-Z sidecar tables.
 
 The per-image ``(magnification, ID) -> (site_token, date)`` mapping the geodata
-redefiner needs lives in ``Table_S3.csv`` (40x, ~62k rows) and ``Table_S4.csv``
+join needs lives in ``Table_S3.csv`` (40x, ~62k rows) and ``Table_S4.csv``
 (100x, ~26k rows), and the romanized-site -> lat/lon reference lives in
 ``Table_S1.csv`` — three separate figshare files that are NOT inside the image
 zip. Rather than committing an ~2 MB derived index into VCS (the repo's Core
@@ -96,7 +96,7 @@ DEFAULT_TABLES_DIR = PACKAGE_DIR.parents[1] / "data" / TABLES_DIRNAME
 TABLE_NAMES = tuple(entry["name"] for entry in FREPJ_TABLE_MANIFEST)  # ("Table_S1.csv", "Table_S3.csv", "Table_S4.csv")
 DEFAULT_CROSSWALK_PATH = PACKAGE_DIR / "frepj_site_crosswalk.csv"
 # The key under which FREPJDatasetImporter.ensure_sidecars hands the crosswalk to the
-# redefiner, whatever the file is actually called (a test passes a fixture).
+# metadata step, whatever the file is actually called (a test passes a fixture).
 CROSSWALK_SIDECAR_KEY = DEFAULT_CROSSWALK_PATH.name
 DEFAULT_OVERRIDES_PATH = PACKAGE_DIR / "frepj_site_overrides.csv"
 

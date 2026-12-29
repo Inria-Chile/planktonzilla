@@ -38,8 +38,8 @@ taxonomy_csv_path: null
 num_proc: null
 
 # Source datasets to import + redefine, in build order (concatenation follows it).
-# `redefiner` is a key into the REDEFINERS map in generate_planktonzilla.py
-# (none -> NoMetadataRedefiner, whoi -> WHOIRedefiner, ecotaxa -> EcoTaxaRedefiner).
+# Each source's metadata is extracted by its importer (planktonzilla/dataset_import/
+# metadata.py) and kept under <data_dir>/metadata/, so a later run asks nothing again.
 # Three sources were long described as "requires a manual .zip download" because of
 # anti-bot protection. Checked against the live services on 2026-08-01: NONE of them
 # does, and all three are now active entries at the end of the table.
@@ -52,11 +52,10 @@ num_proc: null
 # build reproduces it, rather than 12 of its 15 parts — plus two appended after them that
 # enter the published artifact later: `frepj` (v1.2) and `daplankton`.
 #
-# Each entry carries THREE distinct identifiers — do not interchange them:
+# Each entry carries TWO distinct identifiers — do not interchange them:
 #   name        the source's identity. It is the `dataset` column value AND the
 #               taxonomy CSV `Dataset` value, so it must match the CSV exactly.
 #   import_name the configs/dataset_import/<stem>.yaml filename.
-#   redefiner   a key into the REDEFINERS map above.
 # For 5 of the 17 active entries name != import_name (whoi/whoi-plankton,
 # zooscan/zooscannet, planktonset1.0/planktonset1, global_uvp5/global_uvp5net,
 # jedioceans/jedi_oceans_cpics).
@@ -64,61 +63,54 @@ num_proc: null
 # If one of the downloads breaks upstream, fall back to a hand-fetched archive without
 # removing the source from this table — `pz_planktonzilla dry_run=true` reports the exact
 # path and URL for anything still missing:
-#   - {name: zoolake, import_name: zoolake, cleanup: false, redefiner: none,
+#   - {name: zoolake, import_name: zoolake, cleanup: false,
 #      extra_overrides: ["dataset_import.manual_download_local_file_names=${data_dir}/manual_downloads/zoolake_data.zip"]}
 datasets:
-  - { name: isiisnet, import_name: isiisnet, cleanup: true, redefiner: none }
-  - { name: whoi, import_name: whoi-plankton, cleanup: true, redefiner: whoi }
+  - { name: isiisnet, import_name: isiisnet, cleanup: true }
+  - { name: whoi, import_name: whoi-plankton, cleanup: true }
   - {
       name: flowcamnet,
       import_name: flowcamnet,
       cleanup: true,
-      redefiner: ecotaxa,
     }
-  - { name: lensless, import_name: lensless, cleanup: true, redefiner: none }
+  - { name: lensless, import_name: lensless, cleanup: true }
   - {
       name: medplanktonset,
       import_name: medplanktonset,
       cleanup: true,
-      redefiner: none,
     }
-  - { name: uvp6net, import_name: uvp6net, cleanup: true, redefiner: ecotaxa }
-  - { name: zoocamnet, import_name: zoocamnet, cleanup: true, redefiner: none }
+  - { name: uvp6net, import_name: uvp6net, cleanup: true }
+  - { name: zoocamnet, import_name: zoocamnet, cleanup: true }
   - {
       name: zooscan,
       import_name: zooscannet,
       cleanup: true,
-      redefiner: ecotaxa,
     }
   - {
       name: planktonset1.0,
       import_name: planktonset1,
       cleanup: false,
-      redefiner: none,
     }
   - {
       name: syke_ifcb_2022,
       import_name: syke_ifcb_2022,
       cleanup: false,
-      redefiner: none,
     }
   - {
       name: planktoscope,
       import_name: planktoscope,
       cleanup: false,
-      redefiner: ecotaxa,
     }
   - {
       name: global_uvp5,
       import_name: global_uvp5net,
       cleanup: false,
-      redefiner: ecotaxa,
     }
   # Appended, not inserted: registry order is the concatenation order of the output, so
   # adding these at the end leaves every existing source at the index it already had.
   # Both download automatically (checked 2026-08-01); cleanup:false keeps the large raw
   # archives (zoolake is 492 MB) for reuse across runs.
-  - { name: zoolake, import_name: zoolake, cleanup: false, redefiner: none }
+  - { name: zoolake, import_name: zoolake, cleanup: false }
   # NOTE: jedioceans is CC-BY-SA-4.0. It is the only ShareAlike source here, and it does
   # not combine with the five CC-BY-NC-4.0 sources above into a single redistributable
   # licence — see the Licensing section of the README. Per-image `license` /
@@ -127,7 +119,6 @@ datasets:
       name: jedioceans,
       import_name: jedi_oceans_cpics,
       cleanup: false,
-      redefiner: jedi,
     }
   # Resolves its archive through the Fairdata Download API (`fairdata_pid`) rather than a
   # direct URL — verified end to end on 2026-08-01: 20 class folders / 22,753 images,
@@ -139,11 +130,10 @@ datasets:
       name: sykezooscan2024,
       import_name: sykezooscan2024,
       cleanup: false,
-      redefiner: none,
     }
   # Sixteenth (milestone v1.2): appended so the fifteen sources of the published
   # planktonzilla-17M keep the concatenation index they already had. cc-by-4.0, so the
-  # licence mix is unchanged. Besides its 963 MB figshare archive, its redefiner joins
+  # licence mix is unchanged. Besides its 963 MB figshare archive, its rows are joined with
   # three md5-pinned sidecar tables (Table_S1/S3/S4, 8.6 MB, figshare article 26891563)
   # and the committed site crosswalk. The importer fetches the tables into
   # <data_dir>/frepj_tables on any run that lacks them, before the first import — no
@@ -151,7 +141,7 @@ datasets:
   # them under download:frepj. A verified table is never re-fetched, refresh=redownload
   # included: delete the file to force one. cleanup:false keeps the raw archive for
   # reuse, like the three entries above.
-  - { name: frepj, import_name: frepj, cleanup: false, redefiner: frepj }
+  - { name: frepj, import_name: frepj, cleanup: false }
   # Seventeenth: appended after frepj so every source above keeps the
   # concatenation index it already had. cc-by-4.0, so the licence mix is unchanged.
   #
@@ -165,7 +155,7 @@ datasets:
   # real archive) and the importer unwraps both, so budget ~9 GB free under data_dir for a
   # from-scratch import. cleanup:false keeps the raw copies for reuse, like the four entries
   # above; set it true if that disk is wanted back.
-  - { name: daplankton, import_name: daplankton, cleanup: false, redefiner: none }
+  - { name: daplankton, import_name: daplankton, cleanup: false }
   # Entries 18-21 (milestone v1.2): the four Tara Pacific deposits of Mériguet et al. 2025
   # (essd-17-2761-2025), appended last so every source above keeps its concatenation index.
   # All four are cc-by-4.0, so the licence mix is unchanged.
@@ -183,9 +173,9 @@ datasets:
   # EcoTaxa project endpoints. The manifests land in <data_dir>/tara_pacific_manifests
   # and are reused until deleted. refresh=redownload pages them again under
   # raw_files_from=origin; on the default route it keeps a manifest that is the file the
-  # backup pins and replaces any other with that file. `redefiner: tara_pacific` reads
-  # those same manifests offline, so the redefine step makes ZERO requests — unlike
-  # `redefiner: ecotaxa`, which would issue one per image, i.e. 2.35 million for these four.
+  # backup pins and replaces any other with that file. The metadata step reads
+  # those same manifests, plus one EcoTaxa request per net sample (a few hundred) and the
+  # environmental table of Zenodo 6299409; it asks nothing per image.
   #
   # They are large: ~2.35 M objects in total, decknet alone ~1.58 M. cleanup:false, like
   # the entries above, so a re-run reuses what is already on disk.
@@ -193,19 +183,16 @@ datasets:
       name: tara_pacific_bongo,
       import_name: tara_pacific_bongo,
       cleanup: false,
-      redefiner: tara_pacific,
     }
   - {
       name: tara_pacific_decknet,
       import_name: tara_pacific_decknet,
       cleanup: false,
-      redefiner: tara_pacific,
     }
   - {
       name: tara_pacific_hsn,
       import_name: tara_pacific_hsn,
       cleanup: false,
-      redefiner: tara_pacific,
     }
   # The only source whose label space includes anthropogenic microplastics, from the
   # separate EcoTaxa plastics project 1345 alongside the plankton project 1344.
@@ -213,5 +200,4 @@ datasets:
       name: tara_pacific_manta,
       import_name: tara_pacific_manta,
       cleanup: false,
-      redefiner: tara_pacific,
     }

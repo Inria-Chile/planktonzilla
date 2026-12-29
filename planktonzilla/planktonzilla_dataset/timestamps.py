@@ -10,21 +10,12 @@ conventions are recognised (see :data:`PATTERNS`) — five verified against real
 one reserved for modern IFCB exports — and together they cover five of the seventeen
 registry sources at a precision the pipeline previously discarded.
 
-Why this exists at all: before it, ``timestamp`` was populated only by
-``EcoTaxaRedefiner`` and ``WHOIRedefiner``, each through a live HTTP call made while
-the dataset is being built, and each truncating the result to ``YYYY-MM-DD``. That has
-three costs this module removes:
-
-  - the nine sources wired to ``redefiner: none`` got a null ``timestamp`` even when
-    the capture time was sitting in every one of their file names (zoolake: 17942 of
-    17942 rows);
-  - WHOI paid an API round-trip per bin to learn a date its own file names already
-    state to the second (``IFCB1_2008_073_152345``);
-  - a failed fetch is indistinguishable from "this sample has no recorded time",
-    because both end as null.
+Why it exists: many sources record the capture time nowhere but in the file name, and a
+name can state it to the second where a sidecar table states only the day.
 
 Reading the file name is offline, deterministic and costs no request, so a source that
-matches a known convention keeps its capture time even when the upstream API is down.
+matches a known convention keeps its capture time whatever its sidecar records. An importer whose
+file-name dates are wrong or not UTC sets ``file_name_timestamps = False``.
 
 INVARIANT: this module never *replaces* a recorded timestamp with a different date.
 :func:`merge_timestamp` upgrades a value only when the path agrees with it to the day;
@@ -157,7 +148,7 @@ PATTERNS = (
         name="cpics-compact-ms",
         # <YYYYMMDD>_<HHMMSS>.<mmm>.<n>. Verified on jedioceans
         # (20151103_102539.630.0.png), whose CPICS frames carry the only capture time
-        # that source has — JediRedefiner assigns one fixed lat/lon/depth and no date.
+        # that source has in its names; they are Japan time, so the JEDI importer does not use them.
         regex=re.compile(r"(?:^|/)(\d{8})_(\d{6})\.(\d{3})\.\d"),
         build=_from_underscored,
         sources="jedioceans",

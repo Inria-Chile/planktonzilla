@@ -52,7 +52,8 @@ KI-16..25 are **code behavior**, KI-8..13 are **data** defects in the taxonomy t
 KI-34..37 are **data** questions that the curation of the table on 2026-12-12 left for the
 taxonomists, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
 source's own sidecar tables; KI-27 through KI-30, KI-32, KI-33, KI-38 and KI-39 are decision logs
-like KI-24.
+like KI-24, and KI-40 is a **data** difference between a from-scratch build and the published
+dataset.
 Numbers are never reused or renumbered — commits, code comments and tests cite them.
 
 **This file lists only what is still open.** Nine resolved entries — KI-11, KI-17..KI-23 and
@@ -96,6 +97,7 @@ otherwise.
 | KI-37 | open, for the taxonomists | data-side | open questions in the reviewed rows: two-parent taxa, association labels, look-alikes, … |
 | KI-38 | decision log | none (same rows) | Fairdata moved its Download API and asks for a solved proof-of-work challenge; the resolver solves it, and no longer takes a partial package |
 | KI-39 | decision log | none (same rows) | a build takes every source's raw files from the Hub backup of the sources, pinned by checksum to one commit; the publishers are the fallback |
+| KI-40 | open, documented | none (17M) / MEDIUM on a rebuild of `global_uvp5` | the deposit's UVP5 depths are 1.2 m deeper than the published ones |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -122,9 +124,8 @@ questions that KI-31 and KI-34 to KI-37 put to them.
 
 ## KI-1 — Narrow the broad `except Exception` clauses to specific types
 
-**Where:** `extract_cox.py` (esearch/efetch), `generate_planktonzilla.py` (`retrieve_whoi_metadata`,
-`retrieve_ecotaxa_metadata`, `_flatten_metadata` JSON parse, `WHOIRedefiner` future handling,
-`clean_corrupt_examples_optimized`), `extract_taxon_ids.py` (`search_wikidata_taxon`,
+**Where:** `extract_cox.py` (esearch/efetch), `generate_planktonzilla.py`
+(`clean_corrupt_examples_optimized`), `extract_taxon_ids.py` (`search_wikidata_taxon`,
 `_extract_property`, `fetch_external_ids`).
 
 **Today:** broad `except Exception` swallows transient network/JSON/IO failures and falls back
@@ -138,34 +139,29 @@ PIL/decode errors).
 runs that previously completed with NaN/empty rows — or, conversely, changes which rows the
 corrupt-image filter drops — altering metadata columns and **row counts**. → `HARDEN-01`.
 
-**Since:** the requests of `retrieve_whoi_metadata` and `retrieve_ecotaxa_metadata` are counted
-by outcome (answered, not found, another status, transport error) and reported: one line per
-source, a warning when a service answers none of a source's first 100 requests, and
-`<output_dir>.metadata_fetch_report.json` beside the dataset. What is caught, and the value
-written for any answer, are unchanged. The file reports on the dataset beside it and not on one
-run: a source carried over from a `base` keeps what the report beside that base says of it, a
-source carried over from a base that brings no report (`base=hub`, or no readable file beside
-the base) is listed under `carried_over_without_counts`, because what its rows were answered is
-not known, and a dropped source leaves the file.
+**Since:** the metadata requests are made by each source's importer
+(`planktonzilla/dataset_import/metadata.py`), not by the dataset build: a request that fails
+raises `MetadataError` and stops the build, and the counts by outcome are saved in
+`<output_dir>.metadata_fetch_report.json` beside the dataset. A source carried over from a
+`base` keeps what the report beside that base says of it, one carried over from a base without
+a report is listed under `carried_over_without_counts`, and a dropped source leaves the file.
+A from-scratch build therefore has metadata values the published dataset lacks or holds
+differently (among them JEDI timestamps, now UTC and no longer the Japan time of the file names).
 
 ## KI-2 — Add retry/backoff + socket timeouts to the external fetchers
 
 **Where:** `extract_cox.py` NCBI Entrez `esearch`/`efetch` (currently no retry, no timeout — a
-failed batch is silently dropped or truncated); `generate_planktonzilla.py` WHOI/EcoTaxa GETs.
+failed batch is silently dropped or truncated).
 
 **Today:** a transient failure means those sequences/records are simply missing from the output.
 
 **Proposed:** bounded retry with exponential backoff on 429/5xx, plus explicit socket timeouts.
 
 **Frozen-output risk: HIGH.** Retrying can **recover records the original run dropped**, changing
-the produced FASTA / `summary.csv` / metadata columns and row counts versus the frozen
-reference. → `HARDEN-01`.
+the produced FASTA / `summary.csv` and row counts versus the frozen reference. → `HARDEN-01`.
 
-**Since:** the WHOI and EcoTaxa requests of a build are counted and reported (see KI-1), so a
-build that lost records to a failing service says so; it still does not retry. A later run that
-carries those rows over from a `base` on disk keeps their counts, read from the report beside that
-base, and so goes on saying it; the sources of rows carried over from a base that brings no
-report (`base=hub` among them) are listed in the report as having no counts.
+**Resolved for the build.** Its metadata requests are retried with backoff and time out
+(`MetadataContext.request` in `planktonzilla/dataset_import/metadata.py`); see KI-1.
 
 ## KI-3 — Bound the Wikidata 429 recursion and tighten taxon disambiguation
 
@@ -391,7 +387,7 @@ verified for reachability and archive shape, not by a completed import.
 **Where:** the upstream sidecar tables `Table_S3.csv` (40x) / `Table_S4.csv` (100x), column
 `Sampling date` — md5-pinned, fetched by `FREPJDatasetImporter.ensure_sidecars` into the
 gitignored `<data_dir>/frepj_tables/` (the crosswalk CLI's `DEFAULT_TABLES_DIR` on a default
-run) — consumed by `FrepjRedefiner` through `frepj_tables.parse_sampling_date`.
+run) — consumed by `FREPJMetadata` through `frepj_tables.parse_sampling_date`.
 
 **Found 2026-08-25** while assessing the v1.2 lifecycle. The `project-oceania/planktonzilla-frepj`
 published on 2026-07-11 carried the column verbatim as `date` and left the consolidated
@@ -447,13 +443,11 @@ FREPJ is the first source whose *redefine* step needs inputs outside its archive
 run: three md5-pinned geodata tables (Table_S1/S3/S4, 8.6 MB, figshare article 26891563) and
 the committed site crosswalk. Rather than special-case the source name in the pipeline, the
 importer base class gained a three-method **sidecar protocol** (declare / check / obtain) and
-the redefiner base class a receiving hook; `make_planktonzilla.py` calls them for every source
-and knows no source by name. Consequences, stated plainly:
+`make_planktonzilla.py` calls them for every source and knows no source by name. Consequences, stated plainly:
 
 - A from-scratch `pz_planktonzilla` needs no manual step: the FREPJ importer fetches the
   tables into `<data_dir>/frepj_tables` — with its own download config and the project
-  User-Agent — **before the first import**, and hands them to `FrepjRedefiner` (which never
-  downloads and now reads them lazily, so constructing every redefiner up front is free).
+  User-Agent — **before the first import**; `FREPJMetadata` then joins them offline.
 - A reuse run whose imagefolder exists but whose tables are missing is decided in seconds,
   up front, not hours in at the sixteenth source; `check_downloads=needed` probes the tables
   and counts such a source as one the run fetches. `dry_run=true` reports `sidecars:frepj`.
@@ -466,8 +460,7 @@ and knows no source by name. Consequences, stated plainly:
 emits a sixteenth source. (It was appended last when this was recorded; `daplankton` was appended
 after it — see KI-28 — which left its index unchanged.) The fifteen existing sources' rows are byte-identical
 (`sidecar_targets() == []`, `ensure_sidecars() == {}` — pinned by
-`tests/test_dataset_import_configs.py::test_sources_without_sidecars_are_unchanged`; `attach_sidecars({})`
-is a no-op — pinned by `tests/test_frepj_redefiner.py::test_attach_sidecars_is_a_no_op_on_the_other_redefiners`).
+`tests/test_dataset_import_configs.py::test_sources_without_sidecars_are_unchanged`).
 
 **Known imprecision (accepted).** On a `check_downloads=needed` run with the imagefolder built and
 only the tables missing, `download:frepj` probes all five targets, archive included, so a dead
@@ -561,7 +554,7 @@ import will therefore emit one WARNING per run.
 
 **Where:** `configs/generate_planktonzilla.yaml` `datasets`; `configs/dataset_import/tara_pacific_*.yaml`;
 `planktonzilla/dataset_import/{tara_pacific_layout,ecotaxa_client,tara_pacific_importer}.py`;
-`generate_planktonzilla.TaraPacificRedefiner`; the 600 `tara_pacific_*` rows of the taxonomy CSV.
+`metadata_sources.live.TaraPacificMetadata`; the 600 `tara_pacific_*` rows of the taxonomy CSV.
 
 **Change (2026-08-26, answering issue #10).** The four SEANOE deposits of Mériguet et al. 2025
 (`essd-17-2761-2025`) are **appended, not inserted**, after `frepj` — registry order is the
@@ -580,9 +573,8 @@ Consequences, stated plainly:
 - `download_uris` is empty for all four and `_download_and_extract` is a no-op that says so. There
   is no `.zip` to hand-download if EcoTaxa is unreachable; `dry_run=true` reports `sidecars:` and
   `check_downloads` probes the seven project endpoints.
-- `redefiner: tara_pacific` reads the same manifests **offline**. Using `redefiner: ecotaxa` here
-  would have issued one `GET /api/object/{objid}` per image — 2.35 million requests to a public
-  service — to re-learn what the manifest already states.
+- The metadata step reads the same manifests, with one EcoTaxa request per net sample and one
+  environmental table; it asks nothing per image (2.35 million objects).
 - Class folders are named from the committed `tara_pacific_classes.tsv` map keyed by the EcoTaxa
   taxon id, **not** by the live display name: EcoTaxa renames taxa in place (the 2024 exports and
   the live API already disagree on 12+ labels per source for the same taxa), and a renamed folder
@@ -1797,11 +1789,10 @@ Consequences, stated plainly:
   (`c:archive.zip`) are refused when they are read: the client would refuse every download of that
   file before asking the Hub anything. A colon elsewhere in a name is accepted.
 - **Three things do not come from the backup.** `lensless` is the copy bundled in this repository.
-  A hand-downloaded archive shadows the backup as it shadows the URLs. And the `ecotaxa` and `whoi`
-  redefiners still request per-image and per-bin metadata from EcoTaxa and from WHOI's IFCB
-  dashboard after the import: `raw_files_from` governs raw files, so a `backup_only` build of
-  `flowcamnet`, `uvp6net`, `zooscan`, `planktoscope`, `global_uvp5` or `whoi` still talks to those
-  services, and a request that fails leaves metadata fields empty.
+  A hand-downloaded archive shadows the backup as it shadows the URLs. And the importers still
+  request metadata (EcoTaxa, WHOI's IFCB dashboard, published tables) after the import:
+  `raw_files_from` governs raw files, so a `backup_only` build still talks to those services, and
+  a request that fails stops it.
 - **What the Tara Pacific sources gain (KI-29).** Their manifests are pinned files, and their
   vignettes are read out of the backup's tar shards (10 shards, 14.2 GB) in one pass each, instead
   of one EcoTaxa vault request per vignette, 2.35 million of them. A shard is worth waiting for, so
@@ -1819,7 +1810,7 @@ Consequences, stated plainly:
   unset. A token the HTTP layer will not send is a fault of the credential, and the Hub was asked
   nothing: it is filed as a refusal, remembered for 15 minutes like one, and not waited on either.
 - **An imagefolder built from an EcoTaxa-paged manifest keeps that manifest.** The vignettes were
-  placed by it, completeness is counted against it and the redefiner reads its rows, so replacing it
+  placed by it, completeness is counted against it and the metadata step reads its rows, so replacing it
   under a built imagefolder would strand objects. It is kept with one warning per manifest in each
   run, and the backup is not asked. The source moves to the pinned manifest and the shards when its
   imagefolder is deleted, which `refresh=redownload` does. `pz_backup_sources refresh=redownload`
@@ -1954,6 +1945,22 @@ was checked only against a Hub on 127.0.0.1, with made-up tokens:*
 
 ---
 
+## KI-40 — `global_uvp5` depths are 1.2 m deeper in the deposit than in the published dataset
+
+**Where:** `metadata_sources/files.py`, `GlobalUVP5Metadata`: `Depth_min` / `Depth_max` are the
+`depth` column of `objects.tsv.gz` (SEANOE 107583).
+
+**Today:** the published `planktonzilla-17M` took its depths from EcoTaxa. Over 20,000 of its
+UVP5 rows matched by `ObjID` (2026-12-29), the 13,428 that have a depth are all exactly 1.2 m
+shallower than the deposit's. The deposit is consistent with its own 5 m depth bins, and nothing
+read here says why the two differ.
+
+A build copies what the deposit records and applies no correction. A dataset that mixes
+published and rebuilt UVP5 rows has a 1.2 m step between them: keep one convention for the
+whole source (a `global_uvp5` rebuild replaces all of its rows, so splicing does not mix them).
+
+---
+
 ## Source-license transcription (KI-14 – KI-15)
 
 The `license` / `license_url` columns are transcribed verbatim from the `license:` field of
@@ -1972,7 +1979,7 @@ corpus** — the second-largest source.
 
 **Today:** MIT is a software license, and the `source_url` it was taken from is a GitHub
 repository. The repository's terms need not be the terms of the IFCB imagery hosted at
-`ifcb-data.whoi.edu` and fetched by `retrieve_whoi_metadata`. `license_url` therefore points
+`ifcb-data.whoi.edu` and listed by `WHOIMetadata`. `license_url` therefore points
 at the repository rather than at a license deed.
 
 **Risk: downstream-legal.** A fifth of the corpus is currently advertised as MIT — the most

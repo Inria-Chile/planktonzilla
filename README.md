@@ -461,21 +461,23 @@ from.
   `raw_files_from`.
 - **A hand-downloaded archive** (`manual_download_local_file_names`, as the registry's
   `extra_overrides` set it) is used as it is. It shadows the backup, the mirrors and the URLs.
-- **The per-image metadata that two redefiners request from live services.** `raw_files_from`
-  governs the raw files an import reads, not the metadata step that follows it. The `ecotaxa`
-  redefiner (sources `flowcamnet`, `uvp6net`, `zooscan`, `planktoscope`, `global_uvp5`) sends one
-  request per image to `https://ecotaxa.obs-vlfr.fr/api/object/<id>`. The `whoi` redefiner (source
-  `whoi`) sends two requests per IFCB bin to `https://ifcb-data.whoi.edu`. A request that fails
-  leaves those metadata fields empty and the build goes on. `backup_only` does not stop these
-  requests. The other redefiners (`none`, `jedi`, `frepj`, `tara_pacific`) read local
-  files only.
+- **The metadata the importers ask for.** `raw_files_from` governs the raw files, not the
+  metadata. Each importer extracts its own source's metadata (`planktonzilla/dataset_import/`,
+  `metadata.py` and `metadata_sources/`): EcoTaxa exports, WHOI's IFCB dashboard, and tables
+  published on Zenodo, figshare and other hosts, listed in each importer's `metadata_urls`. The
+  result is kept in `<data_dir>/metadata/` with the answers cached in
+  `<data_dir>/metadata_sources/`, so a later run asks nothing again; an interrupted extraction
+  resumes. The table is extracted again when the imagefolder is rebuilt, and
+  `refresh=redownload` also forgets the cached answers. The pre-flight probes the metadata URLs
+  of a source whose table is still to be extracted, imagefolder or not.
+  A request that fails stops the build: no source is written without metadata it records.
+  `backup_only` does not stop these requests. `dataset_import.metadata_workers` bounds how many are
+  in flight. A source whose imagefolder is reused but whose extraction reads its raw files
+  downloads them again.
 
   The requests are counted by outcome (answered, not found, another status, transport error).
-  Each source ends its metadata step with one line of those counts, a warning when a request
-  was not answered. A service that answers none of the first 100 requests of a source is named
-  at once, so that the build can be stopped then and not days later. The build ends with the
-  same lines and saves the counts beside the dataset, in
-  `<output_dir>.metadata_fetch_report.json`. The counts stop nothing and change no value.
+  The build ends with one line of those counts per source and saves them beside the dataset, in
+  `<output_dir>.metadata_fetch_report.json`.
 
   That file reports on the dataset beside it, not on the last run. A source that a run rebuilds
   has the counts of that run, and no entry when it asked no service. A source carried over from
@@ -1218,7 +1220,7 @@ retry a publisher's archive downloaded through `datasets`. An import sets it wit
 **If your `data_dir` already holds a Tara Pacific imagefolder that was built from EcoTaxa** (by a
 run that predates the backup, or one that had no access to it), its manifest was paged from EcoTaxa
 by that run. When that manifest is not the file the backup pins, it stays in use all the same: the
-vignettes on disk were placed by it, the imagefolder is counted against it, and the redefiner reads
+vignettes on disk were placed by it, the imagefolder is counted against it, and the metadata step reads
 its rows. The source is reused as it is, the backup is not asked for a manifest, and every build of
 it logs one warning per manifest (a second look at the same manifest in that run, which
 `pz_planktonzilla` makes, is one line at `INFO`):
@@ -1280,8 +1282,8 @@ Practical consequences:
 - The manifests in `<data_dir>/tara_pacific_manifests/` are **reused**: a manifest that is the pinned
   file is never fetched again, `refresh=redownload` included. Under `raw_files_from=origin` a
   manifest on disk is reused until deleted (or until `refresh=redownload`, which pages it again).
-  They are also what the `tara_pacific` redefiner reads, so the
-  redefine step makes **zero** requests — unlike `redefiner: ecotaxa`, which issues one per image.
+  The metadata step reads them too, with one EcoTaxa request per net sample and the Tara Pacific
+  environmental table; it asks nothing per image.
 - The vignette fetch is **resumable**: an image already on disk is skipped, so an interrupted run is
   finished by re-running it, not restarted. An import refuses to finish while more than
   `dataset_import.ecotaxa_max_missing_images` (default 0) vignettes are still missing.

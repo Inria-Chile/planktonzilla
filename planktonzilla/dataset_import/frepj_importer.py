@@ -21,8 +21,7 @@ It also implements the base class's SIDECAR protocol (``sidecar_targets`` /
 geodata tables (Table_S1/S3/S4, figshare article 26891563) and the committed site
 crosswalk on EVERY run, imagefolder reused or not. The importer — which owns the
 download config, the project User-Agent and ``data_dir`` — fetches the tables into
-``<data_dir>/frepj_tables`` and hands them to ``FrepjRedefiner`` through
-``attach_sidecars``; the redefiner itself never downloads.
+``<data_dir>/frepj_tables`` and ``FREPJMetadata`` joins them offline.
 
 The tables are raw files of the source like its archive, and take the same route: with a
 backup in use (``raw_files_from``) a missing table comes from its pinned copy in the
@@ -41,6 +40,7 @@ from PIL import Image, UnidentifiedImageError
 
 from planktonzilla.dataset_import import frepj_layout
 from planktonzilla.dataset_import.dataset_importer import DatasetImporter
+from planktonzilla.dataset_import.metadata_sources.live import FREPJMetadata
 from planktonzilla.planktonzilla_dataset import frepj_tables
 from planktonzilla.utils.logger import get_pylogger
 
@@ -54,7 +54,7 @@ logger = get_pylogger(__name__)
 IMPORT_JPEG_QUALITY = 95
 
 
-class FREPJDatasetImporter(DatasetImporter):
+class FREPJDatasetImporter(FREPJMetadata, DatasetImporter):
     """Importer for the FREPJ-Z freshwater zooplankton dataset (two magnifications).
 
     The extracted archive nests two magnification roots — ``images_40`` and

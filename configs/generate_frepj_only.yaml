@@ -45,8 +45,8 @@ data_dir: ${paths.data_dir}
 taxonomy_csv_path: null
 num_proc: null
 
-# A SINGLE source: the frepj imagefolder redefined by REDEFINERS['frepj']
-# (FrepjRedefiner, offline geodata join). cleanup:false keeps the raw + imagefolder
+# A SINGLE source: the frepj imagefolder redefined, with the geodata its importer joins
+# offline from the sidecar tables. cleanup:false keeps the raw + imagefolder
 # for re-runs and for the per-class reconciliation in the validation gate.
 datasets:
-  - { name: frepj, import_name: frepj, cleanup: false, redefiner: frepj }
+  - { name: frepj, import_name: frepj, cleanup: false }

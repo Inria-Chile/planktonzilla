@@ -42,6 +42,8 @@ from hydra.core.global_hydra import GlobalHydra
 
 import planktonzilla.dataset_import.dataset_importer as di
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 
 def _importer(tmp_path, extra=()):
     """Instantiate the real planktonset1 config against a temporary data_dir.

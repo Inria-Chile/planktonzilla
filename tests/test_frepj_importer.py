@@ -14,6 +14,7 @@ config mirrors the frozen ``frepj_layout`` constants.
 """
 
 import pyrootutils
+import pytest
 
 root = pyrootutils.setup_root(
     search_from=__file__,
@@ -33,6 +34,8 @@ from PIL import Image
 import planktonzilla.dataset_import.dataset_importer as dataset_importer
 from planktonzilla.dataset_import import frepj_layout
 from planktonzilla.dataset_import.frepj_importer import FREPJDatasetImporter
+
+pytestmark = pytest.mark.usefixtures("no_metadata_extraction")
 
 # Real comma-preserving FREPJ Class,Order,Family,Genus,Species class-dir names.
 TAXON_A = "Branchiopoda,Diplostraca,Bosminidae,Bosmina,Bosmina longirostris"

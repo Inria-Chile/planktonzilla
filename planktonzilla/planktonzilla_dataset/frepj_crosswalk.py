@@ -7,7 +7,7 @@ The per-image ``Sampling site`` cells in Table_S3/S4 are romanized Japanese toke
 (``biwako``, ``akanko``, ``akigawadam``); the coordinates live in Table_S1 under
 ~85 English site names. Only ~2 tokens match a Table_S1 name directly. This module
 resolves the rest with a strict, auditable precedence and writes a tiny static
-crosswalk the ``FrepjRedefiner`` (Plan 17-02) joins against offline:
+crosswalk ``FREPJMetadata`` joins against offline:
 
     trivial-normalize exact match
       -> difflib auto-fuzzy (high-confidence romanization variants only)
@@ -21,7 +21,7 @@ from the committed file alone, with no access to the raw tables.
 Only :func:`main` touches the network (via :func:`frepj_tables.ensure_frepj_tables`; the
 build itself no longer needs this CLI first — ``FREPJDatasetImporter.ensure_sidecars``
 fetches the tables into ``<data_dir>/frepj_tables`` on its own);
-it is guarded by ``if __name__ == "__main__"`` and is never imported by the redefiner
+it is guarded by ``if __name__ == "__main__"`` and is never imported by the build
 or the tests. ``difflib`` is stdlib — no new third-party dependency is introduced.
 """
 
@@ -211,7 +211,7 @@ def write_crosswalk(rows: list[dict], path: str | Path) -> None:
 
 
 def load_crosswalk(path: str | Path) -> dict[str, tuple[float | None, float | None]]:
-    """Load the committed crosswalk as ``{site_token: (lat, lon)}`` for the redefiner.
+    """Load the committed crosswalk as ``{site_token: (lat, lon)}`` for the join.
 
     Empty ``Latitude``/``Longitude`` cells (null rows) map to ``(None, None)``. Reads
     only the committed CSV — never the raw tables — so it is fully offline.
@@ -266,7 +266,7 @@ def main() -> list[dict]:
     Fetches Table_S1/S3/S4 (md5-verified), derives per-token image counts from the
     per-image index, applies the curated overrides, builds the crosswalk, and writes
     :data:`frepj_tables.DEFAULT_CROSSWALK_PATH` sorted by token. This is the ONLY
-    networked path in the module; the redefiner and tests never call it.
+    networked path in the module; the build and tests never call it.
     """
     tables = frepj_tables.ensure_frepj_tables(frepj_tables.DEFAULT_TABLES_DIR)
     site_coords = frepj_tables.read_site_coordinates(tables["Table_S1.csv"])

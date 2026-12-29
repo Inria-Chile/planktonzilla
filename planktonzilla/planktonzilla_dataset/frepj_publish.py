@@ -64,7 +64,7 @@ INTERMEDIATE_NOTE = "intermediate validation build (v1.2)"
 # Columns the smoke-load must find on a streamed example to call the load a PASS, and the
 # keys its `custom_metadata` JSON object must carry. FREPJ has no column of its own: the
 # magnification and the raw site token live in `custom_metadata`, the normalized
-# sampling date in `timestamp` (see FrepjRedefiner).
+# sampling date in `timestamp` (see FREPJMetadata).
 EXPECTED_FREPJ_COLUMNS = (
     "proposed_label",
     "timestamp",

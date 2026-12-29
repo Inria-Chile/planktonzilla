@@ -37,6 +37,8 @@ from PIL import Image
 
 import planktonzilla.dataset_import.dataset_importer as dataset_importer
 
+pytestmark = pytest.mark.usefixtures("no_metadata_extraction")
+
 
 def _write_rgb_png(path: Path, color=(90, 130, 170), size=8):
     path.parent.mkdir(parents=True, exist_ok=True)

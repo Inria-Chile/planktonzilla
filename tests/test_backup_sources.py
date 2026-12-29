@@ -411,7 +411,7 @@ def _backup_file(tmp_path, name, data, route="download"):
 def _cfg(tmp_path, names, **overrides):
     """A backup config with the keys of configs/backup_sources.yaml (pinned below)."""
     values = {
-        "datasets": [{"name": name, "import_name": name, "cleanup": False, "redefiner": "none"} for name in names],
+        "datasets": [{"name": name, "import_name": name, "cleanup": False} for name in names],
         "sources": "all",
         "exclude": [],
         "data_dir": str(tmp_path / "data"),
@@ -479,9 +479,9 @@ def test_the_cli_composes_backup_sources(tmp_path, monkeypatch):
 
 
 REGISTRY = [
-    {"name": "whoi", "import_name": "whoi-plankton", "cleanup": True, "redefiner": "whoi"},
-    {"name": "zoolake", "import_name": "zoolake", "cleanup": False, "redefiner": "none"},
-    {"name": "frepj", "import_name": "frepj", "cleanup": False, "redefiner": "frepj"},
+    {"name": "whoi", "import_name": "whoi-plankton", "cleanup": True},
+    {"name": "zoolake", "import_name": "zoolake", "cleanup": False},
+    {"name": "frepj", "import_name": "frepj", "cleanup": False},
 ]
 
 

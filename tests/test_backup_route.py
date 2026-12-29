@@ -54,6 +54,8 @@ from .backup_route_helpers import (
     zip_bytes,
 )
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 REGISTRY = registry()
 
 ARCHIVE = zip_bytes({"copepod/0.jpg": b"a copepod", "diatom/0.jpg": b"a diatom"})
