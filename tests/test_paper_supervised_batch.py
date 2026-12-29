@@ -577,6 +577,7 @@ def run(monkeypatch, tmp_path, caplog):
             val_split_name="validation",
             test_split_name="test",
             cls_num_list=[1, 1],
+            transform=None,
             dataset={"train": [], "validation": [], "test": []},
             prepare_datasets=lambda augmentation: events.append("data splits prepared"),
         )

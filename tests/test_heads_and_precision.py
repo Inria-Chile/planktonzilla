@@ -317,7 +317,7 @@ class _TwoClasses:
     """What `train()` reads of a dataset wrapper."""
 
     id2label, label2id, cls_num_list = {0: "a", 1: "b"}, {"a": 0, "b": 1}, [2, 2]
-    val_split_name = "validation"
+    val_split_name, transform = "validation", None
 
     def __init__(self, **config):
         rows = [{"pixel_values": torch.full((4,), float(label)), "labels": label} for label in (0, 1, 0, 1)]

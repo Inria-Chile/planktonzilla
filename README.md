@@ -106,6 +106,17 @@ This also opens a model that was trained with `head_type=cosine`. Such a model i
 predicts the same class as the cosine head for every image. The probabilities differ slightly from those of the training
 run: the cosine head divides by the norm of the features of each image, the linear one by a constant, their mean norm.
 
+The processor prepares an image as the training run did: it resizes it to the input size of the model, without keeping its
+proportions, and normalises it with the statistics of the training dataset. The one difference is that it rounds the pixels
+of the resized image to whole grey levels, which can change the class of an image that the model finds hard to tell. If the
+base model is from timm, you can avoid this: give the processor `torchvision.transforms.functional.to_tensor(image)` instead
+of `image`.
+
+Models uploaded by an older version of `pz_train` do not have these settings, except the `zooscannet_*` and `whoi_*` models
+of `project-oceania`, which were corrected later. Without them, `AutoImageProcessor` stops with an error or, if the base
+model is from timm, prepares images as for the base model. For such a model, use the `transform` of its training dataset in
+`configs/dataset/` instead.
+
 ## Project Structure
 
 ```text

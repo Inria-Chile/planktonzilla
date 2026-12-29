@@ -12,25 +12,40 @@ They train a ViT of a few thousand random weights on images made up here. They n
 the CPU.
 """
 
+import json
 import random
 import shutil
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import timm
 import torch
 import transformers
 from accelerate.state import AcceleratorState
 from datasets import ClassLabel, Dataset, DatasetDict, Features, Image
 from huggingface_hub import DatasetCard, HfApi, RepoUrl
 from hydra import compose, initialize
+from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from peft import PeftModel, get_peft_model_state_dict
 from PIL import Image as PILImage
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
+from timm.data import create_transform, resolve_data_config
 from torch import nn
-from transformers import AutoModelForImageClassification, Trainer, TrainerCallback, ViTConfig, ViTForImageClassification
+from torchvision.transforms import InterpolationMode, v2
+from torchvision.transforms.functional import to_tensor
+from transformers import (
+    AutoImageProcessor,
+    AutoModelForImageClassification,
+    TimmWrapperConfig,
+    Trainer,
+    TrainerCallback,
+    ViTConfig,
+    ViTForImageClassification,
+)
 
 from planktonzilla import train
 from planktonzilla.clip_model import ClipClassifier
@@ -136,6 +151,7 @@ def run(monkeypatch, tmp_path, base_model):
             )
         observer.metrics, objects = train.train(cfg)
         observer.trainer = objects["trainer"]
+        observer.transform = objects["data_wrapper"].transform
         return observer
 
     generators = (random.getstate(), np.random.get_state(), torch.get_rng_state())  # noqa: NPY002
@@ -313,6 +329,120 @@ def test_the_hub_gets_a_linear_head_that_predicts_what_the_cosine_head_of_the_ru
     assert expected.argmax(-1).unique().tolist() == [0, 1]
     assert torch.equal(probabilities.argmax(-1), expected.argmax(-1))
     torch.testing.assert_close(probabilities, expected, atol=0.05, rtol=0)
+
+
+# How to prepare an image for timm/convnext_tiny.fb_in1k, as the config of that model says.
+OF_A_BASE_MODEL = {
+    "input_size": [3, 224, 224],
+    "test_input_size": [3, 288, 288],
+    "interpolation": "bicubic",
+    "crop_pct": 0.875,
+    "test_crop_pct": 1.0,
+    "crop_mode": "center",
+    "mean": [0.485, 0.456, 0.406],
+    "std": [0.229, 0.224, 0.225],
+}
+
+
+@pytest.fixture
+def timm_model(tmp_path):
+    """A tiny ViT of timm for the same images as `base_model`, in the form that such models have on the Hub."""
+    path = tmp_path / "timm_model"
+    path.mkdir()
+    size = {"img_size": 16, "patch_size": 8, "embed_dim": 16, "depth": 2, "num_heads": 2}
+    model = timm.create_model("vit_tiny_patch16_224", num_classes=5, **size)
+    save_file(model.state_dict(), path / "model.safetensors")
+    config = {"architecture": "vit_tiny_patch16_224", "num_classes": 5, "model_args": size, "pretrained_cfg": OF_A_BASE_MODEL}
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def assert_same_pixels(prepare, transform, mode="RGB"):
+    """`prepare` makes the same of an image as a run does, but for the rounding of its pixels to whole grey levels."""
+    noise = np.random.default_rng(0).integers(0, 256, (50, 90, 3), dtype=np.uint8)
+    picture = PILImage.fromarray(noise).convert(mode)
+    grey_level = 1 / 255 / min(transform.transforms[-1].std)
+    torch.testing.assert_close(prepare(picture), transform(picture.convert("RGB")), atol=1.1 * grey_level, rtol=0)
+
+
+def as_the_readme_says(path):
+    processor = AutoImageProcessor.from_pretrained(path)
+    return lambda picture: processor(images=picture, return_tensors="pt")["pixel_values"][0]
+
+
+@pytest.mark.parametrize("library", ["transformers", "timm"])
+def test_the_hub_gets_the_preprocessing_of_the_run(run, uploaded, base_model, timm_model, library):
+    """In a timm model, `AutoImageProcessor` found that of the base model, and in any other it found none."""
+    model = {"transformers": base_model, "timm": timm_model}[library]
+    plain = run("peft=default", "freeze_backbone=false", f"model._args_=[{model}]", "model_push_to_hub=true")
+
+    [folder] = uploaded
+    for path in (folder, plain.trainer.state.best_model_checkpoint):
+        assert_same_pixels(as_the_readme_says(path), plain.transform)
+
+
+SHIPPED_DATASETS = sorted(path.stem for path in Path(__file__).parents[1].glob("configs/dataset/*.yaml"))
+
+
+@pytest.mark.parametrize("dataset", [name for name in SHIPPED_DATASETS if name != "default"])
+def test_an_image_processor_describes_the_transform_of_every_shipped_dataset(dataset, tmp_path):
+    with initialize(config_path="../configs", version_base="1.3"):
+        transform = instantiate(compose("train", overrides=[f"dataset={dataset}", "img_size=40"]).dataset.transform)
+
+    train.build_image_processor(transform, model=None).save_pretrained(tmp_path)
+
+    # A run converts every image to RGB. The pixels of the second are indices into a palette.
+    for mode in ("RGB", "P"):
+        assert_same_pixels(as_the_readme_says(tmp_path), transform, mode)
+
+
+CONVERT, RESIZE, NORMALIZE = v2.ToTensor(), v2.Resize([16, 16]), v2.Normalize([0.9] * 3, [0.2] * 3)
+
+
+def test_timm_finds_the_preprocessing_of_the_run_too():
+    """Also with `use_test_size=True`, as its own scripts ask. It is then a larger one for many models."""
+    transform = v2.Compose([CONVERT, RESIZE, NORMALIZE])
+    model = SimpleNamespace(config=TimmWrapperConfig(pretrained_cfg=OF_A_BASE_MODEL))
+
+    assert train.build_image_processor(transform, model) is None
+
+    for use_test_size in (False, True):
+        options = resolve_data_config(pretrained_cfg=model.config.pretrained_cfg, use_test_size=use_test_size)
+        assert_same_pixels(create_transform(**options), transform)
+
+
+def test_a_timm_model_rounds_no_pixels_of_a_tensor(tmp_path):
+    """The README recommends it, because the rounding costs some models accuracy."""
+    transform = v2.Compose([CONVERT, RESIZE, NORMALIZE])
+    config = TimmWrapperConfig(pretrained_cfg=OF_A_BASE_MODEL)
+    train.build_image_processor(transform, SimpleNamespace(config=config))
+    config.save_pretrained(tmp_path)
+
+    noise = np.random.default_rng(0).integers(0, 256, (50, 90, 3), dtype=np.uint8)
+    prepared = as_the_readme_says(tmp_path)(to_tensor(noise))
+
+    torch.testing.assert_close(prepared, transform(PILImage.fromarray(noise)), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [CONVERT, v2.Resize([16]), v2.CenterCrop(16), NORMALIZE],
+        [CONVERT, v2.Resize([16, 16], interpolation=InterpolationMode.BICUBIC), NORMALIZE],
+        [CONVERT, v2.Resize([16, 16], antialias=False), NORMALIZE],
+        [CONVERT, RESIZE],
+        [CONVERT, RESIZE, NORMALIZE, v2.RandomErasing()],
+    ],
+    ids=["crop", "bicubic", "not-antialiased", "not-normalised", "erased"],
+)
+def test_no_image_processor_is_better_than_one_that_does_something_else(caplog, steps):
+    """`AutoImageProcessor` then fails. It would go on without a word with what a timm model has from its base model."""
+    model = SimpleNamespace(config=TimmWrapperConfig(pretrained_cfg=OF_A_BASE_MODEL))
+
+    assert train.build_image_processor(v2.Compose(steps), model) is None
+    assert "pretrained_cfg" not in model.config.to_dict()
+    assert train.build_image_processor(v2.Compose(steps), model=None) is None
+    assert caplog.text.count("The model is saved without an image processor") == 2
 
 
 @pytest.mark.parametrize(("first", "resumed"), [(5, 5), (1, 5), (5, 1)])
