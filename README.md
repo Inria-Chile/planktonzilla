@@ -269,7 +269,7 @@ uv run pz_planktonzilla version=1.4.0 push_to_hub=true
 ### Where the raw files come from
 
 A build takes each source's raw files from one Hugging Face dataset repo,
-[`mofomo/raw-plankton-datasets`](https://huggingface.co/datasets/mofomo/raw-plankton-datasets):
+[`project-oceania/raw-plankton-datasets`](https://huggingface.co/datasets/project-oceania/raw-plankton-datasets):
 the copy of every source that [`pz_backup_sources`](#back-up-the-raw-sources) keeps, called *the
 backup* below. Publishers' servers move, close and block clients, and a build that depends on all
 of them fails when one does. The backup holds fixed bytes, so a build can be repeated from the same
@@ -290,7 +290,7 @@ was already on disk.
 
 #### Get access to the backup
 
-1. Request access on the [repo page](https://huggingface.co/datasets/mofomo/raw-plankton-datasets)
+1. Request access on the [repo page](https://huggingface.co/datasets/project-oceania/raw-plankton-datasets)
    with your Hugging Face account, and wait for the approval.
 2. Give the build a token of that account:
 
@@ -318,9 +318,9 @@ Without access, the default build still runs. Each file is downloaded from its p
 log says why (one line, wrapped here):
 
 ```
-Could not fetch «isiisnet/113146.tar» of the backup mofomo/raw-plankton-datasets@a154434e4a73:
-the repo mofomo/raw-plankton-datasets is gated and this request was not let in: request access at
-https://huggingface.co/datasets/mofomo/raw-plankton-datasets, then log in with that account
+Could not fetch «isiisnet/113146.tar» of the backup project-oceania/raw-plankton-datasets@a154434e4a73:
+the repo project-oceania/raw-plankton-datasets is gated and this request was not let in: request access at
+https://huggingface.co/datasets/project-oceania/raw-plankton-datasets, then log in with that account
 (`hf auth login`) or set HF_TOKEN. HF_TOKEN takes precedence over a saved login, and a
 fine-grained token must itself be allowed to read gated repos. Taking it from its publisher
 instead. Set raw_files_from=origin to skip the backup.
@@ -522,14 +522,14 @@ takes ([`raw_files_from`](#where-the-raw-files-come-from)):
 
 - **Without `raw_files_from`**, a file the backup holds is checked in the backup, and its publisher
   is not asked. A passing source says so:
-  `[ok  ] download:isiisnet    1 target(s) reachable, 795.0 MB, all checked in the Hub backup mofomo/raw-plankton-datasets@a154434e4a73`.
+  `[ok  ] download:isiisnet    1 target(s) reachable, 795.0 MB, all checked in the Hub backup project-oceania/raw-plankton-datasets@a154434e4a73`.
   This run says nothing about the publishers. If you ran `dry_run=true check_downloads=all` on a
   schedule to learn when a publisher moves an archive, add `raw_files_from=origin` to that job.
 - **With `raw_files_from=origin`**, every source is probed at its publisher and the backup is not
   asked: the audit of the publishers.
 - **When the backup is out of reach** (no access to the gated repo, the Hub unreachable), the
   default report says so once, in a first line named `backup`:
-  `[WARN] backup               https://huggingface.co/datasets/mofomo/raw-plankton-datasets — unavailable - <reason>; a real run takes the files of <N> source(s) from their publisher(s) instead: isiisnet, whoi, …`.
+  `[WARN] backup               https://huggingface.co/datasets/project-oceania/raw-plankton-datasets — unavailable - <reason>; a real run takes the files of <N> source(s) from their publisher(s) instead: isiisnet, whoi, …`.
   It is a warning and blocks nothing, since a real run goes on without the backup. On a real run
   with `check_downloads=all` the line names only the sources that run fetches, and adds
   `; this run fetches nothing for <N> source(s) whose imagefolder it reuses: …`. Each source is
@@ -642,7 +642,7 @@ Two guards worth knowing, both of which stop a run before it does any I/O:
 ### Back up the raw sources
 
 `pz_backup_sources` copies the files of every source in the `datasets` registry, **unmodified**,
-into one Hugging Face dataset repo: `mofomo/raw-plankton-datasets` by default. That repo is where a
+into one Hugging Face dataset repo: `project-oceania/raw-plankton-datasets` by default. That repo is where a
 build takes its raw files from ([Where the raw files come from](#where-the-raw-files-come-from)), so
 a build no longer depends on every publisher's server staying up. It composes each source's
 importer from the same configuration as `pz_planktonzilla`, `extra_overrides` included, so it copies
@@ -670,7 +670,7 @@ table gives every source's provenance, license and citation; and a `manifest.jso
 file with its size, sha256 and origin. A run merges its sources into the `manifest.json` it finds on
 the Hub, so one that is there and is not a JSON object (not valid JSON, or a hand edit that left
 something else), or whose `sources` is not one, stops the run before anything is uploaded.
-`mofomo/raw-plankton-datasets` is public and gated. A repo that this command creates is created
+`project-oceania/raw-plankton-datasets` is public and gated. A repo that this command creates is created
 public (`push_as_private=false`); gating is a setting made on the Hub, and the run reports it
 without changing it.
 
@@ -680,6 +680,9 @@ without changing it.
   again, so run it with the build's `data_dir`. An archive that a default build took from the backup
   is not such a file: the build keeps it apart (under `…_raw_download/backup/`), this command never
   looks there, and the publisher is asked again.
+- **WHOI's metadata files** are kept beside its archives: the dashboard's export table, the MVCO
+  daily temperature table, and every bin's `.hdr` packed into `mvco_headers.tar`. A build reads them
+  from the backup and asks the publisher only for what the backup does not cover.
 - **Hand-downloaded archives** (`extra_overrides`), **Fairdata packages** and FREPJ's **sidecar
   tables** are copied as the build obtains them. Mirrors (`archive_mirrors`) are skipped: they are
   copies of what is being backed up.
@@ -1228,7 +1231,7 @@ it logs one warning per manifest (a second look at the same manifest in that run
 ```
 «tara_pacific_manta»: the EcoTaxa manifest
 «<data_dir>/tara_pacific_manifests/ecotaxa_project_1344.tsv» (1344) is not the file the backup
-mofomo/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and the pin says <m>). It is kept,
+project-oceania/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and the pin says <m>). It is kept,
 because the imagefolder «<imagefolder>» was laid out from it: this source is imported as that
 manifest lists it, not as the backup does. Nothing needs doing. An account with access to the backup
 can rebuild the source from the pinned manifest and the backup's shards with `pz_planktonzilla

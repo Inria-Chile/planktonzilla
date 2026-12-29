@@ -44,7 +44,7 @@ from planktonzilla.planktonzilla_dataset import backup_sources as bs
 from .backup_doubles import SIGNED_URL, SIGNED_URL_SECRETS
 from .test_backup_sources import FakeApi, FakeImporter, _cfg, _compose, _with_importers, _zip_bytes, recording_api
 
-REPO = "mofomo/raw-plankton-datasets"
+REPO = "project-oceania/raw-plankton-datasets"
 THE_PACKAGED_PINS = Path(source_backup.__file__).parent / "raw_backup_pins.json"
 
 # Two sources: one archive each (in LFS on the Hub, so listed with its sha256) and, for

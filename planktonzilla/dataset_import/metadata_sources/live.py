@@ -16,6 +16,8 @@ import io
 import json
 import os
 import re
+import shutil
+import tarfile
 import zipfile
 from collections import Counter
 from datetime import UTC, datetime
@@ -91,6 +93,44 @@ def _fetch_all(context: MetadataContext, items, fetch, what: str) -> dict:
 WHOI_EXPORT_URL = "https://ifcb-data.whoi.edu/api/export_metadata/mvco"
 WHOI_HDR_URL = "https://ifcb-data.whoi.edu/mvco/{bin_id}.hdr"
 MVCO_TEMPERATURE_URL = "https://zenodo.org/api/records/5012019/files/lno2019_syn_temp_light_data.txt/content"
+# The names these files have in the Hub backup, under whoi/.
+WHOI_EXPORT_FILE = "mvco_export_metadata.csv"
+MVCO_TEMPERATURE_FILE = "mvco_daily_temperature.txt"
+WHOI_HDR_ARCHIVE = "mvco_headers.tar"
+WHOI_HDR_ARCHIVE_ORIGIN = "https://ifcb-data.whoi.edu/mvco/"
+# The member of that archive naming the bins the dashboard had no .hdr for.
+WHOI_HDR_MISSING = "missing-hdr.txt"
+
+
+def write_header_archive(path: Path, headers: dict[str, str | None]) -> None:
+    """Pack ``{bin id: .hdr text, or None for a bin without one}`` into one tar.
+
+    Deterministic (sorted, no times or owners), so that packing the same headers again
+    gives the same bytes and nothing is uploaded again.
+    """
+    members = {f"{bin_id}.hdr": text for bin_id, text in headers.items() if text is not None}
+    members[WHOI_HDR_MISSING] = "".join(f"{bin_id}\n" for bin_id in sorted(headers) if headers[bin_id] is None)
+    tmp = path.with_name(path.name + ".tmp")
+    with tarfile.open(tmp, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name in sorted(members):
+            data = members[name].encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    os.replace(tmp, path)
+
+
+def read_header_archive(path: Path) -> dict[str, str | None]:
+    """The inverse of :func:`write_header_archive`. Nothing is extracted to disk."""
+    headers: dict[str, str | None] = {}
+    with tarfile.open(path) as archive:
+        for member in archive:
+            text = archive.extractfile(member).read().decode("utf-8")
+            if member.name == WHOI_HDR_MISSING:
+                headers.update(dict.fromkeys(text.split()))
+            else:
+                headers[member.name.removesuffix(".hdr")] = text
+    return headers
 
 
 def parse_ifcb_hdr(text: str) -> dict:
@@ -140,7 +180,7 @@ class WHOIMetadata(MetadataExtractor):
         images = {path: self.whoi_bin_id(path) for path in context.image_paths()}
         wanted = set(images.values()) - {""}
 
-        export = context.download(WHOI_EXPORT_URL, "mvco_export_metadata.csv")
+        export = self._whoi_file(context, WHOI_EXPORT_URL, WHOI_EXPORT_FILE)
         bins = {}
         with discard_if_unreadable(export), open(export, newline="", encoding="utf-8") as handle:
             reader = csv.DictReader(handle)
@@ -153,10 +193,10 @@ class WHOIMetadata(MetadataExtractor):
         if len(bins) < len(wanted):
             logger.warning(f"{len(wanted) - len(bins):,} of {len(wanted):,} WHOI bins are not in the IFCB export.")
 
-        daily = context.download(MVCO_TEMPERATURE_URL, "mvco_daily_temperature.txt")
+        daily = self._whoi_file(context, MVCO_TEMPERATURE_URL, MVCO_TEMPERATURE_FILE)
         with discard_if_unreadable(daily):
             water = read_mvco_temperature(daily)
-        headers = _fetch_all(context, sorted(wanted), lambda bin_id: self._whoi_header(context, bin_id), "WHOI .hdr files")
+        headers = self._whoi_headers(context, wanted)
         absent = sum(text is None for text in headers.values())
         if wanted and absent == len(wanted):
             raise MetadataError(f"The IFCB dashboard has none of the {len(wanted):,} .hdr files")
@@ -167,6 +207,57 @@ class WHOIMetadata(MetadataExtractor):
         for path, bin_id in images.items():
             if bin_id:
                 yield self.metadata_key(path), records[bin_id]
+
+    @staticmethod
+    def _pinned_copy(context: MetadataContext, file_name: str) -> Path | None:
+        """The backup's copy of ``file_name``, verified, when the pins hold one and the backup serves it."""
+        backup = getattr(context.importer, "backup", None)
+        entry = None if backup is None else backup.named(file_name)
+        if entry is None:
+            return None
+        # Outside raw_dir, which cleanup removes: a re-extraction finds it again.
+        return context.importer.fetch_from_backup(entry, directory=context.cache_dir / "backup")
+
+    def _whoi_file(self, context: MetadataContext, url: str, file_name: str) -> Path:
+        """One table: from the backup where it is pinned, else from its publisher."""
+        return self._pinned_copy(context, file_name) or context.download(url, file_name)
+
+    def _whoi_headers(self, context: MetadataContext, wanted: set[str]) -> dict[str, str | None]:
+        """``{bin: .hdr text or None}``; the dashboard is asked only for bins the backup does not cover."""
+        headers: dict[str, str | None] = {}
+        archive = self._pinned_copy(context, WHOI_HDR_ARCHIVE)
+        if archive is not None:
+            packed = read_header_archive(archive)
+            headers = {bin_id: packed[bin_id] for bin_id in wanted & set(packed)}
+        others = sorted(wanted - set(headers))
+        if others:
+            headers.update(_fetch_all(context, others, lambda bin_id: self._whoi_header(context, bin_id), "WHOI .hdr files"))
+        return headers
+
+    def backup_metadata_files(self, context: MetadataContext, archives: list[Path], staging: Path) -> list:
+        """``(file name, path, origin)`` of the metadata files ``pz_backup_sources`` keeps for WHOI.
+
+        The bins are those of the images in ``archives``, the source's own zips.
+        """
+        bins = set()
+        for archive_path in archives:
+            if zipfile.is_zipfile(archive_path):
+                with zipfile.ZipFile(archive_path) as archive:
+                    bins.update(self.whoi_bin_id(name) for name in archive.namelist() if name.lower().endswith(".png"))
+        bins.discard("")
+        if not bins:
+            raise MetadataError("No WHOI image in the archives: the .hdr files to back up cannot be named")
+
+        files = []
+        for url, name in ((WHOI_EXPORT_URL, WHOI_EXPORT_FILE), (MVCO_TEMPERATURE_URL, MVCO_TEMPERATURE_FILE)):
+            staged = staging / name
+            shutil.copyfile(context.download(url, name), staged)
+            files.append((name, staged, url))
+        headers = _fetch_all(context, sorted(bins), lambda bin_id: self._whoi_header(context, bin_id), "WHOI .hdr files")
+        staged = staging / WHOI_HDR_ARCHIVE
+        write_header_archive(staged, headers)
+        files.append((WHOI_HDR_ARCHIVE, staged, WHOI_HDR_ARCHIVE_ORIGIN))
+        return files
 
     @staticmethod
     def _whoi_header(context: MetadataContext, bin_id: str) -> str | None:

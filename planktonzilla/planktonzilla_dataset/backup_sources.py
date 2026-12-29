@@ -11,7 +11,7 @@ hand-downloaded archive, say). The backup therefore holds what a build would dow
 obtained the way the build obtains it: through each source's importer::
 
     pz_backup_sources dry_run=true             # what would be copied, and is it reachable?
-    pz_backup_sources                          # copy every source to mofomo/raw-plankton-datasets
+    pz_backup_sources                          # copy every source to project-oceania/raw-plankton-datasets
     pz_backup_sources sources=[zoolake,frepj]  # only these; the card still lists every source
     pz_backup_sources push_to_hub=false        # stage the files and the card locally only
 
@@ -108,6 +108,7 @@ from planktonzilla.dataset_import.dataset_importer import (
     probe_url,
     resolve_fairdata_download_url,
 )
+from planktonzilla.dataset_import.metadata import MetadataContext, MetadataExtractor
 from planktonzilla.dataset_import.tara_pacific_importer import TaraPacificDatasetImporter, manifest_paths
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import make_planktonzilla as mk
@@ -726,6 +727,17 @@ def collect_sidecars(importer, staging: Path, sidecars) -> list[BackupFile]:
     return files
 
 
+def collect_metadata_files(importer, staging: Path, files: list) -> list[BackupFile]:
+    """The metadata files this source's importer keeps in the backup, built beside its ``files``."""
+    if not isinstance(importer, MetadataExtractor):
+        return []
+    archives = [backup_file.local_path for backup_file in files]
+    return [
+        BackupFile(name, path, origin, "sidecar")
+        for name, path, origin in importer.backup_metadata_files(MetadataContext(importer), archives, staging)
+    ]
+
+
 # One definition for the packer here and the reader in the Tara Pacific importer: a vignette
 # is found in a shard under exactly the name it was packed with.
 safe_member_name = source_backup.shard_member_name
@@ -988,6 +1000,7 @@ def collect_source(
             else:
                 raise ValueError(f"«{name}»: unknown download target kind {kind!r} for {location}")
         files.extend(collect_sidecars(importer, staging, sidecars))
+        files.extend(collect_metadata_files(importer, staging, files))
 
     seen = {}
     for backup_file in files:
@@ -1120,8 +1133,16 @@ def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
     build downloads from the publishers instead, or stops when it was told to read the
     backup alone (``raw_files_from=backup_only``).
     """
-    api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
-    info = api.repo_info(repo_id, repo_type="dataset", token=token)
+    try:
+        info = api.repo_info(repo_id, repo_type="dataset", token=token)
+    except RepositoryNotFoundError:
+        api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
+        info = api.repo_info(repo_id, repo_type="dataset", token=token)
+    # A renamed repo answers at its old name, but creating that name (which create_repo would do, exist_ok
+    # or not) makes an empty repo there and takes the redirection away from every build that uses it.
+    current = getattr(info, "id", None)
+    if current and current.lower() != repo_id.lower():
+        raise ValueError(f"{repo_id} is now called {current}: run again with repo_id={current}.")
     if bool(getattr(info, "private", False)) != bool(private):
         wanted = "private" if private else "public"
         actual = "private" if info.private else "public"
@@ -1501,7 +1522,7 @@ def plan_backup(importers, cfg, *, api=None) -> list[str]:
 REFRESH_PINS_COMMAND = "pz_backup_sources 'sources=[]' update_pins=true"
 # The ``repo_id`` of configs/backup_sources.yaml, which is the repo that command works on as it stands. A run on
 # another repo is told to name it: pasted without it, the command would derive the default repo's pins.
-DEFAULT_REPO_ID = "mofomo/raw-plankton-datasets"
+DEFAULT_REPO_ID = "project-oceania/raw-plankton-datasets"
 
 
 def refuse_unusable_settings(cfg) -> None:

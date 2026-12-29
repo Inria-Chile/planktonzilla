@@ -295,8 +295,14 @@ def test_every_registry_config_names_its_backup_and_every_publisher_url_is_pinne
         assert entry.route == "sidecar"
         assert importer.target_for(url) == ("backup", importer.backup.url(entry))
 
+    # WHOI's metadata files: two tables at publisher URLs, and every bin's .hdr in one archive.
+    metadata = []
+    if isinstance(importer, di.WHOIPlanktonDatasetImporter):
+        tables += list(importer.metadata_urls)
+        metadata = [importer.backup_target(importer.backup.named("mvco_headers.tar"))]
+
     if urls:
-        expected = [importer.target_for(url) for url in [*urls, *tables]]
+        expected = [importer.target_for(url) for url in [*urls, *tables]] + metadata
         assert [target for target in importer.download_targets() if target[0] == "backup"] == expected
 
     # True of all twenty-one, whatever a source's files are (archives, tables, a package, manifests, shards):

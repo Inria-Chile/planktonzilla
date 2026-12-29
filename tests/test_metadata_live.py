@@ -389,3 +389,39 @@ def test_match_sample(orig_id, expected):
 )
 def test_parse_ifcb_hdr_variants(text, expected):
     assert {name: value for name, value in live.parse_ifcb_hdr(text).items() if value is not None} == expected
+
+
+def test_whoi_header_archive_is_deterministic_and_reads_back(tmp_path):
+    headers = {"IFCB1_2006_280_010403": "Temp Humidity\n1, 2\n", "IFCB1_2006_280_020000": None}
+    live.write_header_archive(tmp_path / "a.tar", headers)
+    live.write_header_archive(tmp_path / "b.tar", dict(reversed(headers.items())))
+    assert (tmp_path / "a.tar").read_bytes() == (tmp_path / "b.tar").read_bytes()
+    assert live.read_header_archive(tmp_path / "a.tar") == headers
+
+
+def test_whoi_reads_the_backups_copies_and_asks_the_dashboard_only_for_the_rest(tmp_path):
+    packed, new = "IFCB1_2006_280_010403", "IFCB1_2006_280_020000"
+    held = tmp_path / "held"
+    held.mkdir()
+    (held / live.WHOI_EXPORT_FILE).write_text(
+        "pid,sample_time,latitude,longitude,depth\n"
+        f"{packed},2006-10-07 01:04:03+00:00,41.325,-70.5667,4.0\n{new},2006-10-07 02:00:00+00:00,41.325,-70.5667,4.0\n"
+    )
+    (held / live.MVCO_TEMPERATURE_FILE).write_text("Date\tTemperature (degree Celsius)\n")
+    live.write_header_archive(held / live.WHOI_HDR_ARCHIVE, {packed: "Temp Humidity\n20, 30\n", "IFCB1_unused": "x"})
+
+    class Backup:
+        def named(self, file_name):
+            return file_name if (held / file_name).exists() else None
+
+    extractor = _extractor(
+        live.WHOIMetadata,
+        tmp_path,
+        [f"/a/{packed}_00001.png", f"/a/{new}_00001.png"],
+        backup=Backup(),
+        fetch_from_backup=lambda entry, directory: held / entry,
+    )
+    records, session = _run(extractor, {live.WHOI_HDR_URL.format(bin_id=new): b"Temp Humidity\n21, 31\n"})
+
+    assert session.seen == [live.WHOI_HDR_URL.format(bin_id=new)]
+    assert sorted(record["Temperature"] for record in records.values()) == [20.0, 21.0]

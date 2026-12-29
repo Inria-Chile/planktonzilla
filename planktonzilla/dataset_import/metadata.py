@@ -381,6 +381,13 @@ class MetadataExtractor:
         """
         return False
 
+    def backup_metadata_files(self, context: MetadataContext, archives: list[Path], staging: Path) -> list:
+        """``(file name, path, origin)`` of metadata files ``pz_backup_sources`` should also keep; none by default.
+
+        ``archives`` are the source's files already staged; new ones are written under ``staging``.
+        """
+        return []
+
     def ensure_metadata(self, *, refresh: bool = False) -> Path | None:
         """Extract the metadata table, unless it is already on disk. ``None`` for a source without any.
 

@@ -75,7 +75,7 @@ from planktonzilla.dataset_import.metadata_sources.files import (
     PlanktonSet1Metadata,
     ZooLakeMetadata,
 )
-from planktonzilla.dataset_import.metadata_sources.live import JEDIOceansMetadata, WHOIMetadata
+from planktonzilla.dataset_import.metadata_sources.live import WHOI_HDR_ARCHIVE, JEDIOceansMetadata, WHOIMetadata
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -2195,6 +2195,9 @@ class DatasetImporter(MetadataExtractor):
         for url in self.metadata_urls:
             if url in probed:
                 continue
+            if self.backup_entry_for(url) is not None:
+                # Pinned: a run reads the backup's copy, which is listed (and probed) as a sidecar.
+                continue
             result = probe_url(url, timeout=timeout, session=session, user_agent=self.http_user_agent)
             warning = None  # what probe_url warns about concerns the download of an archive
             if not result.ok and not self.force_download and self.metadata_table_is_current():
@@ -3142,6 +3145,32 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
     dir per year and copied nothing, which a later run then reused as if it were the
     built source.
     """
+
+    def sidecar_targets(self) -> list[tuple[str, str]]:
+        """The metadata files the backup keeps beside the archives, as far as the pins hold them.
+
+        Empty without a backup: the extractor then asks the publisher (``metadata_urls``).
+        """
+        if self.backup is None:
+            return []
+        targets = [self.target_for(url) for url in self.metadata_urls if self.backup_entry_for(url)]
+        headers = self.backup.named(WHOI_HDR_ARCHIVE)
+        return targets + ([self.backup_target(headers)] if headers else [])
+
+    def _probe_target(self, kind: str, location: str, *, timeout: int, session) -> ProbeResult:
+        """A metadata file probed as a backup copy's fallback is as slow to answer as ever."""
+        if location in self.metadata_urls:
+            timeout = max(timeout, METADATA_PROBE_TIMEOUT)
+        return super()._probe_target(kind, location, timeout=timeout, session=session)
+
+    def backup_fallback_targets(self, entry: source_backup.BackupEntry) -> list[tuple[str, str]]:
+        """The ``.hdr`` archive has no publisher URL: its fallback is one request per bin."""
+        return [] if entry.name == WHOI_HDR_ARCHIVE else super().backup_fallback_targets(entry)
+
+    def backup_fallback_note(self, entry: source_backup.BackupEntry) -> Optional[str]:
+        if entry.name == WHOI_HDR_ARCHIVE:
+            return "a real run asks the IFCB dashboard for each bin's .hdr instead"
+        return super().backup_fallback_note(entry)
 
     def _prepare_imagefolder(self):
         releases = self.extracted_dirs

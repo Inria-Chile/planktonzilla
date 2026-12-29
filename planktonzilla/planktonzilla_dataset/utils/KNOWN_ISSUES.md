@@ -1972,6 +1972,17 @@ and for two of the fifteen sources it is genuinely open. Both are recorded as st
 carry a `license_url` pointing at the authoritative source record so a consumer can check
 the real terms rather than act on a slug that does not carry them.
 
+## KI-41 — the backup repo was renamed, and its old name no longer redirects
+
+The backup moved from `mofomo/raw-plankton-datasets` to `project-oceania/raw-plankton-datasets`,
+and the old name redirected. On 2026-12-29 `pz_backup_sources`, still naming the old repo, called
+`create_repo(exist_ok=True)`, which follows no redirect: an empty public repo was created at the old
+name. While it exists, a checkout whose pins name `mofomo/` finds none of the pinned files there, so
+it downloads from the publishers, and stops under `raw_files_from=backup_only`. The pins,
+`configs/backup_sources.yaml` and the documentation now name `project-oceania/`, and `ensure_repo`
+refuses a name that answers as another repo. Deleting the empty repo is left to its owner. Entries
+above that name `mofomo/` mean the repo now at `project-oceania/`.
+
 ## KI-14 — `whoi` is recorded as `mit`, the license of a *code* repository
 
 **Where:** `configs/dataset_import/whoi-plankton.yaml` (`license: "mit"`,
