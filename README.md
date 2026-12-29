@@ -792,20 +792,27 @@ Adding those columns to the *published* dataset changes its schema, so publish i
 Hub branch rather than over the revision the paper and the released models are pinned to:
 
 ```bash
-# Strictly additive: annotate the frozen data, change nothing else, publish to a v1.1 branch
+# Annotate the frozen data (and migrate `Temperature`, below), publish to a v1.1 branch
 uv run pz_planktonzilla base=hub sources=[] sync_taxonomy=false \
   push_to_hub=true push_revision=v1.1 version=1.1.0
 ```
 
-`sync_taxonomy=false` is what makes that run additive: the taxonomy CSV is never read and every
+`sync_taxonomy=false` keeps the taxonomy as published: the taxonomy CSV is never read and every
 published taxonomy/ID value is carried through untouched. Drop it only when you actually intend
 to republish the taxonomy too.
 
 The same holds for `custom_metadata` (added for v1.2): one JSON object per image holding what
-only its source knows and no consolidated column covers — FREPJ's `magnification` and raw `site`
-token; the literal `{}` for every other source. A base that predates the column is
+only its source knows and no consolidated column covers (instrument, station, sampling gear, where
+each value comes from, ...); the literal `{}` where there is nothing. A base that predates the column is
 filled with `{}` on its next `pz_planktonzilla base=…` run (logged loudly), so that run too
 belongs on a new `push_revision`, not over the frozen one.
+
+The published column `Temperature` is named `water_temperature` in a build and holds water
+temperature only; the WHOI instrument readings it held move to
+`custom_metadata.instrument_temperature`. A base that still has `Temperature` is migrated when it is
+loaded, so the command above renames that column as well as adding the license ones. `Humidity`
+(the instrument's) is unchanged. See KI-42 in
+[`KNOWN_ISSUES.md`](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md).
 
 `push_revision` targets a branch; `version` tags it. Tag the frozen state *first* so `v1.0`
 keeps pointing at the original bytes:

@@ -67,16 +67,19 @@ import json
 import os
 import re
 import shutil
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 import hydra
 import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyrootutils
 import requests
 from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from datasets import config as datasets_config
+from datasets.table import InMemoryTable
 from datasets.utils import Version
 from huggingface_hub import HfApi, get_token
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError
@@ -84,6 +87,7 @@ from humanize import naturalsize
 from omegaconf import DictConfig
 
 from planktonzilla.dataset_import import source_backup
+from planktonzilla.dataset_import.metadata import finite_number, normalise_record
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.generate_planktonzilla import (
     LOOKUP_COLS,
@@ -307,6 +311,94 @@ def ensure_custom_metadata(ds: Dataset, *, where: str) -> Dataset:
         "over the revision the paper and released models are pinned to."
     )
     return ds.add_column(column, [constants.EMPTY_CUSTOM_METADATA] * len(ds))
+
+
+# Rows of the base rewritten at a time by migrate_water_temperature; only two text and one number column are read.
+_MIGRATION_BATCH = 200_000
+
+
+def migrate_water_temperature(ds: Dataset, *, where: str) -> Dataset:
+    """Bring a base that has a ``Temperature`` column to ``water_temperature``.
+
+    The published planktonzilla-17M fills ``Temperature`` for WHOI alone, with what the IFCB
+    instrument recorded about itself. So for the ``whoi`` rows that value moves to
+    ``custom_metadata.instrument_temperature`` and ``water_temperature`` is taken from
+    ``custom_metadata.water_temperature`` (null without one). The rows of the other sources
+    keep their value, which is a water temperature, under the new name, and so do the
+    ``temperature_source`` and ``temperature_time_offset_s`` keys that describe it. For every
+    source, a value outside the range
+    :func:`~planktonzilla.dataset_import.metadata.normalise_record` accepts is left out, with
+    the keys that describe it.
+
+    Only ``dataset``, ``Temperature`` and ``custom_metadata`` are read, a batch at a time: the
+    images are neither loaded nor rewritten. The dataset must have ``custom_metadata``
+    (:func:`ensure_custom_metadata`). Applied to the base BEFORE any ``select``, like the
+    other migrations here.
+    """
+    if "Temperature" not in ds.column_names:
+        return ds
+    if "water_temperature" in ds.column_names:
+        raise ValueError(f"{where} has both `Temperature` and `water_temperature`; which one holds is not known.")
+
+    logger.warning(
+        f"{where} has the column `Temperature`; renaming it to `water_temperature`, and moving the WHOI instrument "
+        "readings to custom_metadata.instrument_temperature. This CHANGES the published schema — publish it with "
+        "push_revision=<branch> rather than over the revision the paper and released models are pinned to."
+    )
+    custom_column = constants.CUSTOM_METADATA_COL
+    order = ["water_temperature" if name == "Temperature" else name for name in ds.column_names]
+    source = ds.select_columns(["dataset", "Temperature", custom_column]).with_format("arrow")
+    temperatures, customs, dropped = [], [], Counter()
+
+    for start in range(0, len(ds), _MIGRATION_BATCH):
+        batch = source[start : start + _MIGRATION_BATCH]
+        water, custom = [], []
+        for name, value, text in zip(*(batch[column].to_pylist() for column in ("dataset", "Temperature", custom_column))):
+            if name == "whoi":
+                extra = json.loads(text or constants.EMPTY_CUSTOM_METADATA)
+                moved = normalise_record(
+                    {
+                        # The column is float32: 19.05, not 19.049999237060547.
+                        "instrument_temperature": None if value is None else str(np.float32(value)),
+                        "instrument_temperature_source": extra.pop("temperature_source", None)
+                        or "IFCB instrument .hdr, per bin",
+                        "water_temperature": extra.pop("water_temperature", None),
+                    },
+                    dropped,
+                )
+                value = moved.pop("water_temperature", None)
+                if "instrument_temperature" in moved:
+                    extra.update(moved)
+                text = json.dumps(extra, sort_keys=True, ensure_ascii=False)
+            else:
+                if value is not None:
+                    value = normalise_record({"water_temperature": value}, dropped).get("water_temperature")
+                # `temperature_source` and `temperature_time_offset_s`, which follow the column's name.
+                if '"temperature_' in (text or ""):
+                    extra = json.loads(text)
+                    for key in ("temperature_source", "temperature_time_offset_s"):
+                        note = extra.pop(key, None)
+                        if note is not None and value is not None:
+                            extra[f"water_{key}"] = note
+                    text = json.dumps(extra, sort_keys=True, ensure_ascii=False)
+            water.append(finite_number(value))
+            custom.append(text)
+        temperatures.append(pa.array(water, type=pa.float32()))
+        customs.append(pa.array(custom, type=pa.string()))
+
+    if dropped:
+        # A NaN of the old column counts here too: it was no reading.
+        logger.warning(f"{where}: values left out as unusable while migrating, by field: {dict(dropped)}.")
+
+    columns = pa.table(
+        {
+            "water_temperature": pa.chunked_array(temperatures, type=pa.float32()),
+            custom_column: pa.chunked_array(customs, type=pa.string()),
+        }
+    )
+    kept = ds.remove_columns(["Temperature", custom_column])
+    added = Dataset(InMemoryTable(columns), fingerprint=f"{ds._fingerprint}-water-temperature"[-64:])
+    return concatenate_datasets([kept, added], axis=1).select_columns(order)
 
 
 def assert_consolidated_schema(ds: Dataset, *, where: str, reference=None) -> None:
@@ -1812,6 +1904,7 @@ def main(cfg: DictConfig) -> None:
         # be brought up to date rather than rejected for lacking the columns.
         base = ensure_license_columns(base, where="the base dataset")
         base = ensure_custom_metadata(base, where="the base dataset")
+        base = migrate_water_temperature(base, where="the base dataset")
         assert_consolidated_schema(base, where="the base dataset")
         # The sources whose rows the output takes from the base: those this run neither rebuilds
         # nor drops. Their metadata is what their own build was answered, so the metadata fetch

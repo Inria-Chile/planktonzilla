@@ -218,7 +218,7 @@ def rebuild(tmp_path, monkeypatch):
 
 def _numbers(row):
     """The six numeric metadata columns of a row."""
-    columns = ("Latitude", "Longitude", "Depth_min", "Depth_max", "Temperature", "Humidity")
+    columns = ("Latitude", "Longitude", "Depth_min", "Depth_max", "water_temperature", "Humidity")
     return tuple(row[column] for column in columns)
 
 
@@ -261,7 +261,9 @@ def test_a_whoi_source_asks_once_per_bin_and_gives_every_image_of_a_bin_the_same
 
     assert sorted(session.seen) == sorted(live_fakes._whoi_routes())
     for name in (f"{first}_00001.png", f"{first}_00002.png"):
-        assert _numbers(rows[name]) == pytest.approx((41.325, -70.5667, 0.0, 0.0, 19.05, 14.76))
+        assert _numbers(rows[name]) == pytest.approx((41.325, -70.5667, 0.0, 0.0, 18.21, 14.76))
+        custom = json.loads(rows[name][constants.CUSTOM_METADATA_COL])
+        assert custom["instrument_temperature"] == 19.05 and "timestamp_timezone" not in custom
         assert rows[name]["ObjID"] == first
         # The bin's day, refined to the second by the file name.
         assert rows[name]["timestamp"].startswith("2006-10-07T")

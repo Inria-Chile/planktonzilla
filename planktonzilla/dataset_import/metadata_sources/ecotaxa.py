@@ -21,8 +21,9 @@ Only the columns named below are ever requested: the projects also hold the name
 operators and annotators, which are never asked for, and morphometric and grey-level
 columns, which are only used to match images and are not copied.
 
-The sources do not state the time zone of their capture times; they are written as UTC,
-the format of the ``timestamp`` column, and ``timestamp_source`` says so.
+The sources do not state the time zone of their capture times; they are yielded without one,
+so that :func:`~planktonzilla.dataset_import.metadata.normalise_record` writes them as UTC
+and records ``timestamp_timezone``.
 """
 
 from __future__ import annotations
@@ -84,12 +85,12 @@ def _number(value) -> float | None:
 
 
 def _timestamp(date: str | None, time: str | None) -> str | None:
-    """``YYYY-MM-DD``, or ``YYYY-MM-DDTHH:MM:SS+00:00`` when there is a time of day."""
+    """``YYYY-MM-DD``, or ``YYYY-MM-DDTHH:MM:SS`` (no zone: none is stated) when there is a time of day."""
     if not date:
         return None
     if not time:
         return datetime.strptime(date, "%Y-%m-%d").date().isoformat()
-    return datetime.strptime(f"{date} {time[:8]}", "%Y-%m-%d %H:%M:%S").isoformat() + "+00:00"
+    return datetime.strptime(f"{date} {time[:8]}", "%Y-%m-%d %H:%M:%S").isoformat()
 
 
 def _write_json_gz(path: Path, payload) -> None:
@@ -382,15 +383,32 @@ class ZooScanEcoTaxaMetadata(_EcoTaxaProjectMetadata):
         "sample_qc",
     )
     acquisition_columns = ("min_mesh", "max_mesh", "sub_part", "sub_method", "hardware", "software", "scan_date")
-    renamed_columns: ClassVar[dict[str, str]] = {"software": "acquisition_software"}
+    renamed_columns: ClassVar[dict[str, str]] = {
+        "software": "acquisition_software",
+        "net_type": "sampling_gear",
+        "net_mesh": "net_mesh_um",
+        "net_surf": "net_surface",
+        "tot_vol": "total_volume",
+        "tot_vol_qc": "total_volume_qc",
+        "tow_nb": "tow_number",
+        "duration": "net_duration",
+    }
     pixel_column = ("particle_pixel_size_mm", "pixel_size_um")
     pixel_scale = 1000
     # This project also writes 999 and 9999 where nothing was noted. Per column, because
     # elsewhere either number could be a measurement.
     column_placeholders: ClassVar[dict[str, frozenset]] = dict.fromkeys(
-        ("ship", "bottomdepth", "tot_vol", "duration", "ship_speed", "nb_jar", "max_mesh", "zmax"),
+        ("ship", "bottomdepth", "tot_vol", "duration", "ship_speed", "nb_jar", "max_mesh", "zmax", "zmin"),
         frozenset({"999", "9999"}),
     )
+
+    def _record(self, row):
+        record = super()._record(row)
+        # The depths of the object carry the same placeholders as the sample's columns.
+        for key in ("Depth_min", "Depth_max"):
+            if record.get(key) in (999, 9999):
+                record[key] = None
+        return record
 
     def _time_of_day(self, objtime):
         # Nearly every sample of the project says 12:00:00: entered where no time was noted.
@@ -422,6 +440,9 @@ class FlowCamEcoTaxaMetadata(_EcoTaxaProjectMetadata):
         "project": "sampling_project",
         "mode": "acquisition_mode",
         "software": "acquisition_software",
+        "samplinggear": "sampling_gear",
+        "serialno": "instrument_serial_number",
+        "barcode": "sample_barcode",
     }
     pixel_column = ("pixel", "pixel_size_um")
 
@@ -544,7 +565,7 @@ class ZooCAMPelgasMetadata(_EcoTaxaBase):
         "sample_station": "stationid",
         "sample_depth": "bottomdepth",
         "sample_device": "sampling_gear",
-        "sample_fishingvolume": "tot_vol",
+        "sample_fishingvolume": "total_volume",
         "sample_sub_part": "sub_part",
         "process_resolution_camera_micron_par_pixel": "pixel_size_um",
     }
@@ -722,12 +743,14 @@ class ISIISEcoTaxaMetadata(_EcoTaxaBase):
             record.update(Latitude=row["latitude"], Longitude=row["longitude"], position_source=source)
         if row["depth_min"] is not None:
             depth_max = row["depth_min"] if row["depth_max"] is None else row["depth_max"]
-            record.update(Depth_min=row["depth_min"], Depth_max=depth_max, depth_source=source)
+            record.update(
+                Depth_min=row["depth_min"], Depth_max=depth_max, depth_source=f"{source}; depth recorded for the object"
+            )
         if row["objdate"]:
             record["Timestamp"] = _timestamp(row["objdate"], row["objtime"])
             record["timestamp_source"] = f"{source}; time zone not stated by the source, written as UTC"
         if row["temp"] is not None:
-            record.update(Temperature=row["temp"], temperature_source=f"ISIIS sensor value in {source}")
+            record.update(water_temperature=row["temp"], water_temperature_source=f"ISIIS sensor value in {source}")
         for column, key in self.SENSORS.items():
             record[key] = row[column]
         if any(row[column] is not None for column in self.SENSORS):

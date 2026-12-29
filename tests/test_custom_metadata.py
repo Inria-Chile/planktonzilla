@@ -99,7 +99,7 @@ def test_every_consumed_key_is_excluded(flatten):
             "Latitude": "1",
             "Longitude": "2",
             "Humidity": "3",
-            "Temperature": "4",
+            "water_temperature": "4",
             "Timestamp": "2020-01-01",
         }
     )
@@ -117,9 +117,9 @@ def test_nothing_to_add_and_malformed_json_give_the_empty_object(flatten):
 
 def test_a_column_empty_in_the_first_write_batch_takes_the_values_of_a_later_one(flatten):
     """Inferred from the first batch, a column with no value there would be typed `null`."""
-    out = flatten([json.dumps({})] * 1500 + [json.dumps({"Temperature": 4.5, "Timestamp": "2020-01-01", "ObjID": "7"})])
-    assert (out["Temperature"][-1], out["timestamp"][-1], out["ObjID"][-1]) == (4.5, "2020-01-01", "7")
-    assert out.features["Temperature"] == Value("float32")
+    out = flatten([json.dumps({})] * 1500 + [json.dumps({"water_temperature": 4.5, "Timestamp": "2020-01-01", "ObjID": "7"})])
+    assert (out["water_temperature"][-1], out["timestamp"][-1], out["ObjID"][-1]) == (4.5, "2020-01-01", "7")
+    assert out.features["water_temperature"] == Value("float32")
 
 
 def test_ensure_custom_metadata_fills_a_base_that_predates_it():

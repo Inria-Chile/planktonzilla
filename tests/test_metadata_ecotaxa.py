@@ -318,7 +318,7 @@ def test_isiis_joins_on_measurements(tmp_path, monkeypatch):
 
     found, missing = records(source, ["/a/21.png", "/a/22.png"])
     assert found["ObjID"] == "21" and found["ecotaxa_objid"] == 336400000001 and found["ecotaxa_project"] == 3364
-    assert found["Temperature"] == 26.45 and "temperature_source" in found
+    assert found["water_temperature"] == 26.45 and "water_temperature_source" in found
     assert (found["Depth_min"], found["Depth_max"]) == (1.96, 1.96)
     assert found["Timestamp"] == "2019-05-02T10:15:30+00:00"
     assert missing == {"ObjID": "22"}

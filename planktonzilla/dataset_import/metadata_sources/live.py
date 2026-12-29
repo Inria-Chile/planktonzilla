@@ -135,7 +135,7 @@ def read_header_archive(path: Path) -> dict[str, str | None]:
 
 
 def parse_ifcb_hdr(text: str) -> dict:
-    """``{"Temperature": ..., "Humidity": ...}`` from a legacy IFCB ``.hdr``, as far as it records them."""
+    """``{"instrument_temperature": ..., "Humidity": ...}`` from a legacy IFCB ``.hdr``, as far as it records them."""
     lines = text.splitlines()
     for index, line in enumerate(lines[:-1]):
         if "Temp Humidity" in line:
@@ -144,7 +144,7 @@ def parse_ifcb_hdr(text: str) -> dict:
             if len(values) < len(names):
                 values = lines[index + 1].replace('"', "").split()
             mapping = dict(zip(names, values))
-            found = {"Temperature": _number(mapping.get("Temp")), "Humidity": _number(mapping.get("Humidity"))}
+            found = {"instrument_temperature": _number(mapping.get("Temp")), "Humidity": _number(mapping.get("Humidity"))}
             return {name: value for name, value in found.items() if value is not None}
     return {}
 
@@ -166,8 +166,8 @@ def read_mvco_temperature(path: Path) -> dict[str, float]:
 class WHOIMetadata(MetadataExtractor):
     """Per bin: time and position from the dashboard export, Temp/Humidity from the ``.hdr``.
 
-    ``Temperature`` and ``Humidity`` are the instrument's own header values, as published.
-    The MVCO water temperature of the sampling day is the extra ``water_temperature``.
+    ``instrument_temperature`` and ``Humidity`` are the instrument's own header values.
+    ``water_temperature`` is the MVCO daily value of the sampling day.
     """
 
     metadata_urls = (WHOI_EXPORT_URL, MVCO_TEMPERATURE_URL)
@@ -304,8 +304,8 @@ class WHOIMetadata(MetadataExtractor):
         if header:
             values = parse_ifcb_hdr(header)
             record.update(values)
-            if "Temperature" in values:
-                record["temperature_source"] = "IFCB instrument .hdr, per bin"
+            if "instrument_temperature" in values:
+                record["instrument_temperature_source"] = "IFCB instrument .hdr, per bin"
         if row is None:
             return record
 
@@ -313,6 +313,8 @@ class WHOIMetadata(MetadataExtractor):
             value = _number(row.get(source))
             if value is not None:
                 record[column] = value
+        if "Depth" in record:
+            record["depth_source"] = "per bin in the IFCB dashboard export (MVCO, a fixed installation)"
         if "Latitude" in record:
             record["position_source"] = "MVCO station coordinates, per bin in the IFCB dashboard export"
 
@@ -437,7 +439,7 @@ class JEDIOceansMetadata(MetadataExtractor):
                     )
                     low, high = JEDI_PLAUSIBLE_TEMPERATURE
                     if low <= temperature <= high:
-                        record.update(Temperature=temperature, temperature_source=source)
+                        record.update(water_temperature=temperature, water_temperature_source=source)
                     low, high = JEDI_PLAUSIBLE_SALINITY
                     # The salinity is computed from the conductivity, so the two are kept or left out together.
                     if low <= salinity <= high:
@@ -490,6 +492,7 @@ class JEDIOceansMetadata(MetadataExtractor):
             "Longitude": row["decimal_longitude"],
             "Depth_min": row["minimum_depth_in_meters"],
             "Depth_max": row["maximum_depth_in_meters"],
+            "depth_source": "fixed installation depth of the observatory, constant for all images (JEDI metadata CSV)",
             "position_source": "fixed observatory position and depth, constant for all images (JEDI metadata CSV)",
             "event_date": row["event_date"],
             "collection_code": row["collection_code"],
@@ -566,10 +569,10 @@ TARA_ENVIRONMENT_URL = (
 # EcoTaxa sample column -> key of the record. Nothing else of a sample is kept: its other
 # columns name the people who sampled and scanned it, or are free text.
 TARA_SAMPLE_COLUMNS = {
-    "stationid": "station",
+    "stationid": "stationid",
     "ship": "ship",
     "barcode": "sample_barcode",
-    "net_type": "net_type",
+    "net_type": "sampling_gear",
     "net_mesh": "net_mesh_um",
     "net_mesh_um": "net_mesh_um",
     "net_surf": "net_surface",
@@ -620,7 +623,7 @@ def environment_values(barcode: str, environment: dict[str, dict]) -> dict:
         return {}
     record: dict = {}
     for name, quantity, unit, methods, source_key in (
-        ("Temperature", "temperature", "degree-celsius", TARA_TEMPERATURE_METHODS, "temperature_source"),
+        ("water_temperature", "temperature", "degree-celsius", TARA_TEMPERATURE_METHODS, "water_temperature_source"),
         ("salinity", "salinity", "practical-salinity-unit", TARA_SALINITY_METHODS, "salinity_source"),
     ):
         for method in methods:
@@ -698,7 +701,7 @@ class TaraPacificMetadata(MetadataExtractor):
                 record = self._object_record(row, project_id, instrument)
                 if sample:
                     record.update(contexts[sample])
-                    matched_environment += "Temperature" in contexts[sample]
+                    matched_environment += "water_temperature" in contexts[sample]
                 listed.add(str(row["objid"]))
                 yield str(row["objid"]), record
             if rows and not tally["sample"]:
@@ -764,7 +767,7 @@ class TaraPacificMetadata(MetadataExtractor):
         record = {
             "ObjID": str(row["objid"]),
             "orig_id": row.get("orig_id"),
-            "ecotaxa_project": str(project_id),
+            "ecotaxa_project": int(project_id),
             "instrument": instrument,
         }
         for source, column in (
@@ -777,6 +780,8 @@ class TaraPacificMetadata(MetadataExtractor):
                 record[column] = str(row[source])
         if "Latitude" in record:
             record["position_source"] = "EcoTaxa object record (one position per net sample)"
+        if "Depth_min" in record or "Depth_max" in record:
+            record["depth_source"] = "EcoTaxa object record (one depth range per net sample)"
 
         date = (row.get("objdate") or "").strip()
         time = (row.get("objtime") or "").strip()

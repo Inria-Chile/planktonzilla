@@ -137,14 +137,14 @@ def uvp5_records(archive: ZipFile):
             "cruise": project,
             "instrument": "UVP5",
             "uvp_model": model,
-            "pixel_size_mm": _number(pixel_size),
+            "pixel_size_um": None if _number(pixel_size) is None else round(_number(pixel_size) * 1000, 3),
         }
         latitude, longitude = _number(lat), _number(lon)
         if latitude is not None and longitude is not None:
             profile.update(Latitude=latitude, Longitude=longitude, position_source="position of the UVP5 profile")
         if when:
             profile.update(
-                Timestamp=datetime.fromisoformat(when).astimezone(timezone.utc).isoformat(),
+                Timestamp=datetime.fromisoformat(when).isoformat(),  # normalise_record converts it to UTC
                 timestamp_source="start of the UVP5 profile, not the time of the image",
             )
         profiles[sample_id] = profile
@@ -165,6 +165,7 @@ def uvp5_records(archive: ZipFile):
             orphans += 1
             profile = {"sample_id": sample_id}
         record = {**profile, "ObjID": object_id, "object_name": object_name, "Depth": _number(depth)}
+        record["depth_source"] = "measured per object during the UVP5 profile"
         volume = volumes.get((sample_id, mid))
         if volume is not None:
             # Water imaged by this profile in the 5 m bin that holds the object.
@@ -214,7 +215,7 @@ class MedPlanktonSetMetadata(MetadataExtractor):
                 record["instrument"] = instrument.group(1)
             if len(found) == 1:
                 station = next(iter(found))
-                record["sampling_station"] = station
+                record["stationid"] = station
                 if station in self.STATION_POSITIONS:
                     latitude, longitude = self.STATION_POSITIONS[station]
                     record.update(Latitude=latitude, Longitude=longitude, position_source=_NEREA_POSITION)
@@ -249,7 +250,7 @@ class DAPlanktonMetadata(MetadataExtractor):
                     Latitude=59.7807,
                     Longitude=21.3688,
                     position_source="Uto station, from the DAPlankton paper (arXiv 2402.05615), not recorded per image",
-                    sampling_station="Uto",
+                    stationid="Uto",
                     sampling_period="2020-07/2020-08",
                 )
             yield self.metadata_key(original_path), record
@@ -344,11 +345,11 @@ class ZooLakeMetadata(MetadataExtractor):
         for key in times:
             record = {
                 "Depth": 3.0,
-                "depth_source": "installation depth of the camera (ZooLake data paper)",
+                "depth_source": "fixed installation depth of the camera (ZooLake data paper)",
                 "Latitude": 47.36641,
                 "Longitude": 8.665154,
                 "position_source": "Greifensee monitoring platform (ZooLake data paper), fixed installation",
-                "sampling_station": "Greifensee monitoring platform",
+                "stationid": "Greifensee monitoring platform",
                 "instrument": "Dual Scripps Plankton Camera (DSPC)",
             }
             row = rows.get(key)
@@ -359,9 +360,9 @@ class ZooLakeMetadata(MetadataExtractor):
                 )
                 if row["water_time"] is not None:
                     record.update(
-                        Temperature=row["Temp"],
-                        temperature_source="platform CTD at 2.5-3.5 m, nearest in time (file zone not stated, read as UTC)",
-                        temperature_time_offset_s=int((row["water_time"] - row["time"]).total_seconds()),
+                        water_temperature=row["Temp"],
+                        water_temperature_source="platform CTD at 2.5-3.5 m, nearest in time (zone not stated, read as UTC)",
+                        water_temperature_time_offset_s=int((row["water_time"] - row["time"]).total_seconds()),
                     )
                 if row["air_time"] is not None:
                     record.update(
@@ -422,7 +423,7 @@ class PlanktonSet1Metadata(MetadataExtractor):
     MEDIANS: ClassVar[dict[str, tuple[str, int]]] = {
         "lat": ("Latitude", 6),
         "lon": ("Longitude", 6),
-        "temp": ("Temperature", 3),
+        "temp": ("water_temperature", 3),
         "sal": ("salinity", 3),
         "chl": ("chlorophyll", 4),
         "irradiance": ("irradiance", 9),
@@ -489,7 +490,7 @@ class PlanktonSet1Metadata(MetadataExtractor):
                 transect=row["transects"][0] if len(row["transects"]) == 1 else None,
                 position_source="ISIIS vehicle, median of the image's minute (BCO-DMO 654159)",
                 depth_source="ISIIS vehicle, range over the image's minute (BCO-DMO 654159)",
-                temperature_source="ISIIS vehicle, median of the image's minute (BCO-DMO 654159)",
+                water_temperature_source="ISIIS vehicle, median of the image's minute (BCO-DMO 654159)",
             )
             minutes[row["minute"]] = record
         return minutes

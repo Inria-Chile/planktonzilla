@@ -238,9 +238,9 @@ def test_an_edited_crosswalk_reaches_the_next_build(tmp_path):
     source = _source(tmp_path, tables_dir, crosswalk)
     _write_jpg_in(source.imagefolder_dir / "copepoda" / "40_1.jpg")
     source.ensure_metadata()
-    assert source.metadata_for(["/copepoda/40_1.jpg"])[0]["Latitude"] == "35.42534327"
+    assert source.metadata_for(["/copepoda/40_1.jpg"])[0]["Latitude"] == 35.42534327
 
     crosswalk.write_text(_CROSSWALK_FIXTURE.read_text().replace("35.42534327", "36.5"))
     source.ensure_metadata()
 
-    assert source.metadata_for(["/copepoda/40_1.jpg"])[0]["Latitude"] == "36.5"
+    assert source.metadata_for(["/copepoda/40_1.jpg"])[0]["Latitude"] == 36.5

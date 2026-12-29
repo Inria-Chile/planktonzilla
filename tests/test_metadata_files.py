@@ -146,7 +146,7 @@ def test_medplanktonset_station_of_each_roi(tmp_path):
     assert (named["Latitude"], named["Longitude"]) == (40.8083, 14.25)
     assert "NEREA" in named["position_source"]
     assert named["instrument"] == "IFCB181"
-    assert unplaced["sampling_station"] == "Torre del Greco"
+    assert unplaced["stationid"] == "Torre del Greco"
     assert not {"Latitude", "Longitude", "position_source", "Depth", "ObjID"} & set(unplaced)
 
 
@@ -244,16 +244,16 @@ def test_zoolake_times_depth_platform_and_sensors(tmp_path):
     assert after["Timestamp"] == "2018-10-28T01:30:00+00:00"
     assert summer["Depth"] == 3.0
     assert (summer["Latitude"], summer["Longitude"]) == (47.36641, 8.665154)
-    assert summer["Temperature"] == 12.5
-    assert summer["temperature_time_offset_s"] == 270
+    assert summer["water_temperature"] == 12.5
+    assert summer["water_temperature_time_offset_s"] == 270
     assert summer["air_relative_humidity"] == 80.6
     assert "Humidity" not in summer
     assert "area" not in summer
     # The CTD cast is almost four hours away; the weather row has no air temperature.
-    assert "Temperature" not in winter and "temperature_source" not in winter
+    assert "water_temperature" not in winter and "water_temperature_source" not in winter
     assert winter["air_relative_humidity"] == 70
     assert "air_temperature" not in winter
-    assert "Temperature" not in before and "air_relative_humidity" not in before
+    assert "water_temperature" not in before and "air_relative_humidity" not in before
 
 
 def test_zoolake_fails_without_features_tables(tmp_path):
@@ -290,7 +290,7 @@ def test_planktonset_joins_the_minute_and_converts_the_clock(tmp_path):
     assert joined["Timestamp"] == "2014-06-07T03:41:05.254000+00:00"
     assert (joined["Depth_min"], joined["Depth_max"]) == (45.0, 54.0)
     assert joined["Latitude"] == 24.343
-    assert joined["Temperature"] == 26.7
+    assert joined["water_temperature"] == 26.7
     assert joined["transect"] == "OST14-L1"
     assert "irradiance" not in joined and "Humidity" not in joined
     assert set(unmatched) == {"Timestamp", "timestamp_source", "instrument", "cruise"}

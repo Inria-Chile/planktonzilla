@@ -272,7 +272,8 @@ rows over from a base names the rows the table was applied to. The line stays wi
 - **Row order.** Published: GlobalUVP5Net, PlanktoScope, SykeIFCB2022 and PlanktonSet 1.0 first, then the other
   eleven sources alphabetically. A build: the order of the registry.
 - **Columns.** Published: 28. A build: 31 (`license`, `license_url` and `custom_metadata` were added since), in
-  another order.
+  another order. The published `Temperature` is `water_temperature` in a build and holds water temperature
+  only (KI-42).
 - **`original_path`.** The published values keep the split directory for Lensless and Zoolake and are a bare
   file name for GlobalUVP5Net; a build writes `/<class>/<file>` for every source. 7,438,809 rows (42.7%).
 - **`timestamp`.** Published: 3,561,936 WHOI rows and 4 PlanktoScope rows, as dates. A build also fills it from
@@ -1194,7 +1195,7 @@ class names.
   them, which section 2.1 describes as EcoTaxa metadata for some sources and curation by experts for the
   others, is in no code of the repository and cannot be run again. The dataset has no column for the
   viability the section mentions: a living object is one whose `root_class` is `living`.
-- `Temperature` and `Humidity` are filled for WHOI alone, from the header of each IFCB sample bin: readings
+- In the published dataset (a build differs, KI-42), `Temperature` and `Humidity` are filled for WHOI alone, from the header of each IFCB sample bin: readings
   the instrument records with the bin. Table 4 describes the first as "Water temperature at sampling
   location"; its values run from −65.5 to 94.6, 41,922 of them below −2 and 4,948 above 35. The text of
   section 2.1 calls the sixth variable salinity, which exists in no column. Position is known for 74.6% of the

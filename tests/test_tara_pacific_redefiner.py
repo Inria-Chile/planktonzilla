@@ -188,13 +188,13 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
     assert first["Depth_min"] == pytest.approx(0.0)
     assert first["Depth_max"] == pytest.approx(1.0)
     # objdate refined by objtime into one ISO timestamp.
-    assert first["timestamp"] == "2016-06-09T09:40:00"
+    assert first["timestamp"] == "2016-06-09T09:40:00+00:00"
     # The taxonomy join still happened, keyed on the class dir.
     assert first["Class"] == "copepoda"
     # The facts only this source has, sorted by key.
     custom = json.loads(first["custom_metadata"])
     assert list(custom) == sorted(custom)
-    assert (custom["ecotaxa_project"], custom["orig_id"]) == ("11292", "tara_pacific_2016_i00oa10_d_hsn_330_tot_1_36")
+    assert (custom["ecotaxa_project"], custom["orig_id"]) == (11292, "tara_pacific_2016_i00oa10_d_hsn_330_tot_1_36")
     assert custom["sample_barcode"] == "g100017334" and custom["instrument"] and custom["position_source"]
 
     # A row with a date but no time keeps the bare date rather than inventing midnight.

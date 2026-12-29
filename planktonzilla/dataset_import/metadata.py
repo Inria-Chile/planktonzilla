@@ -17,12 +17,19 @@ consolidated dataset; every other key ends up in ``custom_metadata``. A value th
 source does not record is left out (never guessed); a value that does not come from the
 source's own record of that image says so in ``custom_metadata`` (for example
 ``position_source``).
+
+Every record passes through :func:`normalise_record` before it is cached, so that a field
+means the same thing, in the same format, whichever source it comes from.
+``water_temperature`` is the water's; what an instrument records about its own
+temperature is ``instrument_temperature``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -30,6 +37,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlsplit
@@ -45,8 +53,56 @@ logger = get_pylogger(__name__)
 
 # Record keys that the build turns into columns of the consolidated dataset.
 CONSUMED_KEYS = frozenset(
-    {"ObjID", "BinID", "Depth", "Depth_max", "Depth_min", "Latitude", "Longitude", "Humidity", "Temperature", "Timestamp"}
+    {
+        "ObjID",
+        "BinID",
+        "Depth",
+        "Depth_max",
+        "Depth_min",
+        "Latitude",
+        "Longitude",
+        "Humidity",
+        "water_temperature",
+        "Timestamp",
+    }
 )
+
+# Fields that are finite numbers wherever they are published, and the range each must be in.
+NUMERIC_FIELDS = (
+    "Latitude",
+    "Longitude",
+    "Depth",
+    "Depth_min",
+    "Depth_max",
+    "water_temperature",
+    "Humidity",
+    "instrument_temperature",
+)
+NUMERIC_RANGES = {
+    "Latitude": (-90.0, 90.0),
+    "Longitude": (-180.0, 180.0),
+    "Depth": (0.0, math.inf),
+    "Depth_min": (0.0, math.inf),
+    "Depth_max": (0.0, math.inf),
+    "water_temperature": (-2.0, 40.0),
+    "Humidity": (0.0, 100.0),
+    "instrument_temperature": (-50.0, 100.0),
+}
+# Written where no depth was measured. The negative ones (-999, -9999) are out of range anyway.
+DEPTH_PLACEHOLDERS = frozenset({99999.0, 999999.0})
+ASSUMED_UTC = "assumed UTC"
+
+# A key of `custom_metadata` that describes values -> the fields it describes.
+_DESCRIBES = {
+    "position_source": ("Latitude", "Longitude"),
+    "depth_source": ("Depth", "Depth_min", "Depth_max"),
+    "water_temperature_source": ("water_temperature",),
+    "water_temperature_time_offset_s": ("water_temperature",),
+    "instrument_temperature_source": ("instrument_temperature",),
+    "timestamp_source": ("Timestamp",),
+    "timestamp_timezone": ("Timestamp",),
+}
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}(:?\d{2})?)?)?")
 
 _WRITE_BATCH = 200_000
 
@@ -81,6 +137,89 @@ def _not_the_file(path: Path, name: str) -> str | None:
     if name.endswith(".zip") and not zipfile.is_zipfile(path):
         return "the answer is not a zip file"
     return None
+
+
+def finite_number(value) -> float | None:
+    """``value`` as a finite float, or None when it is not one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _normal_timestamp(value) -> tuple[str | None, bool]:
+    """``(timestamp, whether UTC was assumed)``; the timestamp is None when ``value`` is not one.
+
+    A date stays a date: no time of day is made up for it.
+    """
+    if hasattr(value, "isoformat"):
+        value = value.isoformat()
+    if not isinstance(value, str) or not (match := _TIMESTAMP.fullmatch(value.strip())):
+        return None, False
+    try:
+        if match.group(1) is None:
+            return date.fromisoformat(match.group(0)).isoformat(), False
+        when = datetime.fromisoformat(match.group(0))
+        if when.tzinfo is None:
+            return when.replace(tzinfo=UTC).isoformat(), True
+        return when.astimezone(UTC).isoformat(), False
+    except (ValueError, OverflowError):
+        return None, False
+
+
+def normalise_record(record: dict, dropped: Counter | None = None) -> dict:
+    """``record`` as it is published: blank values left out, shared fields in one format and range.
+
+    :data:`NUMERIC_FIELDS` become finite floats within :data:`NUMERIC_RANGES` or are left
+    out; a position is kept only as a pair that is not 0/0; a ``Depth_max`` above
+    ``Depth_min`` is the only one kept. ``Timestamp`` becomes ``YYYY-MM-DD`` or
+    ``YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00``; a time without a zone is taken as UTC and
+    ``timestamp_timezone`` says so. A description (``position_source``, ...) of values that
+    are all left out goes with them. Every other key is left as it is.
+
+    Args:
+        record: The record as an extractor yields it.
+        dropped: Counts, by field, the values that were left out although something was written.
+    """
+    out = {name: value for name, value in record.items() if not _is_blank(value)}
+
+    def drop(name: str) -> None:
+        if out.pop(name, None) is not None and dropped is not None:
+            dropped[name] += 1
+
+    for name in NUMERIC_FIELDS:
+        if name not in out:
+            continue
+        number = finite_number(out[name])
+        low, high = NUMERIC_RANGES[name]
+        if number is None or not low <= number <= high or (name.startswith("Depth") and number in DEPTH_PLACEHOLDERS):
+            drop(name)
+        else:
+            out[name] = number
+
+    position = (out.get("Latitude"), out.get("Longitude"))
+    if None in position or position == (0.0, 0.0):
+        drop("Latitude")
+        drop("Longitude")
+    if "Depth_min" in out and "Depth_max" in out and out["Depth_min"] > out["Depth_max"]:
+        drop("Depth_max")
+
+    if "Timestamp" in out:
+        timestamp, assumed = _normal_timestamp(out["Timestamp"])
+        if timestamp is None:
+            drop("Timestamp")
+        else:
+            out["Timestamp"] = timestamp
+            if assumed:
+                out["timestamp_timezone"] = ASSUMED_UTC
+
+    for key, fields in _DESCRIBES.items():
+        if any(name in record for name in fields) and not any(name in out for name in fields):
+            out.pop(key, None)
+    return out
 
 
 # Counting what the services answered
@@ -309,7 +448,8 @@ class MetadataExtractor:
             listed so that the pre-flight can probe them.
     """
 
-    metadata_version: ClassVar[int] = 1
+    # 2: records are normalised, and the water's and the instrument's temperature are apart.
+    metadata_version: ClassVar[int] = 2
     file_name_timestamps: ClassVar[bool] = True
     metadata_urls: ClassVar[tuple[str, ...]] = ()
 
@@ -411,6 +551,7 @@ class MetadataExtractor:
         logger.info(f"Extracting the metadata of {type(self).__name__}.")
 
         rows = 0
+        dropped: Counter = Counter()
         keys: list[str] = []
         records: list[str] = []
         with pq.ParquetWriter(tmp, schema) as writer:
@@ -421,7 +562,7 @@ class MetadataExtractor:
                 records.clear()
 
             for key, record in self.extract_metadata(context):
-                clean = {name: value for name, value in record.items() if not _is_blank(value)}
+                clean = normalise_record(record, dropped)
                 keys.append(str(key))
                 records.append(json.dumps(clean, sort_keys=True, ensure_ascii=False, allow_nan=False, default=_plain))
                 rows += 1
@@ -434,6 +575,9 @@ class MetadataExtractor:
             raise MetadataError(f"{type(self).__name__}: the metadata extraction yielded no record")
         os.replace(tmp, path)
         logger.info(f"{type(self).__name__}: metadata of {rows:,} images written to {path}.")
+        if dropped:
+            counts = ", ".join(f"{name}: {count:,}" for name, count in sorted(dropped.items()))
+            logger.warning(f"{type(self).__name__}: values left out as unusable, by field: {counts}.")
         if self.fetch_report.requests:
             self.fetch_report.log(type(self).__name__)
         return path

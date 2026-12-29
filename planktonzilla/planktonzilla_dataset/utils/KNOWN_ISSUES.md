@@ -52,8 +52,8 @@ KI-16..25 are **code behavior**, KI-8..13 are **data** defects in the taxonomy t
 KI-34..37 are **data** questions that the curation of the table on 2026-12-12 left for the
 taxonomists, KI-14..15 are **source-license** questions, and KI-26 is a **data** defect in a
 source's own sidecar tables; KI-27 through KI-30, KI-32, KI-33, KI-38 and KI-39 are decision logs
-like KI-24, and KI-40 is a **data** difference between a from-scratch build and the published
-dataset.
+like KI-24, and KI-40 and KI-42 are **data** differences between a from-scratch build and the
+published dataset.
 Numbers are never reused or renumbered — commits, code comments and tests cite them.
 
 **This file lists only what is still open.** Nine resolved entries — KI-11, KI-17..KI-23 and
@@ -98,6 +98,7 @@ otherwise.
 | KI-38 | decision log | none (same rows) | Fairdata moved its Download API and asks for a solved proof-of-work challenge; the resolver solves it, and no longer takes a partial package |
 | KI-39 | decision log | none (same rows) | a build takes every source's raw files from the Hub backup of the sources, pinned by checksum to one commit; the publishers are the fallback |
 | KI-40 | open, documented | none (17M) / MEDIUM on a rebuild of `global_uvp5` | the deposit's UVP5 depths are 1.2 m deeper than the published ones |
+| KI-42 | open, documented | schema (a build or a spliced base) | `Temperature` is now `water_temperature` and holds water only; the instrument's reading is `custom_metadata.instrument_temperature` |
 
 Two obligations belong to archived entries but are **still open**, and are restated here so
 archiving cannot bury them:
@@ -1982,6 +1983,53 @@ it downloads from the publishers, and stops under `raw_files_from=backup_only`. 
 `configs/backup_sources.yaml` and the documentation now name `project-oceania/`, and `ensure_repo`
 refuses a name that answers as another repo. Deleting the empty repo is left to its owner. Entries
 above that name `mofomo/` mean the repo now at `project-oceania/`.
+
+## KI-42 — `Temperature` became `water_temperature`: the schema differs from the published dataset
+
+**The published `planktonzilla-17M`** has a column `Temperature`. It is filled for `whoi` alone, with
+the `Temp` of each IFCB sample bin's `.hdr`: a reading the instrument records about itself (values
+from −65.5 to 94.6), not the temperature of the water. The published dataset is unchanged.
+
+**A build** has `water_temperature` instead, and it holds water temperature only, in [−2, 40] °C. For
+`whoi` it is the MVCO daily value of the sampling day. The instrument's reading is
+`custom_metadata.instrument_temperature` (with `instrument_temperature_source`), in [−50, 100].
+`Humidity` stays a column, unchanged: like that reading, it is the **instrument's**, not the
+environment's.
+
+**A base that has `Temperature`** is migrated when it is loaded
+(`make_planktonzilla.migrate_water_temperature`, also run by `pz_update_planktonzilla`): the column is
+renamed, and so are the `temperature_source` and `temperature_time_offset_s` keys of the other sources
+(a value outside [−2, 40] is left out, with those keys); for `whoi` rows the old value moves to `custom_metadata.instrument_temperature` (dropped when
+outside its range) and `water_temperature` comes from `custom_metadata.water_temperature`, else null.
+The published base has no `custom_metadata`, so **splicing into it leaves `water_temperature` null for
+every carried `whoi` row**; rebuild `whoi` to fill it. The migration renames and moves only: rows
+carried from a base built before this change keep their other `custom_metadata` keys and formats until
+their source is rebuilt. Publish the result on a `push_revision`.
+
+**Shared format.** Every extracted record passes `dataset_import.metadata.normalise_record`: finite
+numbers in range or nothing; a position only as a pair other than 0/0; no depth placeholders or
+negative depths; `Timestamp` as `YYYY-MM-DD` or `...THH:MM:SS[.ffffff]+00:00`, with
+`custom_metadata.timestamp_timezone = "assumed UTC"` where no zone is stated; `depth_source` beside
+every depth. `metadata_version` is 2, so cached tables are extracted again.
+
+Paper code (`planktonzilla/paper`) reads either column name; the statements it and
+`docs/REPRODUCING_THE_PAPER.md` make about `Temperature` are about the published dataset.
+
+**`custom_metadata` keys renamed to one name:** `station`/`sampling_station` → `stationid`;
+`net_type`/`samplinggear` → `sampling_gear`; `pixel_size_mm` → `pixel_size_um` (×1000);
+`temperature_time_offset_s` → `water_temperature_time_offset_s`; and the names the Tara Pacific code
+already gave the same EcoTaxa columns: `tot_vol` → `total_volume`, `tot_vol_qc` → `total_volume_qc`,
+`net_mesh` → `net_mesh_um`, `net_surf` → `net_surface`, `tow_nb` → `tow_number`, `duration` →
+`net_duration`, `barcode` → `sample_barcode`; FlowCam `serialno` → `instrument_serial_number`.
+`ecotaxa_project` is an integer everywhere.
+
+**Left apart, because nothing shows they are the same quantity or unit:** `cruise` / `cruise_name`;
+`sampling_project` / `program`; `min_mesh`, `max_mesh` / `minimum_mesh`, `maximum_mesh` /
+`sieve_min_um`, `sieve_max_um`; `imaged_volume` / `fluid_volume_imaged` / `volimage` / `ml_analyzed`;
+`net_surface` / `net_surface_m2` / `gear_net_opening`; `instrument_id` / `instrument_serial_number`;
+`celltype` / `flow_cell_type`; FREPJ's `site`, `site_name` / `stationid`; MedPlanktonSet's
+`sampling_depth` ("surface", no number). The unit of `total_volume` is not verified to be the same in
+PlanktoScope as in the net-sampled sources.
 
 ## KI-14 — `whoi` is recorded as `mit`, the license of a *code* repository
 

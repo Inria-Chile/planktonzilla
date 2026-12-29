@@ -49,6 +49,7 @@ Prerequisites:
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from collections import Counter
@@ -75,7 +76,7 @@ from tqdm import tqdm
 
 from planktonzilla.dataset_import import source_backup
 from planktonzilla.dataset_import.dataset_importer import resolve_imagefolder_glob
-from planktonzilla.dataset_import.metadata import CONSUMED_KEYS, FetchReport
+from planktonzilla.dataset_import.metadata import ASSUMED_UTC, CONSUMED_KEYS, FetchReport
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset.timestamps import extract_path_timestamp, merge_timestamp
 from planktonzilla.utils.logger import get_pylogger
@@ -241,6 +242,18 @@ _CONSUMED_METADATA_KEYS = CONSUMED_KEYS
 _METADATA_BATCH = 200_000
 
 
+def _flag_assumed_utc(custom_metadata: str) -> str:
+    """``custom_metadata`` saying that the zone of its row's capture time was assumed.
+
+    Unchanged when the source states the zone, as the ``sample_time`` of the IFCB export does.
+    """
+    extra = orjson.loads(custom_metadata or constants.EMPTY_CUSTOM_METADATA)
+    if re.search(r"(Z|[+-]\d{2}:?\d{2})$", str(extra.get("sample_time", ""))):
+        return custom_metadata
+    extra["timestamp_timezone"] = ASSUMED_UTC
+    return json.dumps(extra, sort_keys=True, ensure_ascii=False)
+
+
 class RedefineDataset:
     """Assign taxonomy, external IDs and metadata to a source dataset.
 
@@ -272,7 +285,7 @@ class RedefineDataset:
         self.metadata_cols_final = [
             "Latitude",
             "Humidity",
-            "Temperature",
+            "water_temperature",
             "Longitude",
             "ObjID",
             "Depth_max",
@@ -345,7 +358,7 @@ class RedefineDataset:
                 example["Depth_max"] = np.float32(d_max) if d_max not in (None, "") else None
                 example["Depth_min"] = np.float32(d_min) if d_min not in (None, "") else None
 
-            for col in ["Latitude", "Humidity", "Temperature", "Longitude"]:
+            for col in ["Latitude", "Humidity", "water_temperature", "Longitude"]:
                 v = md.get(col)
                 example[col] = np.float32(v) if v not in (None, "") else None
 
@@ -394,11 +407,21 @@ class RedefineDataset:
         arrow = ds.select_columns(["original_path", "timestamp"]).with_format("arrow")[:]
         paths = arrow["original_path"].to_pylist()
         recorded = arrow["timestamp"].to_pylist()
+        custom = None
+        if constants.CUSTOM_METADATA_COL in order:
+            column = ds.select_columns([constants.CUSTOM_METADATA_COL]).with_format("arrow")[:]
+            custom = column[constants.CUSTOM_METADATA_COL].to_pylist()
+        flagged = 0
 
         merged, outcomes, patterns = [], Counter(), Counter()
-        for path, current in zip(paths, recorded):
+        for row, (path, current) in enumerate(zip(paths, recorded)):
             derived, pattern = extract_path_timestamp(path)
             value, outcome = merge_timestamp(current, derived)
+            # An epoch is UTC by definition; the other names state no zone.
+            if custom is not None and outcome in ("filled", "refined") and pattern != "spc-epoch-us":
+                flagged_row = _flag_assumed_utc(custom[row])
+                flagged += flagged_row != custom[row]
+                custom[row] = flagged_row
             merged.append(value)
             outcomes[outcome] += 1
             if pattern:
@@ -425,6 +448,8 @@ class RedefineDataset:
             )
 
         ds = ds.remove_columns("timestamp").add_column("timestamp", merged)
+        if flagged:
+            ds = ds.remove_columns(constants.CUSTOM_METADATA_COL).add_column(constants.CUSTOM_METADATA_COL, custom)
         # add_column appends, and the frozen artifact has a fixed column order.
         return ds.select_columns(order)
 
@@ -476,7 +501,7 @@ class RedefineDataset:
         if "plankton" in features:
             features["plankton"] = Value("bool")
 
-        for c in ["Latitude", "Longitude", "Temperature", "Humidity", "Depth_max", "Depth_min"]:
+        for c in ["Latitude", "Longitude", "water_temperature", "Humidity", "Depth_max", "Depth_min"]:
             if c in features:
                 features[c] = Value("float32")
 

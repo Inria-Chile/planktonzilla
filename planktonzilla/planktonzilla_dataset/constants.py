@@ -248,7 +248,7 @@ IDENTITY_COLS = ("dataset", "original_label", "original_path")
 METADATA_COLS = (
     "Latitude",
     "Humidity",
-    "Temperature",
+    "water_temperature",
     "Longitude",
     "ObjID",
     "Depth_max",

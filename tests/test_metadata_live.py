@@ -129,9 +129,9 @@ def test_whoi_record_and_cached_headers(tmp_path):
 
     record = records[f"{_BIN}_00002"]
     assert (record["BinID"], record["Timestamp"], record["Latitude"], record["Depth"]) == (_BIN, "2006-10-07", 41.325, 0.0)
-    assert (record["Temperature"], record["Humidity"], record["water_temperature"]) == (19.05, 14.76, 18.21)
+    assert (record["instrument_temperature"], record["Humidity"], record["water_temperature"]) == (19.05, 14.76, 18.21)
     assert record["bin_tags"] == "reagent_damaged"
-    assert record["temperature_source"] and record["position_source"] and record["water_temperature_source"]
+    assert record["instrument_temperature_source"] and record["position_source"] and record["water_temperature_source"]
     assert session.seen.count(live.WHOI_HDR_URL.format(bin_id=_BIN)) == 1
 
     _, again = _run(extractor, {})  # everything comes from the cache
@@ -213,13 +213,13 @@ def test_jedi_times_are_utc_and_the_sensor_is_joined(tmp_path):
 
     first = records[extractor.metadata_key("/LClass_a/20141001_131452.622.0.png")]
     assert first["Timestamp"] == "2014-10-01T04:14:52.622000+00:00"
-    assert (first["Temperature"], first["salinity"], first["conductivity"]) == (23.203, 34.123, 50.059)
-    assert first["temperature_source"] and first["position_source"]
+    assert (first["water_temperature"], first["salinity"], first["conductivity"]) == (23.203, 34.123, 50.059)
+    assert first["water_temperature_source"] and first["position_source"]
     assert "ObjID" not in first
     # No sample near 14:00 UTC: the value is left out.
-    assert "Temperature" not in records["LClass_b/20141001_230000.000.0"]
+    assert "water_temperature" not in records["LClass_b/20141001_230000.000.0"]
     spike = records["LClass_b/20141002_130000.000.0"]
-    assert spike["Temperature"] == 20.068
+    assert spike["water_temperature"] == 20.068
     # The archive names one class folder with a trailing underscore the CSV does not have.
     assert extractor.metadata_key("/LClass_a_/20141001_131452.622.0.png") in records
     assert "salinity" not in spike and "conductivity" not in spike
@@ -349,12 +349,12 @@ def test_tara_record_and_no_annotator_names(tmp_path):
     record = records["134400000001"]
     assert (record["ObjID"], record["ecotaxa_project"], record["Timestamp"]) == (
         "134400000001",
-        "1344",
+        1344,
         "2016-09-01T10:20:30",
     )
     assert (record["Latitude"], record["Depth_max"]) == ("-23.4212", "0.16")
-    assert (record["Temperature"], record["station"], record["net_mesh_um"]) == (23.09845, "i06oa053", "333")
-    assert "underway-tsg" in record["temperature_source"]
+    assert (record["water_temperature"], record["stationid"], record["net_mesh_um"]) == (23.09845, "i06oa053", "333")
+    assert "underway-tsg" in record["water_temperature_source"]
     assert "salinity" not in record and "net_duration" not in record
     assert not any("somebody" in str(value) for value in record.values())
     cached = "".join(path.read_text() for path in (tmp_path / "metadata_sources").rglob("*.json"))
@@ -383,7 +383,7 @@ def test_match_sample(orig_id, expected):
         # Some bins have the header line and no value line.
         ('"Temp Humidity BinarizeThresh"\r\n', {}),
         # A value line without commas is split on blanks.
-        ('"Temp Humidity BinarizeThresh"\r\n 32.5 10.8 40\r\n', {"Temperature": 32.5, "Humidity": 10.8}),
+        ('"Temp Humidity BinarizeThresh"\r\n 32.5 10.8 40\r\n', {"instrument_temperature": 32.5, "Humidity": 10.8}),
         ('"Temp Humidity BinarizeThresh"\r\n" n/a"," 10.8"," 40"\r\n', {"Humidity": 10.8}),
     ],
 )
@@ -424,7 +424,7 @@ def test_whoi_reads_the_backups_copies_and_asks_the_dashboard_only_for_the_rest(
     records, session = _run(extractor, {live.WHOI_HDR_URL.format(bin_id=new): b"Temp Humidity\n21, 31\n"})
 
     assert session.seen == [live.WHOI_HDR_URL.format(bin_id=new)]
-    assert sorted(record["Temperature"] for record in records.values()) == [20.0, 21.0]
+    assert sorted(record["instrument_temperature"] for record in records.values()) == [20.0, 21.0]
 
 
 def test_whoi_header_cache_keeps_the_line_ends_the_dashboard_serves(tmp_path):
