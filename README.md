@@ -1018,6 +1018,11 @@ If a checkpoint holds a `scaler.pt`, the run that wrote it trained in fp16. Resu
 until [#131](https://github.com/Inria-Chile/planktonzilla/pull/131) the `precision` key had no effect, and a
 run on a GPU trained in fp16 by default even if its log says bf16 or fp32.
 
+`model_push_to_hub=true` uploads the trained model to the Hub at the end of the run. The CLIP classifiers
+(`model.type: clip`, for example `model=vit-base-clip-224-openai`) cannot be uploaded: they have no `config.json`,
+without which `from_pretrained` cannot open a model. `pz_train` refuses such a run before it starts. Without the
+upload they train like any other model, and their checkpoints stay in the run directory.
+
 ### Configuration system
 
 Planktonzilla uses Hydra for hierarchical configuration management. You can override any configuration parameter:
