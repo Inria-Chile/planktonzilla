@@ -1,9 +1,9 @@
 {
  "format": 1,
- "repo_id": "mofomo/raw-plankton-datasets",
- "revision": "a154434e4a73a1067957a07432d300cf07632f22",
- "manifest_updated": "2026-12-17",
- "manifest_sha256": "528b8a78c371592c3fd65e9ba140849492a7c7057181fb81b79f7e187bce54b6",
+ "repo_id": "project-oceania/raw-plankton-datasets",
+ "revision": "571515d00e0eba88aab06162348da648dad80d4f",
+ "manifest_updated": "2026-12-29",
+ "manifest_sha256": "c65019c29c7032a34e8ca277c0862b537d0a560e6dc3e421d000834128a562e8",
  "sources": {
   "isiisnet": [
    {
@@ -77,6 +77,27 @@
     "sha256": "9fc1ece18258d327ae1c5a56109002125b78f03395015d8c6033bfbacc0a746f",
     "origin": "https://darchive.mblwhoilibrary.org/bitstreams/6968c380-3713-57b1-bdca-5b21e514a996/download",
     "route": "download"
+   },
+   {
+    "path": "whoi/mvco_export_metadata.csv",
+    "size": 47971820,
+    "sha256": "6cef19fa89a617e2856db706fb3ba4f2a5a30990420805ea374d5c87669e2e24",
+    "origin": "https://ifcb-data.whoi.edu/api/export_metadata/mvco",
+    "route": "sidecar"
+   },
+   {
+    "path": "whoi/mvco_daily_temperature.txt",
+    "size": 421107,
+    "sha256": "0f8b0022aeb2aa5711a3bb68ddf452d19566a841a2c2f8fcefd563d91a5ae256",
+    "origin": "https://zenodo.org/api/records/5012019/files/lno2019_syn_temp_light_data.txt/content",
+    "route": "sidecar"
+   },
+   {
+    "path": "whoi/mvco_headers.tar",
+    "size": 5212160,
+    "sha256": "5f1450c644d15b74fef45011e7470218926ffa69e9f2eddecb734af91caf8165",
+    "origin": "https://ifcb-data.whoi.edu/mvco/",
+    "route": "sidecar"
    }
   ],
   "flowcamnet": [

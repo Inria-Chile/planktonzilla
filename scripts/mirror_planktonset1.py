@@ -24,7 +24,7 @@ once to a public address and pinned in ``archive_mirrors`` of
 ``configs/dataset_import/planktonset1.yaml`` (a URL that cannot move, sha256, size): the
 importer then downloads it from there before it ever tries NCEI (KNOWN_ISSUES.md, KI-30).
 
-The Hub backup of the sources (``mofomo/raw-plankton-datasets``) is not that public
+The Hub backup of the sources (``project-oceania/raw-plankton-datasets``) is not that public
 address: it is gated, and a mirror is downloaded anonymously. What a build
 takes from the backup is an archive NCEI itself once built, pinned by its sha256, and
 the backup needs nothing from this script. ``pz_backup_sources`` does put this script's

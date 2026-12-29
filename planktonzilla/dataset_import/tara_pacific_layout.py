@@ -199,7 +199,7 @@ def class_dirs(source_name: str, path: str | Path = CLASSES_TSV) -> tuple[str, .
 # --- Manifest -> imagefolder layout ---------------------------------------------------
 
 # One image per object, named by the EcoTaxa object id. The id is the join key the
-# redefiner reads back out of `original_path` (the EcoTaxaRedefiner idiom), and it is
+# metadata step reads back out of `original_path`, and it is
 # globally unique, so no two objects can collide inside a class dir.
 IMAGE_SUFFIX = ".jpg"
 

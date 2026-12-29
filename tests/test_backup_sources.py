@@ -7,7 +7,7 @@ Network-free tests for ``planktonzilla.planktonzilla_dataset.backup_sources`` (t
 They pin:
 
   (a) the config: it inherits the build's registry intact and targets
-      mofomo/raw-plankton-datasets, public, uploading by default;
+      project-oceania/raw-plankton-datasets, public, uploading by default;
   (b) what each kind of download target contributes, against fakes and against every
       real importer the registry composes;
   (c) that downloads are byte-exact and resumable, and that a short or mixed file is
@@ -333,7 +333,7 @@ class FakeApi:
 
     def _not_found(self, path, revision):
         """The error the client raises for a path the repo does not hold, built by the client's own code."""
-        return MISSING.error(hf_hub_url("mofomo/raw-plankton-datasets", path, repo_type="dataset", revision=revision))
+        return MISSING.error(hf_hub_url("project-oceania/raw-plankton-datasets", path, repo_type="dataset", revision=revision))
 
     def create_repo(self, repo_id, *, repo_type, private, exist_ok, token):
         assert repo_type == "dataset" and exist_ok
@@ -411,13 +411,13 @@ def _backup_file(tmp_path, name, data, route="download"):
 def _cfg(tmp_path, names, **overrides):
     """A backup config with the keys of configs/backup_sources.yaml (pinned below)."""
     values = {
-        "datasets": [{"name": name, "import_name": name, "cleanup": False, "redefiner": "none"} for name in names],
+        "datasets": [{"name": name, "import_name": name, "cleanup": False} for name in names],
         "sources": "all",
         "exclude": [],
         "data_dir": str(tmp_path / "data"),
         "refresh": "reuse",
         "import_overrides": [],
-        "repo_id": "mofomo/raw-plankton-datasets",
+        "repo_id": "project-oceania/raw-plankton-datasets",
         "push_to_hub": False,
         "push_as_private": False,
         "hf_token": None,
@@ -446,7 +446,7 @@ def _with_importers(monkeypatch, importers):
 
 def test_config_targets_the_public_backup_repo_and_inherits_the_build_registry(tmp_path):
     cfg = _compose("backup_sources", [f"data_dir={tmp_path}"])
-    assert cfg.repo_id == "mofomo/raw-plankton-datasets"
+    assert cfg.repo_id == "project-oceania/raw-plankton-datasets"
     assert cfg.push_to_hub is True
     assert cfg.push_as_private is False
     assert cfg.sources == "all" and list(cfg.exclude) == []
@@ -475,13 +475,13 @@ def test_the_cli_composes_backup_sources(tmp_path, monkeypatch):
     GlobalHydra.instance().clear()
     bs.main()
     cfg = seen["cfg"]
-    assert (cfg.task_name, cfg.repo_id, cfg.dry_run) == ("backup_sources", "mofomo/raw-plankton-datasets", True)
+    assert (cfg.task_name, cfg.repo_id, cfg.dry_run) == ("backup_sources", "project-oceania/raw-plankton-datasets", True)
 
 
 REGISTRY = [
-    {"name": "whoi", "import_name": "whoi-plankton", "cleanup": True, "redefiner": "whoi"},
-    {"name": "zoolake", "import_name": "zoolake", "cleanup": False, "redefiner": "none"},
-    {"name": "frepj", "import_name": "frepj", "cleanup": False, "redefiner": "frepj"},
+    {"name": "whoi", "import_name": "whoi-plankton", "cleanup": True},
+    {"name": "zoolake", "import_name": "zoolake", "cleanup": False},
+    {"name": "frepj", "import_name": "frepj", "cleanup": False},
 ]
 
 
@@ -1484,14 +1484,36 @@ def test_root_files_are_committed_only_when_they_change(tmp_path):
 def test_ensure_repo_creates_a_public_repo_and_reports_what_it_will_not_change(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger=bs.__name__)
     api = FakeApi(tmp_path)
-    bs.ensure_repo(api, "mofomo/raw-plankton-datasets", private=False, token=None)
-    assert api.created == [("mofomo/raw-plankton-datasets", False)] and api.private is False
+    bs.ensure_repo(api, "project-oceania/raw-plankton-datasets", private=False, token=None)
+    assert api.created == [("project-oceania/raw-plankton-datasets", False)] and api.private is False
     assert not caplog.records
 
     existing = FakeApi(tmp_path, exists=True, private=True, gated="auto")
     bs.ensure_repo(existing, "o/r", private=False, token=None)
     assert existing.private is True
     assert "is private, not public" in caplog.text and "gated" in caplog.text
+
+
+def test_a_renamed_repo_is_never_created_again_under_its_old_name(tmp_path):
+    class Renamed(FakeApi):
+        def repo_info(self, repo_id, *, repo_type, token):
+            return SimpleNamespace(private=False, gated="manual", sha=self.head, id="new-owner/raw")
+
+    api = Renamed(tmp_path, exists=True)
+    with pytest.raises(ValueError, match="repo_id=new-owner/raw"):
+        bs.ensure_repo(api, "old-owner/raw", private=False, token=None)
+    assert api.created == []
+
+
+def test_a_repo_that_refuses_access_is_never_created(tmp_path):
+    class Refusing(FakeApi):
+        def repo_info(self, repo_id, *, repo_type, token):
+            raise _hf_error(GatedRepoError)
+
+    api = Refusing(tmp_path, exists=True)
+    with pytest.raises(GatedRepoError):
+        bs.ensure_repo(api, "o/r", private=False, token=None)
+    assert api.created == []
 
 
 def test_a_gated_repo_is_reported_as_serving_the_builds_it_admits(tmp_path, caplog):
@@ -1621,8 +1643,10 @@ def test_a_manifest_that_is_there_and_cannot_be_parsed_stops_the_run_before_it_r
 
     read_from = tmp_path / "downloaded" / api.head / "manifest.json"
     assert str(failure.value) == (
-        f"The manifest of mofomo/raw-plankton-datasets at commit {api.head} cannot be used: {problem}. It was read from "
-        f"{read_from}. A run merges its sources into that manifest and uploads the result, so with this one the card "
+        f"The manifest of project-oceania/raw-plankton-datasets at commit {api.head} cannot be used: {problem}. "
+        f""
+        f"It was read from {read_from}. A run merges its sources into that manifest"
+        f" and uploads the result, so with this one the card "
         "and the manifest would lose every other source: nothing was uploaded. Restore manifest.json on the Hub from "
         "the repo's history, or delete that local copy if it alone is damaged, and run again."
     )
@@ -1756,7 +1780,10 @@ def test_the_card_tables_each_source_with_provenance_license_and_citation():
         }
     }
     card = bs.render_card(
-        manifest, repo_id="mofomo/raw-plankton-datasets", order=["lensless", "zoolake"], notes={"lensless": "Not the original."}
+        manifest,
+        repo_id="project-oceania/raw-plankton-datasets",
+        order=["lensless", "zoolake"],
+        notes={"lensless": "Not the original."},
     )
     front = card.split("---\n")[1]
     assert front.startswith("license:\n- cc-by-4.0\n- cc0-1.0\n- other\n") and "viewer: false" in front
@@ -1775,7 +1802,8 @@ def test_the_card_tables_each_source_with_provenance_license_and_citation():
 
     assert "- **lensless**: Not the original." in card
     assert (
-        "| [`zoolake/data.zip`](https://huggingface.co/datasets/mofomo/raw-plankton-datasets/blob/main/zoolake/data.zip)"
+        "|"
+        " [`zoolake/data.zip`](https://huggingface.co/datasets/project-oceania/raw-plankton-datasets/blob/main/zoolake/data.zip)"
         " | 2,048 |" in card
     )
     assert card.count("```bibtex") == 3
@@ -1821,7 +1849,7 @@ def test_a_run_uploads_and_a_second_run_changes_nothing(tmp_path, monkeypatch, c
     cfg = _cfg(tmp_path, ["planktonset1.0", "zoolake"], push_to_hub=True, notes={"planktonset1.0": "Made by hand."})
 
     outcomes = bs.backup_sources(cfg, api=api)
-    assert api.created == [("mofomo/raw-plankton-datasets", False)]
+    assert api.created == [("project-oceania/raw-plankton-datasets", False)]
     assert set(api.files) == {"planktonset1.0/0127422.2.3.tar.gz", "zoolake/z.zip", "README.md", "manifest.json"}
     assert outcomes["zoolake"].startswith("uploaded: 1 file(s)")
     manifest = json.loads(api.files["manifest.json"])

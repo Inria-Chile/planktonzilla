@@ -7,7 +7,7 @@ reusable frozen-repo guard.
 They pin, by construction (Hydra compose only — no build, no network):
 
   (a) generate_frepj_only.yaml composes to exactly ONE datasets entry
-      {name: frepj, import_name: frepj, cleanup: false, redefiner: frepj} targeting
+      {name: frepj, import_name: frepj, cleanup: false} targeting
       project-oceania/planktonzilla-frepj with push_to_hub false,
   (b) the DEFAULT generate_planktonzilla.yaml keeps the 15 published sources in place
       and appends frepj LAST (v1.2), repo_id planktonzilla-17M — the output-preserving pin,
@@ -52,7 +52,6 @@ def test_frepj_only_config_single_entry():
         entry = cfg.datasets[0]
         assert entry["name"] == "frepj"
         assert entry["import_name"] == "frepj"
-        assert entry["redefiner"] == "frepj"
         assert entry["cleanup"] is False
 
         # Null fallbacks preserved (resolve to the in-code defaults at run time).
@@ -99,15 +98,14 @@ def test_default_config_appends_frepj_last_keeping_the_fifteen_in_place():
         assert cfg.repo_id == "project-oceania/planktonzilla-17M"
         assert len(cfg.datasets) == 21
         assert [d["name"] for d in cfg.datasets[:15]] == _FROZEN_FIFTEEN
-        assert dict(cfg.datasets[15]) == {"name": "frepj", "import_name": "frepj", "cleanup": False, "redefiner": "frepj"}
+        assert dict(cfg.datasets[15]) == {"name": "frepj", "import_name": "frepj", "cleanup": False}
         assert dict(cfg.datasets[16]) == {
             "name": "daplankton",
             "import_name": "daplankton",
             "cleanup": False,
-            "redefiner": "none",
         }
         assert [dict(d) for d in cfg.datasets[17:]] == [
-            {"name": name, "import_name": name, "cleanup": False, "redefiner": "tara_pacific"}
+            {"name": name, "import_name": name, "cleanup": False}
             for name in (
                 "tara_pacific_bongo",
                 "tara_pacific_decknet",

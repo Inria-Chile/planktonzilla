@@ -78,7 +78,8 @@ GEO_ENVIRONMENTAL_VARIABLES: tuple[str, ...] = (
 )
 
 # Table 4, the description of the column Temperature. The published column holds something
-# else: the temperature the IFCB records in the header of each sample bin, for WHOI alone.
+# else: the temperature the IFCB records in the header of each sample bin, for WHOI alone. A
+# build names its column water_temperature and fills it with water temperature (KI-42).
 TABLE_4_TEMPERATURE = "Water temperature at sampling location"
 
 # Table 4, the values its descriptions give as examples: "Source dataset identifier (e.g.,

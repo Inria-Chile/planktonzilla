@@ -41,7 +41,7 @@ tags: ["backup"]
 # One dataset repo, one folder per source (named after the registry `name`), plus
 # README.md (the card: provenance, license and citation of every source) and
 # manifest.json (the same, with each file's size, sha256 and origin).
-repo_id: mofomo/raw-plankton-datasets
+repo_id: project-oceania/raw-plankton-datasets
 
 # A run uploads, unlike pz_planktonzilla, whose push is opt-in: making this copy is the
 # point of the command. push_to_hub=false stages everything under staging_dir and stops.
@@ -51,7 +51,7 @@ push_to_hub: true
 # never changed, only reported. A build reads the backup authenticated (raw_files_from),
 # so a private or gated repo serves it as well, to the accounts it admits; any other
 # build falls back to the publishers, or stops under raw_files_from=backup_only. Gating
-# is a setting of the repo on the Hub, not of this run: mofomo/raw-plankton-datasets is
+# is a setting of the repo on the Hub, not of this run: project-oceania/raw-plankton-datasets is
 # public and gated.
 push_as_private: false
 

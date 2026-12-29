@@ -72,8 +72,8 @@ template: |-
     backup_only  the backup copy or an error; no importer sends a request to a publisher
     origin       the publisher only
 
-  Whatever the value, the `ecotaxa` and `whoi` redefiners still ask EcoTaxa and WHOI for
-  metadata after the import: raw_files_from= governs the raw files only.
+  Whatever the value, the importers still ask EcoTaxa, WHOI and other services for
+  metadata: raw_files_from= governs the raw files only.
 
   The backup repo is gated: reading it takes an account that was granted access and its
   token: HF_TOKEN, or the login `hf auth login` saved. hf_token= gives it for one run, but

@@ -1,22 +1,16 @@
 """
 (c) Inria
 
-Network-free end-to-end test for :class:`TaraPacificRedefiner`.
+Network-free end-to-end test for the metadata of the Tara Pacific sources in a build.
 
-Drives the REAL ``redefine`` path over a synthetic imagefolder plus a synthetic EcoTaxa
-manifest, and pins the reason this redefiner exists at all: the four Tara Pacific sources
-come from EcoTaxa, but :class:`EcoTaxaRedefiner` would issue one
-``GET /api/object/{objid}`` per image — 2.35 MILLION requests across them — to re-learn
-what the importer's manifest already states. This one reads the manifest and makes ZERO.
+Drives the REAL ``TaraPacificMetadata`` extraction and ``redefine`` path over a synthetic
+imagefolder, a synthetic EcoTaxa manifest and fake sample and environment answers. No request
+is made per image: one lists the samples, one describes each, one fetches the environmental table.
 
-It also pins the shape of what reaches the consolidated schema: ``ObjID`` from the file
-name, lat/lon/depth from the manifest, ``timestamp`` as ``objdate`` refined by ``objtime``,
-and ``custom_metadata`` carrying the two facts only this source has (``orig_id`` — the
-station/tow key back into the SEANOE deposit — and the EcoTaxa project id).
-
-Offline by construction: the imagefolder loader is forced offline via the HF flags, and
-``requests.get`` / ``requests.Session.get`` are monkeypatched to raise if the redefine path
-ever touches the network.
+It pins the shape of what reaches the consolidated schema: ``ObjID`` from the file name,
+lat/lon/depth from the manifest, ``timestamp`` as ``objdate`` refined by ``objtime``, and
+``custom_metadata`` carrying ``orig_id`` (the station/tow key back into the SEANOE deposit)
+and the EcoTaxa project id.
 """
 
 import pyrootutils
@@ -37,9 +31,12 @@ import pytest
 from datasets import Value
 from PIL import Image as PILImage
 
-from planktonzilla.dataset_import import ecotaxa_client
+from planktonzilla.dataset_import import ecotaxa_client, metadata
+from planktonzilla.dataset_import.metadata_sources import live
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
+
+from . import test_metadata_live as live_fakes
 
 DATASET = "tara_pacific_hsn"
 CLASS_DIR = "Copepoda<Multicrustacea"
@@ -116,20 +113,36 @@ def _write_manifest(path):
     return ecotaxa_client.write_manifest(rows, path)
 
 
+class _Session(live_fakes._Session):
+    def __init__(self, routes):
+        super().__init__(routes)
+        self.headers = {}
+
+    def mount(self, *args):
+        pass
+
+
+_SAMPLE = "tara_pacific_2016_i00oa10_d_hsn_330"
+
+
+def _routes():
+    api = ecotaxa_client.API_BASE
+    return {
+        live.TARA_ENVIRONMENT_URL: live_fakes._environment(),
+        f"{api}/samples/search?project_ids=11292&id_pattern=*": json.dumps([{"sampleid": 1, "orig_id": _SAMPLE}]).encode(),
+        f"{api}/sample/1": json.dumps({"orig_id": _SAMPLE, "free_columns": {"barcode": "g100017334"}}).encode(),
+    }
+
+
 def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path):
-    """The whole redefine runs from local files: manifest in, consolidated schema out."""
+    """Manifest and sample records in, consolidated schema out."""
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HF_DATASETS_OFFLINE", "1")
     monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", True, raising=False)
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True, raising=False)
-
-    def _no_network(*args, **kwargs):
-        raise AssertionError("network called")
-
-    # EcoTaxaRedefiner would call exactly these, once per image. This one must not.
-    monkeypatch.setattr(gp.requests, "get", _no_network)
-    monkeypatch.setattr(gp.requests.Session, "get", _no_network)
     monkeypatch.setattr(gp, "num_proc", 1)
+    session = _Session(_routes())
+    monkeypatch.setattr(metadata.requests, "Session", lambda: session)
 
     manifest = _write_manifest(tmp_path / "manifests" / "ecotaxa_project_11292.tsv")
 
@@ -143,10 +156,20 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
 
     dataset = datasets.load_dataset("imagefolder", data_files={"train": str(imagefolder / "*/*.jpg")})
 
-    redefiner = gp.TaraPacificRedefiner(csv_taxonomies_path=str(csv_path))
-    redefiner.attach_sidecars({manifest.name: manifest, "tara_pacific_classes.tsv": tmp_path / "classes.tsv"})
+    source = type("TaraSource", (live.TaraPacificMetadata,), {})()
+    source.data_dir = tmp_path
+    source.imagefolder_dir = imagefolder
+    source.manifests_dir = manifest.parent
+    source.projects = (11292,)
+    source.SOURCE_NAME = DATASET
+    source.http_user_agent = "test"
+    source.max_download_retries = 1
+    source.ensure_sidecars = lambda: {manifest.name: manifest}
+    source.ensure_metadata()
+    assert len(session.seen) == 3, "environment, sample list, one sample: nothing per image"
 
-    result = redefiner.redefine(hf_dataset=dataset, dataset_name=DATASET, num_proc=1)
+    redefiner = gp.RedefineDataset(csv_taxonomies_path=str(csv_path))
+    result = redefiner.redefine(hf_dataset=dataset, dataset_name=DATASET, num_proc=1, importer=source)
 
     assert len(result) == len(_MANIFEST_ROWS) + 1
     # No column of its own: everything rides in the consolidated schema.
@@ -166,13 +189,14 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
     assert first["Depth_max"] == pytest.approx(1.0)
     # objdate refined by objtime into one ISO timestamp.
     assert first["timestamp"] == "2016-06-09T09:40:00"
+    assert json.loads(first["custom_metadata"])["timestamp_timezone"] == "not stated"
     # The taxonomy join still happened, keyed on the class dir.
     assert first["Class"] == "copepoda"
-    # The two facts only this source has, sorted by key, nothing else.
-    assert json.loads(first["custom_metadata"]) == {
-        "ecotaxa_project": "11292",
-        "orig_id": "tara_pacific_2016_i00oa10_d_hsn_330_tot_1_36",
-    }
+    # The facts only this source has, sorted by key.
+    custom = json.loads(first["custom_metadata"])
+    assert list(custom) == sorted(custom)
+    assert (custom["ecotaxa_project"], custom["orig_id"]) == (11292, "tara_pacific_2016_i00oa10_d_hsn_330_tot_1_36")
+    assert custom["sample_barcode"] == "g100017334" and custom["instrument"] and custom["position_source"]
 
     # A row with a date but no time keeps the bare date rather than inventing midnight.
     assert records["1129200000002.jpg"]["timestamp"] == "2016-06-10"
@@ -191,65 +215,18 @@ def test_tara_pacific_redefiner_joins_the_manifest_offline(monkeypatch, tmp_path
     assert orphan["custom_metadata"] == constants.EMPTY_CUSTOM_METADATA
 
 
-def test_redefiner_is_lazy_and_names_the_importer_when_no_manifest_is_attached(tmp_path):
-    """Constructing costs nothing (the pipeline builds every redefiner up front); the
-    first read fails with the remedy, and this class NEVER downloads."""
-    csv_path = tmp_path / "taxo.csv"
-    _write_taxonomy_csv(csv_path)
-
-    redefiner = gp.TaraPacificRedefiner(csv_taxonomies_path=str(csv_path))
-    redefiner.attach_sidecars({"tara_pacific_classes.tsv": tmp_path / "classes.tsv"})
-
-    with pytest.raises(FileNotFoundError) as excinfo:
-        redefiner._load_manifests()
-
-    message = str(excinfo.value)
-    assert "tara_pacific_manifests" in message
-    assert "NEVER downloads" in message
-
-
-@pytest.mark.parametrize(
-    ("object_id", "expected"),
-    [
-        ("1129200000001", "11292"),
-        ("134500000001", "1345"),
-        ("134400000001", "1344"),
-        ("1134100000001", "11341"),
-        # Not one of the seven projects, too short, or not a number at all: no project
-        # rather than a wrong one.
-        ("999900000001", ""),
-        ("123", ""),
-        ("", ""),
-    ],
-)
-def test_project_of_decodes_only_the_seven_known_projects(object_id, expected):
-    assert gp.TaraPacificRedefiner._project_of(object_id) == expected
-
-
 @pytest.mark.parametrize(
     ("row", "expected"),
     [
         ({"objdate": "2016-06-09", "objtime": "09:40:00"}, "2016-06-09T09:40:00"),
         ({"objdate": "2016-06-09", "objtime": ""}, "2016-06-09"),
         ({"objdate": "2016-06-09", "objtime": None}, "2016-06-09"),
-        # A malformed time is dropped, not guessed at: the date alone is still true.
-        ({"objdate": "2016-06-09", "objtime": "not-a-time"}, "2016-06-09"),
+        # A malformed time is kept as written; validation_issues says it is not ISO 8601.
+        ({"objdate": "2016-06-09", "objtime": "not-a-time"}, "2016-06-09Tnot-a-time"),
         ({"objdate": "", "objtime": "09:40:00"}, None),
         ({"objdate": None, "objtime": None}, None),
     ],
 )
 def test_iso_timestamp_refines_the_date_without_inventing_one(row, expected):
-    assert gp.TaraPacificRedefiner._iso_timestamp(row) == expected
-
-
-def test_attach_sidecars_is_a_no_op_on_the_other_redefiners(tmp_path):
-    """The protocol is opt-in: an archive-only source's redefiner ignores what it is given."""
-    csv_path = tmp_path / "taxo.csv"
-    _write_taxonomy_csv(csv_path)
-
-    for cls in (gp.NoMetadataRedefiner, gp.EcoTaxaRedefiner, gp.WHOIRedefiner):
-        assert cls(csv_taxonomies_path=str(csv_path)).attach_sidecars({"x": tmp_path}) is None
-
-
-def test_the_registry_key_resolves_to_this_class():
-    assert gp.REDEFINERS["tara_pacific"] is gp.TaraPacificRedefiner
+    record = live.TaraPacificMetadata._object_record({"objid": 1, **row}, 11292, "hsn")
+    assert record.get("Timestamp") == expected

@@ -2233,7 +2233,7 @@ def test_frepj_ensure_sidecars_refuses_to_run_without_the_committed_crosswalk(mo
 def test_preflight_reports_the_real_frepj_importers_sidecars(monkeypatch, tmp_path):
     """The generic sidecars:<name> Check over the REAL importer (no stub): missing -> fetcher; verified -> not."""
     importer, manifest, _ = _frepj_sidecar_setup(monkeypatch, tmp_path)
-    entry = {"name": "frepj", "import_name": "frepj", "cleanup": False, "redefiner": "frepj"}
+    entry = {"name": "frepj", "import_name": "frepj", "cleanup": False}
     # A built imagefolder, so that only the sidecars decide whether the source fetches.
     (importer.imagefolder_dir / "a_class").mkdir(parents=True)
     (importer.imagefolder_dir / "a_class" / "img.png").write_bytes(b"x")

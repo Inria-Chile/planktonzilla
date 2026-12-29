@@ -10,13 +10,14 @@ is a fast, deterministic, OFFLINE regression guard complementing the structural 
 override-pin tests in ``tests/test_gen_planktonzilla_hydra.py``.
 
 Zero behavioral drift: this PINS current behavior, it never "fixes" it. The whole
-flow is offline by construction — lensless uses ``redefiner: none``
-(``NoMetadataRedefiner``), which never touches the network, and the imagefolder is
+flow is offline by construction — the lensless importer extracts no metadata
+, which never touches the network, and the imagefolder is
 pre-created so ``dataset_importer.import_dataset()`` is never invoked. We
 additionally monkeypatch ``requests.get`` / ``requests.Session.get`` to PROVE it.
 """
 
 import pyrootutils
+import requests
 
 root = pyrootutils.setup_root(
     search_from=__file__,
@@ -88,8 +89,8 @@ def test_lensless_only_e2e_generation_is_offline_and_pins_behavior(monkeypatch, 
     def _no_network(*args, **kwargs):
         raise AssertionError("network called")
 
-    monkeypatch.setattr(gp.requests, "get", _no_network)
-    monkeypatch.setattr(gp.requests.Session, "get", _no_network)
+    monkeypatch.setattr(requests, "get", _no_network)
+    monkeypatch.setattr(requests.Session, "get", _no_network)
 
     # (finding 7) Determinism: the module-level global read by _serialize/_flatten.
     # Set via monkeypatch so it REVERTS: a bare assignment leaked into whatever ran next
@@ -138,11 +139,10 @@ def test_lensless_only_e2e_generation_is_offline_and_pins_behavior(monkeypatch, 
     assert entry["name"] == "lensless"
     assert entry["import_name"] == "lensless"
     assert entry["cleanup"] is True
-    assert entry["redefiner"] == "none"
 
     # (finding 2+4+10) Drive the real pipeline: real import_dataset compose +
     # instantiate (push_to_hub forced False -> no token needed), load_dataset
-    # imagefolder, NoMetadataRedefiner.redefine, the real
+    # imagefolder, RedefineDataset.redefine, the real
     # clean_corrupt_examples_optimized (all valid PNGs kept), then save_to_disk.
     # main is the @hydra.main entry point; call the body directly via cfg-passthrough
     # (the former _run seam was merged into main).
@@ -198,7 +198,7 @@ def test_lensless_only_e2e_generation_is_offline_and_pins_behavior(monkeypatch, 
     for col in constants.LICENSE_COLS:
         assert ds.features[col].dtype == "string"
 
-    # (finding 1) NoMetadataRedefiner emits {} -> flattened metadata columns exist
+    # (finding 1) the lensless importer emits {} -> flattened metadata columns exist
     # and are None for ALL lensless rows.
     metadata_cols = ["Latitude", "Longitude", "Depth_max", "Depth_min", "timestamp", "ObjID"]
     for col in metadata_cols:

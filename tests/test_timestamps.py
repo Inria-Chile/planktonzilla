@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 import pytest
 from datasets import Dataset
 
-from planktonzilla.planktonzilla_dataset.generate_planktonzilla import NoMetadataRedefiner
+from planktonzilla.planktonzilla_dataset.generate_planktonzilla import RedefineDataset
 from planktonzilla.planktonzilla_dataset.timestamps import (
     PATTERNS,
     audit_paths,
@@ -159,7 +159,7 @@ def test_audit_reports_coverage_and_range():
 
 
 class TestApplyPathTimestamps:
-    """The pipeline hook, on the base class so every redefiner inherits it."""
+    """The pipeline hook, on the base class of every source that keeps it."""
 
     def _dataset(self, paths, recorded):
         return Dataset.from_dict(
@@ -175,7 +175,7 @@ class TestApplyPathTimestamps:
         paths = [r[1] for r in REAL_PATHS]
         ds = self._dataset(paths, [None] * len(paths))
 
-        out = NoMetadataRedefiner.__new__(NoMetadataRedefiner)._apply_path_timestamps(ds, "zoolake")
+        out = RedefineDataset.__new__(RedefineDataset)._apply_path_timestamps(ds, "zoolake")
 
         assert out["timestamp"] == [r[2].isoformat() for r in REAL_PATHS]
 
@@ -185,7 +185,7 @@ class TestApplyPathTimestamps:
         ds = self._dataset(paths, [None])
         before = list(ds.column_names)
 
-        out = NoMetadataRedefiner.__new__(NoMetadataRedefiner)._apply_path_timestamps(ds, "zoolake")
+        out = RedefineDataset.__new__(RedefineDataset)._apply_path_timestamps(ds, "zoolake")
 
         assert list(out.column_names) == before
 
@@ -193,7 +193,7 @@ class TestApplyPathTimestamps:
         paths = [p for _, p in REAL_PATHS_WITHOUT_TIME]
         ds = self._dataset(paths, [None] * len(paths))
 
-        out = NoMetadataRedefiner.__new__(NoMetadataRedefiner)._apply_path_timestamps(ds, "flowcamnet")
+        out = RedefineDataset.__new__(RedefineDataset)._apply_path_timestamps(ds, "flowcamnet")
 
         assert out["timestamp"] == [None] * len(paths)
 
@@ -201,13 +201,13 @@ class TestApplyPathTimestamps:
         path = REAL_PATHS[0][1]  # parses to 2020-05-15
         ds = self._dataset([path], ["1999-01-01"])
 
-        out = NoMetadataRedefiner.__new__(NoMetadataRedefiner)._apply_path_timestamps(ds, "zoolake")
+        out = RedefineDataset.__new__(RedefineDataset)._apply_path_timestamps(ds, "zoolake")
 
         assert out["timestamp"] == ["1999-01-01"]
 
     def test_a_dataset_without_the_columns_is_a_no_op(self):
         ds = Dataset.from_dict({"dataset": ["x"], "original_path": ["/a/b.png"]})
 
-        out = NoMetadataRedefiner.__new__(NoMetadataRedefiner)._apply_path_timestamps(ds, "x")
+        out = RedefineDataset.__new__(RedefineDataset)._apply_path_timestamps(ds, "x")
 
         assert out.column_names == ["dataset", "original_path"]

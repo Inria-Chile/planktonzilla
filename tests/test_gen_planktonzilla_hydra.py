@@ -41,47 +41,65 @@ import pytest
 from datasets import Dataset
 from hydra.core.global_hydra import GlobalHydra
 
+from planktonzilla.dataset_import.metadata import MetadataExtractor
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
 
-# The frozen (name, import_name, cleanup, redefiner_key) table — the single source
+# The frozen (name, import_name, cleanup) table — the single source
 # of truth shared by the config-content test and the _run override-pin test. Order
 # matters: cfg.datasets is iterated (and concatenated) in this order.
 EXPECTED_TABLE = [
-    ("isiisnet", "isiisnet", True, "none"),
-    ("whoi", "whoi-plankton", True, "whoi"),
-    ("flowcamnet", "flowcamnet", True, "ecotaxa"),
-    ("lensless", "lensless", True, "none"),
-    ("medplanktonset", "medplanktonset", True, "none"),
-    ("uvp6net", "uvp6net", True, "ecotaxa"),
-    ("zoocamnet", "zoocamnet", True, "none"),
-    ("zooscan", "zooscannet", True, "ecotaxa"),
-    ("planktonset1.0", "planktonset1", False, "none"),
-    ("syke_ifcb_2022", "syke_ifcb_2022", False, "none"),
-    ("planktoscope", "planktoscope", False, "ecotaxa"),
-    ("global_uvp5", "global_uvp5net", False, "ecotaxa"),
+    ("isiisnet", "isiisnet", True),
+    ("whoi", "whoi-plankton", True),
+    ("flowcamnet", "flowcamnet", True),
+    ("lensless", "lensless", True),
+    ("medplanktonset", "medplanktonset", True),
+    ("uvp6net", "uvp6net", True),
+    ("zoocamnet", "zoocamnet", True),
+    ("zooscan", "zooscannet", True),
+    ("planktonset1.0", "planktonset1", False),
+    ("syke_ifcb_2022", "syke_ifcb_2022", False),
+    ("planktoscope", "planktoscope", False),
+    ("global_uvp5", "global_uvp5net", False),
     # Appended 2026-08-01, once none of the three turned out to need the manual .zip
     # they had long been documented as requiring. They go at the END so every source
     # above keeps the index it already had — registry order is the concatenation order
     # of the output. With these the registry covers all 15 sources of the published (frepj, v1.2, follows)
     # dataset.
-    ("zoolake", "zoolake", False, "none"),
-    ("jedioceans", "jedi_oceans_cpics", False, "jedi"),
-    ("sykezooscan2024", "sykezooscan2024", False, "none"),
-    # Appended 2026-08-25 (v1.2), so every source above keeps its index. Its redefiner
-    # joins md5-pinned sidecar tables the importer fetches before the first import.
-    ("frepj", "frepj", False, "frepj"),
+    ("zoolake", "zoolake", False),
+    ("jedioceans", "jedi_oceans_cpics", False),
+    ("sykezooscan2024", "sykezooscan2024", False),
+    # Appended 2026-08-25 (v1.2), so every source above keeps its index. Its rows are
+    # joined with md5-pinned sidecar tables the importer fetches before the first import.
+    ("frepj", "frepj", False),
     # Appended 2026-08-27 for the same index-preserving reason. Like sykezooscan2024
     # it resolves its archive through the Fairdata Download API rather than a direct URL.
-    ("daplankton", "daplankton", False, "none"),
+    ("daplankton", "daplankton", False),
     # Appended 2026-08-26 (v1.2), LAST, same reason. The four Tara Pacific deposits have no
-    # archive at all: their redefiner joins the per-object EcoTaxa manifests their importer
+    # archive at all: their metadata joins the per-object EcoTaxa manifests their importer
     # fetches as sidecars before the first import.
-    ("tara_pacific_bongo", "tara_pacific_bongo", False, "tara_pacific"),
-    ("tara_pacific_decknet", "tara_pacific_decknet", False, "tara_pacific"),
-    ("tara_pacific_hsn", "tara_pacific_hsn", False, "tara_pacific"),
-    ("tara_pacific_manta", "tara_pacific_manta", False, "tara_pacific"),
+    ("tara_pacific_bongo", "tara_pacific_bongo", False),
+    ("tara_pacific_decknet", "tara_pacific_decknet", False),
+    ("tara_pacific_hsn", "tara_pacific_hsn", False),
+    ("tara_pacific_manta", "tara_pacific_manta", False),
 ]
+
+
+# The sources that had a metadata redefiner of their own before their importer took over.
+SOURCES_WITH_METADATA = {
+    "whoi",
+    "flowcamnet",
+    "uvp6net",
+    "zooscan",
+    "planktoscope",
+    "global_uvp5",
+    "jedioceans",
+    "frepj",
+    "tara_pacific_bongo",
+    "tara_pacific_decknet",
+    "tara_pacific_hsn",
+    "tara_pacific_manta",
+}
 
 
 def _write_taxonomy_csv(path, dataset_name, raw_label):
@@ -120,7 +138,7 @@ def _drive_main_with_mocked_pipeline(monkeypatch, cfg, tmp_path, push_mock=None)
     @hydra.main entry point, driven here via Hydra's cfg-passthrough (``main(cfg)``
     calls the task body directly — the former ``_run`` seam no longer exists).
 
-    Returns ``(captured_overrides, captured_redefiners)``. When ``push_mock`` is
+    Returns ``(captured_overrides, captured_redefiners)``, the second ``{name: class}``. When ``push_mock`` is
     given it is installed as ``Dataset.push_to_hub`` so the opt-in push can be
     asserted; otherwise the (default-false) push branch is a no-op and never fires.
     """
@@ -145,7 +163,7 @@ def _drive_main_with_mocked_pipeline(monkeypatch, cfg, tmp_path, push_mock=None)
     captured_redefiners = {}
     tiny = Dataset.from_dict({"x": [1]})
 
-    def _fake_redefine(self, hf_dataset, dataset_name, num_proc):
+    def _fake_redefine(self, hf_dataset, dataset_name, num_proc, *, importer):
         captured_redefiners[dataset_name] = type(self)
         return tiny
 
@@ -208,8 +226,8 @@ def test_datasets_and_repo_id_pinned_in_config():
     """Pin the config-driven import table + repo id (the migrated values).
 
     Asserts cfg.datasets is exactly the frozen 16-row table in order, repo_id is
-    the consolidated dataset identity, and the REDEFINERS map resolves each key to
-    the expected class.
+    the consolidated dataset identity, and the importer of each source that has
+    metadata extracts it.
     """
     GlobalHydra.instance().clear()
     hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_gen_table")
@@ -217,23 +235,24 @@ def test_datasets_and_repo_id_pinned_in_config():
 
     assert cfg.repo_id == "project-oceania/planktonzilla-17M"
 
-    actual = [(d["name"], d["import_name"], d["cleanup"], d["redefiner"]) for d in cfg.datasets]
+    actual = [(d["name"], d["import_name"], d["cleanup"]) for d in cfg.datasets]
     assert actual == EXPECTED_TABLE
+    assert all(set(d) <= {"name", "import_name", "cleanup", "extra_overrides"} for d in cfg.datasets)
 
     GlobalHydra.instance().clear()
 
-    # REDEFINERS keys cover every key used by the table and map to the right class.
-    expected_classes = {
-        "none": gp.NoMetadataRedefiner,
-        "whoi": gp.WHOIRedefiner,
-        "ecotaxa": gp.EcoTaxaRedefiner,
-        "jedi": gp.JediRedefiner,
-        "frepj": gp.FrepjRedefiner,
-        "tara_pacific": gp.TaraPacificRedefiner,
-    }
-    for key, klass in expected_classes.items():
-        assert gp.REDEFINERS[key] is klass
-    assert {key for _, _, _, key in EXPECTED_TABLE} <= set(gp.REDEFINERS)
+
+def test_each_source_with_metadata_has_an_importer_that_extracts_it():
+    """What the registry's former `redefiner` key stated: which sources get metadata."""
+    GlobalHydra.instance().clear()
+    hydra.initialize(config_path="../configs", version_base="1.3", job_name="test_gen_importer_metadata")
+    for name, import_name, _ in EXPECTED_TABLE:
+        cfg = hydra.compose(config_name="import_dataset", overrides=[f"dataset_import={import_name}"])
+        importer_class = hydra.utils.get_class(cfg.dataset_import._target_)
+        extracts = importer_class.extract_metadata is not MetadataExtractor.extract_metadata
+        if name in SOURCES_WITH_METADATA:
+            assert extracts, f"{name} lost its metadata"
+    GlobalHydra.instance().clear()
 
 
 def test_main_pins_override_blocks_and_redefiners(monkeypatch, tmp_path):
@@ -266,26 +285,15 @@ def test_main_pins_override_blocks_and_redefiners(monkeypatch, tmp_path):
 
     GlobalHydra.instance().clear()
 
-    # The redefiner class each key resolves to (mirrors the REDEFINERS map).
-    key_to_class = {
-        "none": gp.NoMetadataRedefiner,
-        "whoi": gp.WHOIRedefiner,
-        "ecotaxa": gp.EcoTaxaRedefiner,
-        "jedi": gp.JediRedefiner,
-        "frepj": gp.FrepjRedefiner,
-        "tara_pacific": gp.TaraPacificRedefiner,
-    }
-
     # Exactly the EXPECTED_TABLE entries (15 published + frepj + the four Tara Pacific
     # deposits), in this order.
     assert list(captured_redefiners.keys()) == [t[0] for t in EXPECTED_TABLE]
     assert len(captured_overrides) == len(EXPECTED_TABLE)
 
-    for (name, import_name, cleanup, redefiner_key), overrides in zip(EXPECTED_TABLE, captured_overrides):
+    for (name, import_name, cleanup), overrides in zip(EXPECTED_TABLE, captured_overrides):
         # Override block reproduced byte for byte (cleanup -> "True"/"False").
         assert overrides == _expected_overrides(expected_data_dir, import_name, cleanup)
-        # Redefiner type bound to this dataset is exactly the expected class.
-        assert captured_redefiners[name] is key_to_class[redefiner_key]
+        assert captured_redefiners[name] is gp.RedefineDataset
 
 
 def test_main_skips_push_by_default(monkeypatch, tmp_path):
@@ -356,7 +364,7 @@ def test_taxonomy_map_declares_its_schema_instead_of_inferring_it():
     """
     from datasets import Value
 
-    redefiner = gp.NoMetadataRedefiner(csv_taxonomies_path=str(constants.DEFAULT_TAXONOMY_CSV_FILENAME))
+    redefiner = gp.RedefineDataset(csv_taxonomies_path=str(constants.DEFAULT_TAXONOMY_CSV_FILENAME))
     ds = Dataset.from_dict({"label": [0, 1]})
 
     features = redefiner._mapped_features(ds)
@@ -374,7 +382,7 @@ def test_taxonomy_map_declares_its_schema_instead_of_inferring_it():
 
 # --- import_and_redefine_source: sidecar inputs are obtained on EVERY path -------------
 
-_SEAM_ENTRY = {"name": "src", "import_name": "src", "cleanup": False, "redefiner": "none"}
+_SEAM_ENTRY = {"name": "src", "import_name": "src", "cleanup": False}
 
 
 class _FakeImporter:
@@ -389,6 +397,23 @@ class _FakeImporter:
         # forces the answer, which is how a source with an incrementally-built imagefolder
         # reports a PARTIAL one.
         self._complete = complete
+        self.extracted_dirs = None
+        # Set by a test whose source keeps its records in its raw files.
+        self.metadata_needs_raw_files = False
+        self.metadata_refresh = None
+        self.metadata_current = True
+
+    def metadata_table_is_current(self):
+        return self.metadata_current
+
+    def ensure_metadata(self, *, refresh=False):
+        self.calls.append("ensure_metadata")
+        self.metadata_refresh = refresh
+        if self.metadata_needs_raw_files:
+            self.extracted_dirs = "extracted"
+
+    def cleanup(self):
+        self.calls.append("cleanup")
 
     def imagefolder_is_complete(self):
         if self._complete is not None:
@@ -409,12 +434,10 @@ class _FakeImporter:
 
 class _FakeRedefiner:
     def __init__(self):
-        self.attached = None
+        self.importer = None
 
-    def attach_sidecars(self, sidecars):
-        self.attached = sidecars
-
-    def redefine(self, hf_dataset, dataset_name, num_proc):
+    def redefine(self, hf_dataset, dataset_name, num_proc, *, importer):
+        self.importer = importer
         return "DS"
 
 
@@ -427,6 +450,7 @@ def _seam(monkeypatch, tmp_path, importer, refresh="reuse"):
         _SEAM_ENTRY, data_dir=tmp_path, redefiner=redefiner, num_proc_arg=1, refresh=refresh, importer=importer
     )
     assert out == "DS"
+    assert redefiner.importer is importer
     return redefiner
 
 
@@ -437,10 +461,35 @@ def test_import_and_redefine_source_ensures_sidecars_on_the_reuse_path(monkeypat
     (imagefolder / "cls" / "img.png").write_bytes(b"x")
     importer = _FakeImporter(imagefolder, {"Table.csv": tmp_path / "Table.csv"})
 
-    redefiner = _seam(monkeypatch, tmp_path, importer)
+    _seam(monkeypatch, tmp_path, importer)
 
-    assert importer.calls == ["ensure_sidecars"]
-    assert redefiner.attached == {"Table.csv": tmp_path / "Table.csv"}
+    assert importer.calls == ["ensure_sidecars", "ensure_metadata"]
+    assert importer.metadata_refresh is False
+
+
+def test_metadata_that_fetched_raw_files_for_a_reused_imagefolder_cleans_them_up(monkeypatch, tmp_path):
+    imagefolder = tmp_path / "src_imagefolder"
+    (imagefolder / "cls").mkdir(parents=True)
+    (imagefolder / "cls" / "img.png").write_bytes(b"x")
+    importer = _FakeImporter(imagefolder, {})
+    importer.metadata_needs_raw_files = True
+
+    _seam(monkeypatch, tmp_path, importer)
+
+    assert importer.calls == ["ensure_sidecars", "ensure_metadata", "cleanup"]
+
+
+def test_a_table_extracted_on_the_reuse_path_removes_the_raw_files_an_earlier_failure_left(monkeypatch, tmp_path):
+    """import_dataset() raises before cleanup() when the extraction fails; the retry has to do it."""
+    imagefolder = tmp_path / "src_imagefolder"
+    (imagefolder / "cls").mkdir(parents=True)
+    (imagefolder / "cls" / "img.png").write_bytes(b"x")
+    importer = _FakeImporter(imagefolder, {})
+    importer.metadata_current = False
+
+    _seam(monkeypatch, tmp_path, importer)
+
+    assert importer.calls == ["ensure_sidecars", "ensure_metadata", "cleanup"]
 
 
 def test_import_and_redefine_source_ensures_sidecars_before_the_archive_and_the_removal(monkeypatch, tmp_path):
@@ -483,7 +532,7 @@ def test_import_and_redefine_source_reuses_a_complete_imagefolder(monkeypatch, t
     importer = _FakeImporter(imagefolder, {}, complete=True)
     _seam(monkeypatch, tmp_path, importer)
 
-    assert importer.calls == ["ensure_sidecars"]
+    assert importer.calls == ["ensure_sidecars", "ensure_metadata"]
 
 
 def test_import_and_redefine_source_accepts_an_instantiated_importer(monkeypatch, tmp_path):
@@ -495,17 +544,17 @@ def test_import_and_redefine_source_accepts_an_instantiated_importer(monkeypatch
 
 
 def test_a_source_without_sidecars_attaches_an_empty_dict(monkeypatch, tmp_path):
-    """The sixteen archive-only sources hand their redefiner {} — and every redefiner accepts it."""
+    """The archive-only sources have no sidecar: the seam asks all the same and goes on."""
     imagefolder = tmp_path / "src_imagefolder"
     (imagefolder / "cls").mkdir(parents=True)
     (imagefolder / "cls" / "img.png").write_bytes(b"x")
-    redefiner = _seam(monkeypatch, tmp_path, _FakeImporter(imagefolder, {}))
-    assert redefiner.attached == {}
+    importer = _FakeImporter(imagefolder, {})
+    _seam(monkeypatch, tmp_path, importer)
+    assert importer.calls == ["ensure_sidecars", "ensure_metadata"]
 
 
 def test_generate_frepj_only_drives_the_same_seam_end_to_end(monkeypatch, tmp_path):
-    """The standalone republish config runs through gp.main: eager FrepjRedefiner construction
-    (lazy tables, so no table on disk is needed), one override block, sidecars via the seam."""
+    """The standalone republish config runs through gp.main: one override block, one source."""
     from hydra.core.global_hydra import GlobalHydra
 
     csv_path = tmp_path / "taxo.csv"
@@ -520,4 +569,4 @@ def test_generate_frepj_only_drives_the_same_seam_end_to_end(monkeypatch, tmp_pa
     captured_overrides, captured_redefiners = _drive_main_with_mocked_pipeline(monkeypatch, cfg, tmp_path)
 
     assert len(captured_overrides) == 1 and "dataset_import=frepj" in captured_overrides[0]
-    assert captured_redefiners == {"frepj": gp.FrepjRedefiner}
+    assert captured_redefiners == {"frepj": gp.RedefineDataset}

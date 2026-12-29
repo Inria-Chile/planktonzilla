@@ -82,8 +82,7 @@ LICENSE_COLS = ("license", "license_url")
 # All fifteen are active entries in cfg.datasets as of 2026-08-01 — the last three
 # joined once their downloads were shown not to need the manual .zip they had long been
 # documented as requiring. Note the JEDI source carries three different strings:
-# `jedioceans` in the data, `jedi_oceans_cpics` as a config stem, `jedi` as a redefiner
-# key.
+# `jedioceans` in the data and `jedi_oceans_cpics` as a config stem.
 #
 # `frepj` (FREPJ-Z, milestone v1.2) is the sixteenth entry of cfg.datasets since
 # 2026-08-25, appended last so the fifteen above keep their concatenation index. It is
@@ -107,7 +106,7 @@ DATASET_IMPORT_CONFIGS = {
     "syke_ifcb_2022": "syke_ifcb_2022",
     "planktoscope": "planktoscope",
     "global_uvp5": "global_uvp5net",
-    # Active since 2026-08-01 (import_name jedi_oceans_cpics, redefiner key jedi).
+    # Active since 2026-08-01 (import_name jedi_oceans_cpics).
     "jedioceans": "jedi_oceans_cpics",
     "sykezooscan2024": "sykezooscan2024",
     "zoolake": "zoolake",
@@ -248,14 +247,17 @@ IDENTITY_COLS = ("dataset", "original_label", "original_path")
 # RedefineDataset._flatten_metadata produces them.
 METADATA_COLS = (
     "Latitude",
-    "Humidity",
-    "Temperature",
+    "water_temperature",
     "Longitude",
     "ObjID",
     "Depth_max",
     "Depth_min",
     "timestamp",
 )
+
+# What is wrong with a row's metadata, as a JSON list of messages ("[]" when nothing), never
+# null. The values themselves are left as the sources recorded them (planktonzilla_dataset.validation).
+VALIDATION_COL = "validation_issues"
 
 # Source-specific metadata that has no consolidated column of its own, kept as ONE JSON
 # object per row so a source can carry what only it knows (FREPJ: the magnification and
@@ -282,6 +284,7 @@ CONSOLIDATED_COLUMNS = (
     *ID_STR_COLS,
     *ID_NUM_COLS,
     *METADATA_COLS,
+    VALIDATION_COL,
     *LICENSE_COLS,
     CUSTOM_METADATA_COL,
 )

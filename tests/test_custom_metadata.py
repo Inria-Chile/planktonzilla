@@ -48,7 +48,7 @@ def flatten(tmp_path, monkeypatch):
     """Run the REAL base-class flatten over a list of metadata JSON strings."""
     csv_path = tmp_path / "taxo.csv"
     _write_taxonomy_csv(csv_path)
-    redefiner = gp.NoMetadataRedefiner(csv_taxonomies_path=str(csv_path))
+    redefiner = gp.RedefineDataset(csv_taxonomies_path=str(csv_path))
     monkeypatch.setattr(gp, "num_proc", 1)
 
     def _flatten(metadata_json):
@@ -98,8 +98,7 @@ def test_every_consumed_key_is_excluded(flatten):
             "Depth_min": "1",
             "Latitude": "1",
             "Longitude": "2",
-            "Humidity": "3",
-            "Temperature": "4",
+            "water_temperature": "4",
             "Timestamp": "2020-01-01",
         }
     )
@@ -113,6 +112,13 @@ def test_nothing_to_add_and_malformed_json_give_the_empty_object(flatten):
     out = flatten([json.dumps({}), "", "not json"])
     assert out[COL] == [constants.EMPTY_CUSTOM_METADATA] * 3
     assert out.features[COL] == Value("string")
+
+
+def test_a_column_empty_in_the_first_write_batch_takes_the_values_of_a_later_one(flatten):
+    """Inferred from the first batch, a column with no value there would be typed `null`."""
+    out = flatten([json.dumps({})] * 1500 + [json.dumps({"water_temperature": 4.5, "Timestamp": "2020-01-01", "ObjID": "7"})])
+    assert (out["water_temperature"][-1], out["timestamp"][-1], out["ObjID"][-1]) == (4.5, "2020-01-01", "7")
+    assert out.features["water_temperature"] == Value("float32")
 
 
 def test_ensure_custom_metadata_fills_a_base_that_predates_it():

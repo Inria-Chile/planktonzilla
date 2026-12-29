@@ -103,6 +103,16 @@ TEXT_VARIABLE_COLUMNS = {
     "salinity": "Salinity",
 }
 
+# The names the temperature column has: that of the published dataset, which the paper analyses
+# and which holds the IFCB instrument's readings, and that of a build, which holds water temperature.
+TEMPERATURE_COLUMNS = ("Temperature", "water_temperature")
+
+
+def temperature_column(names) -> str | None:
+    """Which of :data:`TEMPERATURE_COLUMNS` is among ``names``, or None."""
+    return next((column for column in TEMPERATURE_COLUMNS if column in names), None)
+
+
 # Where the importer configs are, in a checkout and in an installed wheel alike (pyproject.toml
 # ships ``configs`` beside the package).
 IMPORT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs" / "dataset_import"
@@ -111,7 +121,11 @@ IMPORT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs" / "dataset_i
 NO_LINEAGE_KEPT = "no lineage, original label"
 NO_LINEAGE_RENAMED = "no lineage, another label"
 
+# What the temperature column of a build holds (:func:`schema`).
+WATER_TEMPERATURE_NOTE = "Named water_temperature: the water temperature each source records, where it records one."
+
 # What the two columns that are filled for WHOI alone hold (:func:`schema`, :func:`differences`).
+HUMIDITY_MOVED_NOTE = "No column here: it is the humidity inside the instrument, kept as custom_metadata.instrument_humidity."
 IFCB_READINGS_NOTE = (
     "Filled for the WHOI images only, from the `Temp Humidity` line of the header of each IFCB sample bin: "
     "readings the instrument records with the bin."
@@ -527,7 +541,9 @@ def metadata_coverage(metadata: str | os.PathLike | pl.LazyFrame) -> pl.DataFram
     """
     frame = scan_metadata(metadata) if not isinstance(metadata, pl.LazyFrame) else metadata
     dtypes = dict(frame.collect_schema().items())
-    columns = [name for name in (*GEO_ENVIRONMENTAL_COLUMNS, "timestamp", "ObjID") if name in dtypes]
+    temperature = temperature_column(dtypes)
+    variables = [temperature if name == "Temperature" else name for name in GEO_ENVIRONMENTAL_COLUMNS]
+    columns = [name for name in (*variables, "timestamp", "ObjID") if name in dtypes]
 
     def usable(name: str) -> pl.Expr:
         column = pl.col(name)
@@ -549,24 +565,26 @@ def metadata_coverage(metadata: str | os.PathLike | pl.LazyFrame) -> pl.DataFram
 
 
 def temperature_values(metadata: str | os.PathLike | pl.LazyFrame) -> dict[str, object]:
-    """The finite values of the ``Temperature`` column: how many, of which sources, and their range.
+    """The finite values of the temperature column: how many, of which sources, and their range.
 
-    Table 4 calls the column the water temperature at the sampling location. A reader can
-    judge that from the range: sea water does not reach the values the column holds.
+    Table 4 calls the column, ``Temperature``, the water temperature at the sampling location. A
+    reader can judge that from the range: sea water does not reach the values the published
+    column holds. A copy of a build has ``water_temperature`` instead, which is read the same way.
 
     Returns:
         ``images`` (rows with a finite value; 0 when the copy has no such column), ``sources``
         (the datasets they belong to, sorted), ``min`` and ``max`` (None without a value).
     """
     frame = scan_metadata(metadata) if not isinstance(metadata, pl.LazyFrame) else metadata
-    if "Temperature" not in frame.collect_schema().names():
+    column = temperature_column(frame.collect_schema().names())
+    if column is None:
         return {"images": 0, "sources": [], "min": None, "max": None}
-    finite = frame.filter(pl.col("Temperature").is_finite())  # neither null nor NaN: the composite stores both
+    finite = frame.filter(pl.col(column).is_finite())  # neither null nor NaN: the composite stores both
     row = finite.select(
         pl.len().alias("images"),
         pl.col("dataset").unique().sort().implode().alias("sources"),  # one row, whatever the number of sources
-        pl.col("Temperature").min().alias("min"),
-        pl.col("Temperature").max().alias("max"),
+        pl.col(column).min().alias("min"),
+        pl.col(column).max().alias("max"),
     ).collect()
     return {"images": int(row["images"][0]), "sources": row["sources"][0].to_list(), "min": row["min"][0], "max": row["max"][0]}
 
@@ -585,6 +603,7 @@ def schema(metadata_dir: str | os.PathLike) -> pl.DataFrame:
     info = read_info(metadata_dir)
     published = {name: str(dtype) for name, dtype in scan_metadata(metadata_dir).collect_schema().items()}
     published.pop("row_idx", None)
+    temperature = temperature_column(published)
     rows = []
     for feature, paper_type in TABLE_4:
         if feature == IMAGE_COLUMN:
@@ -599,8 +618,12 @@ def schema(metadata_dir: str | os.PathLike) -> pl.DataFrame:
             )
             continue
         note = ""
+        column = temperature if feature == "Temperature" and temperature else feature
         if feature == "Humidity":
-            note = f"The sixth geo-environmental variable; the text of section 2.1 calls it salinity. {IFCB_READINGS_NOTE}"
+            readings = IFCB_READINGS_NOTE if feature in published else HUMIDITY_MOVED_NOTE
+            note = f"The sixth geo-environmental variable; the text of section 2.1 calls it salinity. {readings}"
+        elif column == "water_temperature":
+            note = f'Table 4 describes it as "{reference.TABLE_4_TEMPERATURE}". {WATER_TEMPERATURE_NOTE}'
         elif feature == "Temperature":
             note = f'Table 4 describes it as "{reference.TABLE_4_TEMPERATURE}". {IFCB_READINGS_NOTE}'
         elif feature not in published:
@@ -609,8 +632,8 @@ def schema(metadata_dir: str | os.PathLike) -> pl.DataFrame:
             {
                 "feature": feature,
                 "paper_type": paper_type,
-                "published_type": published.get(feature),
-                "matches": published[feature] == TABLE_4_TYPES.get(paper_type) if feature in published else None,
+                "published_type": published.get(column),
+                "matches": published[column] == TABLE_4_TYPES.get(paper_type) if column in published else None,
                 "note": note,
             }
         )
@@ -618,7 +641,7 @@ def schema(metadata_dir: str | os.PathLike) -> pl.DataFrame:
     rows += [
         {"feature": name, "paper_type": None, "published_type": published[name], "matches": None, "note": "Not in Table 4."}
         for name in info.columns
-        if name not in listed and name in published
+        if name not in listed and name != temperature and name in published
     ]
     schema_ = {
         "feature": pl.String,
@@ -648,7 +671,8 @@ def differences(counts: pl.DataFrame, *, metadata_dir: str | os.PathLike | None 
     gives no row. Most are made on ``counts``. Three are there whatever the table: the licence
     of the aggregate, compared between the paper and the dataset card; the sixth
     geo-environmental variable, compared between the text and the columns of Table 4 (those of
-    the metadata copy when ``metadata_dir`` is given); and what ``Temperature`` holds, compared
+    the metadata copy when ``metadata_dir`` is given); and, unless the copy is a build's (which
+    has ``water_temperature``), what ``Temperature`` holds, compared
     between Table 4 and the code that fills the column (with the values of the metadata copy
     when there is one). Counts the paper prints rounded (17.4M,
     3.74M, the Images column) are compared in that form, and "about 6%" and "approximately 30%"
@@ -835,29 +859,34 @@ def differences(counts: pl.DataFrame, *, metadata_dir: str | os.PathLike | None 
     unnamed = [column for column in GEO_ENVIRONMENTAL_COLUMNS if column not in TEXT_VARIABLE_COLUMNS.values()]
     if missing:
         where = "Table 4 and the published dataset have" if published is not None else "Table 4 has"
-        add(
-            "Section 2.1 (text), Table 4",
-            "geo-environmental variables",
-            ", ".join(missing),
-            ", ".join(unnamed),
-            f"{where} no column for {', '.join(missing)}; the sixth variable there is {', '.join(unnamed)}.",
-        )
+        note = f"{where} no column for {', '.join(missing)}; the sixth variable there is {', '.join(unnamed)}."
+        if published is not None and "Humidity" not in available:
+            note = (
+                f"Table 4 and this copy have no column for {', '.join(missing)}; the sixth variable of Table 4 is "
+                "Humidity, which is in Table 4 only: the build keeps it as custom_metadata.instrument_humidity."
+            )
+        add("Section 2.1 (text), Table 4", "geo-environmental variables", ", ".join(missing), ", ".join(unnamed), note)
 
-    note = IFCB_READINGS_NOTE
+    # A build's copy names the column water_temperature and holds what Table 4 describes.
+    held = "Temperature"
     if metadata_dir is not None:
+        held = temperature_column(scan_metadata(metadata_dir).collect_schema().names()) or held
+    note = IFCB_READINGS_NOTE
+    if metadata_dir is not None and held == "Temperature":
         values = temperature_values(metadata_dir)
         if values["images"]:
             note += (
                 f" Its {values['images']:,} finite values ({', '.join(values['sources'])}) run from "
                 f"{values['min']:.1f} to {values['max']:.1f}."
             )
-    add(
-        "Table 4",
-        "what Temperature holds",
-        reference.TABLE_4_TEMPERATURE,
-        "the temperature the IFCB instrument records for each sample bin",
-        note,
-    )
+    if held == "Temperature":
+        add(
+            "Table 4",
+            "what Temperature holds",
+            reference.TABLE_4_TEMPERATURE,
+            "the temperature the IFCB instrument records for each sample bin",
+            note,
+        )
 
     for column, examples in reference.TABLE_4_EXAMPLES.items():
         if column not in counts.columns:

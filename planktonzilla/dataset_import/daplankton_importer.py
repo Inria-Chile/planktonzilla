@@ -33,12 +33,13 @@ from planktonzilla.dataset_import.dataset_importer import (
     cleanup_imagefolder_empty_dirs,
     unzip,
 )
+from planktonzilla.dataset_import.metadata_sources.files import DAPlanktonMetadata
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
 
 
-class DAPlanktonDatasetImporter(FairdataPackagedDatasetImporter):
+class DAPlanktonDatasetImporter(DAPlanktonMetadata, FairdataPackagedDatasetImporter):
     """Importer for DAPlankton (Batrakhanov et al. 2024), published through Fairdata.
 
     :meth:`_prepare_imagefolder` unwraps the inner archive, locates the subset roots

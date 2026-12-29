@@ -280,7 +280,7 @@ uv run pz_planktonzilla version=1.4.0 push_to_hub=true
 ### Where the raw files come from
 
 A build takes each source's raw files from one Hugging Face dataset repo,
-[`mofomo/raw-plankton-datasets`](https://huggingface.co/datasets/mofomo/raw-plankton-datasets):
+[`project-oceania/raw-plankton-datasets`](https://huggingface.co/datasets/project-oceania/raw-plankton-datasets):
 the copy of every source that [`pz_backup_sources`](#back-up-the-raw-sources) keeps, called *the
 backup* below. Publishers' servers move, close and block clients, and a build that depends on all
 of them fails when one does. The backup holds fixed bytes, so a build can be repeated from the same
@@ -301,7 +301,7 @@ was already on disk.
 
 #### Get access to the backup
 
-1. Request access on the [repo page](https://huggingface.co/datasets/mofomo/raw-plankton-datasets)
+1. Request access on the [repo page](https://huggingface.co/datasets/project-oceania/raw-plankton-datasets)
    with your Hugging Face account, and wait for the approval.
 2. Give the build a token of that account:
 
@@ -329,9 +329,9 @@ Without access, the default build still runs. Each file is downloaded from its p
 log says why (one line, wrapped here):
 
 ```
-Could not fetch «isiisnet/113146.tar» of the backup mofomo/raw-plankton-datasets@a154434e4a73:
-the repo mofomo/raw-plankton-datasets is gated and this request was not let in: request access at
-https://huggingface.co/datasets/mofomo/raw-plankton-datasets, then log in with that account
+Could not fetch «isiisnet/113146.tar» of the backup project-oceania/raw-plankton-datasets@a154434e4a73:
+the repo project-oceania/raw-plankton-datasets is gated and this request was not let in: request access at
+https://huggingface.co/datasets/project-oceania/raw-plankton-datasets, then log in with that account
 (`hf auth login`) or set HF_TOKEN. HF_TOKEN takes precedence over a saved login, and a
 fine-grained token must itself be allowed to read gated repos. Taking it from its publisher
 instead. Set raw_files_from=origin to skip the backup.
@@ -472,21 +472,23 @@ from.
   `raw_files_from`.
 - **A hand-downloaded archive** (`manual_download_local_file_names`, as the registry's
   `extra_overrides` set it) is used as it is. It shadows the backup, the mirrors and the URLs.
-- **The per-image metadata that two redefiners request from live services.** `raw_files_from`
-  governs the raw files an import reads, not the metadata step that follows it. The `ecotaxa`
-  redefiner (sources `flowcamnet`, `uvp6net`, `zooscan`, `planktoscope`, `global_uvp5`) sends one
-  request per image to `https://ecotaxa.obs-vlfr.fr/api/object/<id>`. The `whoi` redefiner (source
-  `whoi`) sends two requests per IFCB bin to `https://ifcb-data.whoi.edu`. A request that fails
-  leaves those metadata fields empty and the build goes on. `backup_only` does not stop these
-  requests. The other redefiners (`none`, `jedi`, `frepj`, `tara_pacific`) read local
-  files only.
+- **The metadata the importers ask for.** `raw_files_from` governs the raw files, not the
+  metadata. Each importer extracts its own source's metadata (`planktonzilla/dataset_import/`,
+  `metadata.py` and `metadata_sources/`): EcoTaxa exports, WHOI's IFCB dashboard, and tables
+  published on Zenodo, figshare and other hosts, listed in each importer's `metadata_urls`. The
+  result is kept in `<data_dir>/metadata/` with the answers cached in
+  `<data_dir>/metadata_sources/`, so a later run asks nothing again; an interrupted extraction
+  resumes. The table is extracted again when the imagefolder is rebuilt, and
+  `refresh=redownload` also forgets the cached answers. The pre-flight probes the metadata URLs
+  of a source whose table is still to be extracted, imagefolder or not.
+  A request that fails stops the build: no source is written without metadata it records.
+  `backup_only` does not stop these requests. `dataset_import.metadata_workers` bounds how many are
+  in flight. A source whose imagefolder is reused but whose extraction reads its raw files
+  downloads them again.
 
   The requests are counted by outcome (answered, not found, another status, transport error).
-  Each source ends its metadata step with one line of those counts, a warning when a request
-  was not answered. A service that answers none of the first 100 requests of a source is named
-  at once, so that the build can be stopped then and not days later. The build ends with the
-  same lines and saves the counts beside the dataset, in
-  `<output_dir>.metadata_fetch_report.json`. The counts stop nothing and change no value.
+  The build ends with one line of those counts per source and saves them beside the dataset, in
+  `<output_dir>.metadata_fetch_report.json`.
 
   That file reports on the dataset beside it, not on the last run. A source that a run rebuilds
   has the counts of that run, and no entry when it asked no service. A source carried over from
@@ -531,14 +533,14 @@ takes ([`raw_files_from`](#where-the-raw-files-come-from)):
 
 - **Without `raw_files_from`**, a file the backup holds is checked in the backup, and its publisher
   is not asked. A passing source says so:
-  `[ok  ] download:isiisnet    1 target(s) reachable, 795.0 MB, all checked in the Hub backup mofomo/raw-plankton-datasets@a154434e4a73`.
+  `[ok  ] download:isiisnet    1 target(s) reachable, 795.0 MB, all checked in the Hub backup project-oceania/raw-plankton-datasets@a154434e4a73`.
   This run says nothing about the publishers. If you ran `dry_run=true check_downloads=all` on a
   schedule to learn when a publisher moves an archive, add `raw_files_from=origin` to that job.
 - **With `raw_files_from=origin`**, every source is probed at its publisher and the backup is not
   asked: the audit of the publishers.
 - **When the backup is out of reach** (no access to the gated repo, the Hub unreachable), the
   default report says so once, in a first line named `backup`:
-  `[WARN] backup               https://huggingface.co/datasets/mofomo/raw-plankton-datasets — unavailable - <reason>; a real run takes the files of <N> source(s) from their publisher(s) instead: isiisnet, whoi, …`.
+  `[WARN] backup               https://huggingface.co/datasets/project-oceania/raw-plankton-datasets — unavailable - <reason>; a real run takes the files of <N> source(s) from their publisher(s) instead: isiisnet, whoi, …`.
   It is a warning and blocks nothing, since a real run goes on without the backup. On a real run
   with `check_downloads=all` the line names only the sources that run fetches, and adds
   `; this run fetches nothing for <N> source(s) whose imagefolder it reuses: …`. Each source is
@@ -651,7 +653,7 @@ Two guards worth knowing, both of which stop a run before it does any I/O:
 ### Back up the raw sources
 
 `pz_backup_sources` copies the files of every source in the `datasets` registry, **unmodified**,
-into one Hugging Face dataset repo: `mofomo/raw-plankton-datasets` by default. That repo is where a
+into one Hugging Face dataset repo: `project-oceania/raw-plankton-datasets` by default. That repo is where a
 build takes its raw files from ([Where the raw files come from](#where-the-raw-files-come-from)), so
 a build no longer depends on every publisher's server staying up. It composes each source's
 importer from the same configuration as `pz_planktonzilla`, `extra_overrides` included, so it copies
@@ -679,7 +681,7 @@ table gives every source's provenance, license and citation; and a `manifest.jso
 file with its size, sha256 and origin. A run merges its sources into the `manifest.json` it finds on
 the Hub, so one that is there and is not a JSON object (not valid JSON, or a hand edit that left
 something else), or whose `sources` is not one, stops the run before anything is uploaded.
-`mofomo/raw-plankton-datasets` is public and gated. A repo that this command creates is created
+`project-oceania/raw-plankton-datasets` is public and gated. A repo that this command creates is created
 public (`push_as_private=false`); gating is a setting made on the Hub, and the run reports it
 without changing it.
 
@@ -689,6 +691,9 @@ without changing it.
   again, so run it with the build's `data_dir`. An archive that a default build took from the backup
   is not such a file: the build keeps it apart (under `…_raw_download/backup/`), this command never
   looks there, and the publisher is asked again.
+- **WHOI's metadata files** are kept beside its archives: the dashboard's export table, the MVCO
+  daily temperature table, and every bin's `.hdr` packed into `mvco_headers.tar`. A build reads them
+  from the backup and asks the publisher only for what the backup does not cover.
 - **Hand-downloaded archives** (`extra_overrides`), **Fairdata packages** and FREPJ's **sidecar
   tables** are copied as the build obtains them. Mirrors (`archive_mirrors`) are skipped: they are
   copies of what is being backed up.
@@ -798,20 +803,32 @@ Adding those columns to the *published* dataset changes its schema, so publish i
 Hub branch rather than over the revision the paper and the released models are pinned to:
 
 ```bash
-# Strictly additive: annotate the frozen data, change nothing else, publish to a v1.1 branch
+# Annotate the frozen data (and migrate `Temperature`, below), publish to a v1.1 branch
 uv run pz_planktonzilla base=hub sources=[] sync_taxonomy=false \
   push_to_hub=true push_revision=v1.1 version=1.1.0
 ```
 
-`sync_taxonomy=false` is what makes that run additive: the taxonomy CSV is never read and every
+`sync_taxonomy=false` keeps the taxonomy as published: the taxonomy CSV is never read and every
 published taxonomy/ID value is carried through untouched. Drop it only when you actually intend
 to republish the taxonomy too.
 
 The same holds for `custom_metadata` (added for v1.2): one JSON object per image holding what
-only its source knows and no consolidated column covers — FREPJ's `magnification` and raw `site`
-token; the literal `{}` for every other source. A base that predates the column is
+only its source knows and no consolidated column covers (instrument, station, sampling gear, where
+each value comes from, ...); the literal `{}` where there is nothing. A base that predates the column is
 filled with `{}` on its next `pz_planktonzilla base=…` run (logged loudly), so that run too
 belongs on a new `push_revision`, not over the frozen one.
+
+The published column `Temperature` is named `water_temperature` in a build and holds water
+temperature only; the WHOI instrument readings it held move to
+`custom_metadata.instrument_temperature`. The column `Humidity`, which is the instrument's too, moves to
+`custom_metadata.instrument_humidity`. A base that still has those columns is migrated when it is
+loaded, so the command above does that as well as adding the license ones.
+
+Metadata values are the ones each source recorded: nothing is range checked away, replaced or converted
+to another unit or time zone. What is wrong with a row is said in the column `validation_issues`, a JSON
+list of short messages (`[]` when there is none, never null). To filter out flagged rows:
+`ds.filter(lambda issues: issues == "[]", input_columns=["validation_issues"])`. See KI-42 in
+[`KNOWN_ISSUES.md`](planktonzilla/planktonzilla_dataset/utils/KNOWN_ISSUES.md).
 
 `push_revision` targets a branch; `version` tags it. Tag the frozen state *first* so `v1.0`
 keeps pointing at the original bytes:
@@ -1234,7 +1251,7 @@ retry a publisher's archive downloaded through `datasets`. An import sets it wit
 **If your `data_dir` already holds a Tara Pacific imagefolder that was built from EcoTaxa** (by a
 run that predates the backup, or one that had no access to it), its manifest was paged from EcoTaxa
 by that run. When that manifest is not the file the backup pins, it stays in use all the same: the
-vignettes on disk were placed by it, the imagefolder is counted against it, and the redefiner reads
+vignettes on disk were placed by it, the imagefolder is counted against it, and the metadata step reads
 its rows. The source is reused as it is, the backup is not asked for a manifest, and every build of
 it logs one warning per manifest (a second look at the same manifest in that run, which
 `pz_planktonzilla` makes, is one line at `INFO`):
@@ -1242,7 +1259,7 @@ it logs one warning per manifest (a second look at the same manifest in that run
 ```
 «tara_pacific_manta»: the EcoTaxa manifest
 «<data_dir>/tara_pacific_manifests/ecotaxa_project_1344.tsv» (1344) is not the file the backup
-mofomo/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and the pin says <m>). It is kept,
+project-oceania/raw-plankton-datasets@a154434e4a73 pins (it is <n> bytes and the pin says <m>). It is kept,
 because the imagefolder «<imagefolder>» was laid out from it: this source is imported as that
 manifest lists it, not as the backup does. Nothing needs doing. An account with access to the backup
 can rebuild the source from the pinned manifest and the backup's shards with `pz_planktonzilla
@@ -1296,8 +1313,8 @@ Practical consequences:
 - The manifests in `<data_dir>/tara_pacific_manifests/` are **reused**: a manifest that is the pinned
   file is never fetched again, `refresh=redownload` included. Under `raw_files_from=origin` a
   manifest on disk is reused until deleted (or until `refresh=redownload`, which pages it again).
-  They are also what the `tara_pacific` redefiner reads, so the
-  redefine step makes **zero** requests — unlike `redefiner: ecotaxa`, which issues one per image.
+  The metadata step reads them too, with one EcoTaxa request per net sample and the Tara Pacific
+  environmental table; it asks nothing per image.
 - The vignette fetch is **resumable**: an image already on disk is skipped, so an interrupted run is
   finished by re-running it, not restarted. An import refuses to finish while more than
   `dataset_import.ecotaxa_max_missing_images` (default 0) vignettes are still missing.

@@ -80,6 +80,10 @@ http_user_agent: null
 # number so the config does not pin one machine's core count.
 num_proc: null
 
+# How many requests the metadata extraction of a source may have in flight at a metadata
+# service (EcoTaxa, the WHOI dashboard).
+metadata_workers: 8
+
 # Tries of each file fetched from the backup and of each EcoTaxa request, and of the
 # patient fetch of a Tara Pacific shard from the backup, which waits for an unreachable
 # Hub to come back between two tries (the vault fetch that replaces a shard costs one

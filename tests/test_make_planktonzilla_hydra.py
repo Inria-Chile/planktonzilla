@@ -78,6 +78,7 @@ def _drive(monkeypatch, cfg, tmp_path, entry_point, push_mock=None):
     importer.sidecar_targets.return_value = []
     importer.missing_sidecars.return_value = []
     importer.ensure_sidecars.return_value = {}
+    importer.fetch_report = gp.FetchReport()
     monkeypatch.setattr(gp.hydra.utils, "instantiate", lambda *a, **k: importer)
     monkeypatch.setattr(gp.os, "listdir", lambda p: ["dummy_category"])
     monkeypatch.setattr(gp, "load_dataset", lambda *a, **k: MagicMock())
@@ -85,7 +86,7 @@ def _drive(monkeypatch, cfg, tmp_path, entry_point, push_mock=None):
     captured_redefiners = {}
     tiny = Dataset.from_dict({"x": [1]})
 
-    def _fake_redefine(self, hf_dataset, dataset_name, num_proc):
+    def _fake_redefine(self, hf_dataset, dataset_name, num_proc, *, importer):
         captured_redefiners[dataset_name] = type(self)
         return tiny
 
@@ -144,7 +145,7 @@ def test_datasets_table_inherited_intact():
     """
     cfg = _compose(job_name="test_make_table")
 
-    actual = [(d["name"], d["import_name"], d["cleanup"], d["redefiner"]) for d in cfg.datasets]
+    actual = [(d["name"], d["import_name"], d["cleanup"]) for d in cfg.datasets]
     assert actual == EXPECTED_TABLE
 
     GlobalHydra.instance().clear()
@@ -1294,7 +1295,7 @@ def _built_stub(tmp_path, **kwargs):
     return _StubImporter(imagefolder, **kwargs)
 
 
-_SRC = {"name": "src", "import_name": "src", "cleanup": False, "redefiner": "none"}
+_SRC = {"name": "src", "import_name": "src", "cleanup": False}
 
 
 def test_missing_sidecars_make_a_built_source_a_fetcher(tmp_path):
@@ -1363,6 +1364,7 @@ def _drive_plain_run(monkeypatch, cfg, tmp_path, ensure_side_effect, import_side
     importer = MagicMock()
     importer.imagefolder_dir = tmp_path
     importer.ensure_sidecars.side_effect = ensure_side_effect
+    importer.fetch_report = gp.FetchReport()
     monkeypatch.setattr(gp.hydra.utils, "instantiate", lambda *a, **k: importer)
     monkeypatch.setattr(mk, "import_and_redefine_source", import_side_effect)
     monkeypatch.setattr(mk, "assert_consolidated_schema", lambda ds, **k: None)

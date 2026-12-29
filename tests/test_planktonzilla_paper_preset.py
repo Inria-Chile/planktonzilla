@@ -222,7 +222,11 @@ def test_the_dataset_a_build_saves_names_the_table_it_was_built_with(tmp_path, m
     cfg = _compose(
         "planktonzilla_paper", ["sources=[isiisnet,lensless]", f"data_dir={tmp_path / 'data'}", f"output_dir={output_dir}"]
     )
-    monkeypatch.setattr(gp.hydra.utils, "instantiate", lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}))
+    monkeypatch.setattr(
+        gp.hydra.utils,
+        "instantiate",
+        lambda *args, **kwargs: MagicMock(ensure_sidecars=lambda: {}, fetch_report=gp.FetchReport()),
+    )
     monkeypatch.setattr(
         mk, "import_and_redefine_source", lambda entry, **kwargs: Dataset.from_dict({"dataset": [entry["name"]]})
     )

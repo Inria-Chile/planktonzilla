@@ -39,7 +39,7 @@ description: |
 # names a commit), and sha256 + size are checked on every download and before every
 # reuse. A copy that does not match is refused and the next route is tried.
 # A mirror is fetched anonymously, with no token, so its repo must be public and ungated.
-# An entry therefore CANNOT point at the Hub backup (mofomo/raw-plankton-datasets):
+# An entry therefore CANNOT point at the Hub backup (project-oceania/raw-plankton-datasets):
 # that repo is gated, the request would be refused, and its copy is route 1 already.
 # The shape of an entry:
 #   - url: "https://huggingface.co/datasets/<public repo>/resolve/<commit hash>/0127422.2.3.tar.gz"

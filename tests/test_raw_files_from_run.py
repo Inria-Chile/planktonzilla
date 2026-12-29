@@ -47,6 +47,8 @@ from .backup_route_helpers import CONFIG_DIR, FAKE_TOKEN, Probes, compose_import
 from .test_gen_planktonzilla_hydra import EXPECTED_TABLE, _expected_overrides, _write_taxonomy_csv
 from .test_make_planktonzilla_hydra import _drive, _StubImporter
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 # What stands for a token found in the environment: never a real credential.
 AMBIENT = "ambient-test-token"
 # Every token a test here puts anywhere: none of them may reach an override or a log line.
@@ -119,7 +121,7 @@ def _recorded_blocks(monkeypatch, importer_factory=None):
 
 
 def _entry(name, import_name=None, **extra):
-    return {"name": name, "import_name": import_name or name, "cleanup": False, "redefiner": "none", **extra}
+    return {"name": name, "import_name": import_name or name, "cleanup": False, **extra}
 
 
 def _no_token_anywhere(blocks, caplog):
@@ -150,7 +152,7 @@ def test_with_the_key_unset_every_block_is_the_one_the_run_always_emitted(tmp_pa
 
     blocks, _, _ = _drive(monkeypatch, cfg, tmp_path, mk.main)
 
-    assert blocks == [_expected_overrides(data_dir, import_name, cleanup) for _, import_name, cleanup, _ in EXPECTED_TABLE]
+    assert blocks == [_expected_overrides(data_dir, import_name, cleanup) for _, import_name, cleanup in EXPECTED_TABLE]
 
 
 @pytest.mark.parametrize("refresh", ["reuse", "rebuild", "redownload"])
@@ -219,7 +221,7 @@ def test_the_command_hands_the_route_to_every_source(tmp_path, monkeypatch):
             "dataset_import.num_proc=1",
             "dataset_import.raw_files_from=origin",
         ]
-        for _, import_name, cleanup, _ in EXPECTED_TABLE
+        for _, import_name, cleanup in EXPECTED_TABLE
     ]
 
 
@@ -284,7 +286,7 @@ def test_the_deprecated_command_leaves_the_frozen_block_alone_when_the_key_is_un
 
     blocks, _, _ = _drive(monkeypatch, cfg, tmp_path, gp.main)
 
-    assert blocks == [_expected_overrides(data_dir, import_name, cleanup) for _, import_name, cleanup, _ in EXPECTED_TABLE]
+    assert blocks == [_expected_overrides(data_dir, import_name, cleanup) for _, import_name, cleanup in EXPECTED_TABLE]
     assert all(len(block) == 4 for block in blocks)
 
 
@@ -296,7 +298,7 @@ def test_the_deprecated_command_forwards_the_key_as_the_last_override(tmp_path, 
 
     assert blocks == [
         [*_expected_overrides(data_dir, import_name, cleanup), f"dataset_import.raw_files_from={route}"]
-        for _, import_name, cleanup, _ in EXPECTED_TABLE
+        for _, import_name, cleanup in EXPECTED_TABLE
     ]
 
 
@@ -1107,10 +1109,10 @@ def test_wherever_a_typed_token_is_offered_the_reader_is_told_where_hydra_saves_
 
 @pytest.mark.parametrize("where", ["the help page", "configs/planktonzilla.yaml"])
 def test_backup_only_is_described_by_what_the_importers_do(where):
-    # A build under backup_only is not a build without publishers: the `ecotaxa` and `whoi`
-    # redefiners ask EcoTaxa and WHOI for metadata after the import, whatever the route.
+    # A build under backup_only is not a build without publishers: the importers ask
+    # EcoTaxa, WHOI and other services for metadata, whatever the route.
     said = _said(where)
 
     assert "no importer sends a request to a publisher" in said
-    assert "the ecotaxa and whoi redefiners still ask EcoTaxa and WHOI for metadata after the import" in said
+    assert "the importers still ask EcoTaxa, WHOI and other services for metadata" in said
     assert "no request reaches a publisher" not in said and "never ask a publisher" not in said

@@ -23,8 +23,8 @@ So the lifecycle is re-seated rather than re-implemented:
   * the per-object MANIFEST is a SIDECAR — the base class's name for a build-time input
     outside the archive lifecycle that every run needs, imagefolder reused or not. It is
     exactly that: ``_prepare_imagefolder`` reads it to lay out the images, and
-    :class:`~planktonzilla.planktonzilla_dataset.generate_planktonzilla.TaraPacificRedefiner`
-    reads it again, on every run, for each object's coordinates, date and depth. Fetching
+    :class:`~planktonzilla.dataset_import.metadata_sources.live.TaraPacificMetadata`
+    reads it again for each object's coordinates, date and depth. Fetching
     it through ``ensure_sidecars`` also means the pre-flight probes it where the run would
     take it from (``pz_planktonzilla dry_run=true`` reports it under ``sidecars:``) instead
     of discovering a dead host hours in: by default the backup's pinned copy, and its
@@ -51,7 +51,7 @@ files, unmodified, packed into tar shards — and with a backup in use
   * a manifest is a PINNED raw file like any archive: a missing one comes from the
     backup, and one on disk that is the pinned file is kept. It is also the companion
     of the imagefolder laid out from it, since it decides which objects exist, their
-    class dir and, through the redefiner, every row's metadata. So a manifest on disk
+    class dir and, through the metadata step, every row's metadata. So a manifest on disk
     that is NOT the pinned file (an earlier run paged it from EcoTaxa) is replaced by
     the backup's copy only while the imagefolder holds no vignette, or on a forced
     download, which removes that imagefolder first. Under an imagefolder that was
@@ -78,6 +78,7 @@ from tqdm import tqdm
 
 from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import DatasetImporter, is_dir_empty
+from planktonzilla.dataset_import.metadata_sources.live import TaraPacificMetadata
 from planktonzilla.utils.logger import get_pylogger
 
 logger = get_pylogger(__name__)
@@ -154,7 +155,7 @@ def _write_member(stream, size: int, destination: Path) -> None:
         raise
 
 
-class TaraPacificDatasetImporter(DatasetImporter):
+class TaraPacificDatasetImporter(TaraPacificMetadata, DatasetImporter):
     """Base importer for one Tara Pacific source, assembled from public EcoTaxa projects.
 
     Concrete subclasses set :attr:`SOURCE_NAME` only. They exist as separate classes
@@ -405,7 +406,7 @@ class TaraPacificDatasetImporter(DatasetImporter):
           * when it is another manifest (one an earlier run paged from EcoTaxa) and the
             imagefolder holds vignettes, it is kept as well, with a warning. Those
             vignettes were placed by it, the imagefolder is judged complete by its count
-            and the redefiner reads every row's metadata from it: the pinned manifest in
+            and the metadata step reads every row's metadata from it: the pinned manifest in
             its place would leave objects under the class dir it no longer gives them,
             and others without the metadata it no longer lists, with nothing to show
             for it. ``force_download`` (which ``refresh=redownload`` passes down)

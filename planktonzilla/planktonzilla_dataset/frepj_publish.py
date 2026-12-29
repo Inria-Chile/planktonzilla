@@ -64,7 +64,7 @@ INTERMEDIATE_NOTE = "intermediate validation build (v1.2)"
 # Columns the smoke-load must find on a streamed example to call the load a PASS, and the
 # keys its `custom_metadata` JSON object must carry. FREPJ has no column of its own: the
 # magnification and the raw site token live in `custom_metadata`, the normalized
-# sampling date in `timestamp` (see FrepjRedefiner).
+# sampling date in `timestamp` (see FREPJMetadata).
 EXPECTED_FREPJ_COLUMNS = (
     "proposed_label",
     "timestamp",
@@ -268,11 +268,12 @@ FREPJ-Z (Freshwater Plankton in Japanese Lakes and Reservoirs, I. Zooplankton), 
 The consolidated planktonzilla schema — `image`, the source provenance (`dataset`,
 `original_label`, `original_path`), the seven taxonomy ranks and label extras, the five
 external-ID columns, the metadata columns (`Latitude`, `Longitude`, `timestamp`, …) and the
-per-image `license` / `license_url` — plus, as in every planktonzilla source, one JSON object
+per-image `license` / `license_url` — `{constants.VALIDATION_COL}`, a JSON list saying what is wrong with a
+row's metadata (`[]` when nothing; values are never changed), plus, as in every planktonzilla source, one JSON object
 per image in `{constants.CUSTOM_METADATA_COL}` holding what only this source knows:
 
 - `{constants.CUSTOM_METADATA_COL}`: `{{"magnification": "40" | "100", "site": "<sampling-site token as
-  published upstream>"}}`.
+  published upstream>", "sampling_date": "<the date as published upstream>"}}`.
 - `timestamp`: the upstream sampling date normalized to ISO `YYYY-MM-DD`. The source column
   is hand-typed free text; values that cannot be read without guessing (about 1.9% of the
   images) are null. `Latitude` / `Longitude` are resolved from the site token for about 87%

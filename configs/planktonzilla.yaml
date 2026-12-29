@@ -124,8 +124,8 @@ refresh: reuse
 #                  cannot serve is downloaded from its publisher, with a warning
 #   backup_only -> the backup copy or an error: no importer sends a request to a publisher
 #   origin      -> the publisher only, as if the backup did not exist
-# Whatever the value, the `ecotaxa` and `whoi` redefiners still ask EcoTaxa and WHOI for
-# metadata after the import: the key governs the raw files only.
+# Whatever the value, the importers still ask EcoTaxa, WHOI and other services for
+# metadata: the key governs the raw files only.
 # A value applies to EVERY source of the run and wins over an `extra_overrides` entry
 # of the registry and over `import_overrides` below. A value that is none of these is
 # refused before anything is built.

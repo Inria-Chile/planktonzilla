@@ -62,6 +62,8 @@ from .test_backup_sources import FakeApi
 from .test_tara_pacific_backup import FakeEcoTaxa, _build
 from .test_tara_pacific_importer import _manifest_row
 
+pytestmark = pytest.mark.usefixtures("no_metadata_probes")
+
 # Routes of the pins that stand for no file an importer fetches: an archive that ships
 # with the package, the list of vignettes EcoTaxa's vault did not serve, a file somebody
 # placed by hand.
@@ -309,6 +311,14 @@ def test_with_the_backup_refused_the_run_says_so_once_and_reads_as_on_the_publis
 ):
     publisher_route = _at_the_publishers(tmp_path)
     [(_, down)] = publisher_route.remote["zoolake"]
+    # With a backup, WHOI's metadata files are listed beside its archives, and these are their fallbacks.
+    whoi = _importers(tmp_path / "whoi-metadata", "raw_files_from=origin")["whoi"]
+    fallbacks = [("url", url) for url in whoi.metadata_urls]
+    publisher_route.asked = sorted(publisher_route.asked + fallbacks)
+    publisher_route.lines["whoi"] = (
+        f"{len(publisher_route.remote['whoi']) + len(fallbacks)} target(s) reachable, "
+        f"{naturalsize((len(publisher_route.remote['whoi']) + len(fallbacks)) * Probes.SIZE)}"
+    )
     hub = FakeHub.of_pins(packaged_pins).install(monkeypatch).fail(GATED)
 
     run = _dry_run(tmp_path, monkeypatch, caplog, hub=hub, down={down} if publishers == "one down" else ())

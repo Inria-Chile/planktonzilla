@@ -35,9 +35,11 @@ root = pyrootutils.setup_root(
 
 
 import datasets
+import requests
 from datasets import ClassLabel, Dataset, DatasetDict, Features, Image, Value
 from PIL import Image as PILImage
 
+from planktonzilla.dataset_import.metadata import MetadataExtractor
 from planktonzilla.planktonzilla_dataset import constants
 from planktonzilla.planktonzilla_dataset import generate_planktonzilla as gp
 
@@ -68,8 +70,8 @@ def test_sparse_null_taxonomy_map_does_not_crash_under_multiprocessing(monkeypat
     def _no_network(*args, **kwargs):
         raise AssertionError("network called")
 
-    monkeypatch.setattr(gp.requests, "get", _no_network)
-    monkeypatch.setattr(gp.requests.Session, "get", _no_network)
+    monkeypatch.setattr(requests, "get", _no_network)
+    monkeypatch.setattr(requests.Session, "get", _no_network)
 
     # Determinism for the module-global num_proc read by _serialize/_flatten metadata maps
     # (the taxonomy map itself uses the redefine() num_proc arg below).
@@ -95,10 +97,10 @@ def test_sparse_null_taxonomy_map_does_not_crash_under_multiprocessing(monkeypat
     csv_path = tmp_path / "taxo.csv"
     csv_path.write_text(_CSV_HEADER + "\n" + _CSV_ROW + "\n")
 
-    redefiner = gp.NoMetadataRedefiner(csv_taxonomies_path=str(csv_path))
+    redefiner = gp.RedefineDataset(csv_taxonomies_path=str(csv_path))
 
     # Without the fix this raises TypeError: Couldn't cast array of type string to null.
-    ds = redefiner.redefine(hf_dataset=hf, dataset_name="src", num_proc=2)
+    ds = redefiner.redefine(hf_dataset=hf, dataset_name="src", num_proc=2, importer=MetadataExtractor())
 
     assert len(ds) == _N_NULL + _N_STR
 
