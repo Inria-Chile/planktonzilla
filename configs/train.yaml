@@ -52,6 +52,8 @@ resume_from_ckpt_path: null
 
 # Hugging Face hub config
 # hf_token: ${oc.env:HF_TOKEN, null}
+# true uploads the trained model at the end of the run. A CLIP classifier (model.type: clip) cannot be uploaded: it has
+# no config.json, without which `from_pretrained` cannot open a model. Such a run is refused before it starts.
 model_push_to_hub: false
 model_push_to_hub_org_name: project-oceania
 model_push_to_hub_repo_name_prefix: pz # names of uploaded models will have this prefix

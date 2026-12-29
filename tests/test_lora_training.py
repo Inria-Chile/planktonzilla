@@ -461,6 +461,30 @@ def test_the_model_card_of_a_resumed_run_has_each_result_under_its_heading(run, 
     assert [row[headings.index("F1")] for row in rows] == ["0.5", "0.9", "0.5"]
 
 
+# A CLIP classifier with random weights, of the smallest ViT that open_clip ships. It is trained without an adapter.
+CLIP = ("model=vit-base-clip-224-openai", "model._args_=[ViT-S-32-alt,'']", "num_features=384", "img_size=224", "peft=default")
+
+
+def test_a_clip_classifier_to_be_uploaded_is_refused_before_anything_is_prepared(run, monkeypatch):
+    """`Trainer.push_to_hub` reads the config of the model, and this one has none: the run failed after all its training."""
+    monkeypatch.setattr("planktonzilla.dataset.load_dataset", lambda *args, **kwargs: pytest.fail("the dataset was loaded"))
+
+    with pytest.raises(ValueError, match=r"model_push_to_hub=true cannot be used with a CLIP classifier \(model.type: clip\)"):
+        run(*CLIP, "model_push_to_hub=true")
+
+
+def test_a_clip_classifier_that_is_not_uploaded_is_trained_and_its_checkpoints_are_kept(run, uploaded, tmp_path):
+    clip = run(*CLIP)
+
+    model = clip.trainer.model
+    assert isinstance(model, ClipClassifier)
+    assert (clip.trainer.state.global_step, clip.trainer.state.best_model_checkpoint) == (12, str(tmp_path / "checkpoint-8"))
+    best = load_file(tmp_path / "checkpoint-8" / "model.safetensors")
+    assert best.keys() == model.state_dict().keys()
+    assert all(torch.equal(model.state_dict()[name], tensor) for name, tensor in best.items())
+    assert uploaded == []
+
+
 # --------------------------------------------------------------------------------------
 # The adapter alone
 # --------------------------------------------------------------------------------------
