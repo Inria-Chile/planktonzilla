@@ -381,6 +381,10 @@ class MetadataExtractor:
         """
         return False
 
+    def backup_metadata_urls(self) -> tuple[str, ...]:
+        """The publisher URLs :meth:`backup_metadata_files` reads, for the backup's dry run to probe."""
+        return ()
+
     def backup_metadata_files(self, context: MetadataContext, archives: list[Path], staging: Path) -> list:
         """``(file name, path, origin)`` of metadata files ``pz_backup_sources`` should also keep; none by default.
 

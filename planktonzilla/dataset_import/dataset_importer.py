@@ -2188,22 +2188,34 @@ class DatasetImporter(MetadataExtractor):
         metadata table on disk a run does not ask for them, so a failure is then a
         warning; not so under ``force_download``, which extracts again.
         """
-        results = []
+        results, pinned = [], []
         # Some of these are generated per request: WHOI's export takes about 25 s to send its
         # first byte, too close to the default check_timeout of 30 s.
         timeout = max(timeout, METADATA_PROBE_TIMEOUT)
         for url in self.metadata_urls:
             if url in probed:
                 continue
-            if self.backup_entry_for(url) is not None:
-                # Pinned: a run reads the backup's copy, which is listed (and probed) as a sidecar.
+            entry = self.backup_entry_for(url)
+            if entry is not None:
+                pinned.append(self.backup_target(entry))  # a run reads the backup's copy, so that is probed
                 continue
             result = probe_url(url, timeout=timeout, session=session, user_agent=self.http_user_agent)
             warning = None  # what probe_url warns about concerns the download of an archive
             if not result.ok and not self.force_download and self.metadata_table_is_current():
                 warning = f"{result.detail} (the metadata table already on disk is reused)"
             results.append(replace(result, kind="metadata", size=None, ok=result.ok or warning is not None, warning=warning))
+        # Those already among the download targets were probed there.
+        pinned = [target for target in [*pinned, *self._backup_only_metadata_targets()] if target[1] not in probed]
+        if pinned:
+            results.extend(
+                replace(result, kind="metadata", size=None)
+                for result in self._probe_with_backup(pinned, timeout=timeout, session=session)
+            )
         return results
+
+    def _backup_only_metadata_targets(self) -> list[tuple[str, str]]:
+        """Backup copies of metadata files that no publisher URL in :attr:`metadata_urls` stands for."""
+        return []
 
     def _probe_target(self, kind: str, location: str, *, timeout: int, session) -> ProbeResult:
         """Probe one target that is not a backup copy: a URL, a mirror, a Fairdata PID or a local file."""
@@ -3154,8 +3166,35 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
         if self.backup is None:
             return []
         targets = [self.target_for(url) for url in self.metadata_urls if self.backup_entry_for(url)]
-        headers = self.backup.named(WHOI_HDR_ARCHIVE)
-        return targets + ([self.backup_target(headers)] if headers else [])
+        return targets + self._backup_only_metadata_targets()
+
+    def _backup_only_metadata_targets(self) -> list[tuple[str, str]]:
+        headers = None if self.backup is None else self.backup.named(WHOI_HDR_ARCHIVE)
+        return [self.backup_target(headers)] if headers else []
+
+    def _metadata_entries(self) -> list[source_backup.BackupEntry]:
+        """The pins of the metadata files, empty without a backup."""
+        if self.backup is None:
+            return []
+        entries = [self.backup_entry_for(url) for url in self.metadata_urls] + [self.backup.named(WHOI_HDR_ARCHIVE)]
+        return [entry for entry in entries if entry is not None]
+
+    def missing_sidecars(self) -> list[Path]:
+        """The pinned metadata files a run would fetch."""
+        paths = [(self.whoi_backup_dir / entry.sha256[:16] / entry.path, entry) for entry in self._metadata_entries()]
+        return [path for path, entry in paths if not path.is_file() or source_backup.pin_problem(path, entry)]
+
+    def ensure_sidecars(self) -> dict[str, Path]:
+        """Fetch the pinned metadata files; one the backup cannot serve is left to the publisher.
+
+        Under ``raw_files_from=backup_only`` :meth:`fetch_from_backup` raises instead.
+        """
+        files = {}
+        for entry in self._metadata_entries():
+            path = self.fetch_from_backup(entry, directory=self.whoi_backup_dir)
+            if path is not None:
+                files[entry.name] = path
+        return files
 
     def _probe_target(self, kind: str, location: str, *, timeout: int, session) -> ProbeResult:
         """A metadata file probed as a backup copy's fallback is as slow to answer as ever."""

@@ -425,3 +425,12 @@ def test_whoi_reads_the_backups_copies_and_asks_the_dashboard_only_for_the_rest(
 
     assert session.seen == [live.WHOI_HDR_URL.format(bin_id=new)]
     assert sorted(record["Temperature"] for record in records.values()) == [20.0, 21.0]
+
+
+def test_whoi_header_cache_keeps_the_line_ends_the_dashboard_serves(tmp_path):
+    bin_id, served = "IFCB1_2006_280_010403", "Temp Humidity\r\n20, 30\r\n"
+    extractor = _extractor(live.WHOIMetadata, tmp_path)
+    session = _Session({live.WHOI_HDR_URL.format(bin_id=bin_id): served.encode()})
+    context = MetadataContext(extractor, session=session)
+    assert [live.WHOIMetadata._whoi_header(context, bin_id) for _ in range(2)] == [served, served]
+    assert len(session.seen) == 1

@@ -1505,6 +1505,17 @@ def test_a_renamed_repo_is_never_created_again_under_its_old_name(tmp_path):
     assert api.created == []
 
 
+def test_a_repo_that_refuses_access_is_never_created(tmp_path):
+    class Refusing(FakeApi):
+        def repo_info(self, repo_id, *, repo_type, token):
+            raise _hf_error(GatedRepoError)
+
+    api = Refusing(tmp_path, exists=True)
+    with pytest.raises(GatedRepoError):
+        bs.ensure_repo(api, "o/r", private=False, token=None)
+    assert api.created == []
+
+
 def test_a_gated_repo_is_reported_as_serving_the_builds_it_admits(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger=bs.__name__)
     bs.ensure_repo(FakeApi(tmp_path, exists=True, gated="manual"), "o/r", private=False, token=None)

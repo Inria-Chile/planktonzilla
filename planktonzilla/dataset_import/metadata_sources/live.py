@@ -20,6 +20,7 @@ import shutil
 import tarfile
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def _write_atomically(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` so that the file is complete or absent."""
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".tmp")
-    partial.write_text(text, encoding="utf-8")
+    partial.write_bytes(text.encode("utf-8"))  # bytes: a .hdr's CRLF line ends are kept as served
     os.replace(partial, path)
 
 
@@ -171,6 +172,14 @@ class WHOIMetadata(MetadataExtractor):
 
     metadata_urls = (WHOI_EXPORT_URL, MVCO_TEMPERATURE_URL)
 
+    @property
+    def whoi_backup_dir(self) -> Path:
+        """The backup's copies: outside ``raw_dir`` and the metadata cache, which cleanup and redownload remove."""
+        return Path(self.data_dir) / "whoi_metadata"
+
+    def backup_metadata_urls(self) -> tuple[str, ...]:
+        return self.metadata_urls
+
     @staticmethod
     def whoi_bin_id(original_path: str) -> str:
         """``IFCB1_2006_280_010403`` of ``/class/IFCB1_2006_280_010403_00246.png``."""
@@ -180,9 +189,9 @@ class WHOIMetadata(MetadataExtractor):
         images = {path: self.whoi_bin_id(path) for path in context.image_paths()}
         wanted = set(images.values()) - {""}
 
-        export = self._whoi_file(context, WHOI_EXPORT_URL, WHOI_EXPORT_FILE)
+        export, pinned = self._whoi_file(context, WHOI_EXPORT_URL, WHOI_EXPORT_FILE)
         bins = {}
-        with discard_if_unreadable(export), open(export, newline="", encoding="utf-8") as handle:
+        with self._readable(export, pinned), open(export, newline="", encoding="utf-8") as handle:
             reader = csv.DictReader(handle)
             _require_columns(reader.fieldnames, ("pid", "sample_time", "latitude", "longitude", "depth"), "The IFCB export")
             for row in reader:
@@ -193,8 +202,8 @@ class WHOIMetadata(MetadataExtractor):
         if len(bins) < len(wanted):
             logger.warning(f"{len(wanted) - len(bins):,} of {len(wanted):,} WHOI bins are not in the IFCB export.")
 
-        daily = self._whoi_file(context, MVCO_TEMPERATURE_URL, MVCO_TEMPERATURE_FILE)
-        with discard_if_unreadable(daily):
+        daily, pinned = self._whoi_file(context, MVCO_TEMPERATURE_URL, MVCO_TEMPERATURE_FILE)
+        with self._readable(daily, pinned):
             water = read_mvco_temperature(daily)
         headers = self._whoi_headers(context, wanted)
         absent = sum(text is None for text in headers.values())
@@ -215,12 +224,28 @@ class WHOIMetadata(MetadataExtractor):
         entry = None if backup is None else backup.named(file_name)
         if entry is None:
             return None
-        # Outside raw_dir, which cleanup removes: a re-extraction finds it again.
-        return context.importer.fetch_from_backup(entry, directory=context.cache_dir / "backup")
+        return context.importer.fetch_from_backup(entry, directory=context.importer.whoi_backup_dir)
 
-    def _whoi_file(self, context: MetadataContext, url: str, file_name: str) -> Path:
-        """One table: from the backup where it is pinned, else from its publisher."""
-        return self._pinned_copy(context, file_name) or context.download(url, file_name)
+    def _whoi_file(self, context: MetadataContext, url: str, file_name: str) -> tuple[Path, bool]:
+        """One table and whether it is the backup's copy; from its publisher when that cannot serve it."""
+        copy = self._pinned_copy(context, file_name)
+        return (copy, True) if copy else (context.download(url, file_name), False)
+
+    @staticmethod
+    @contextmanager
+    def _readable(path: Path, pinned: bool):
+        """A download that cannot be read is discarded; a verified backup copy would only come back the same."""
+        if not pinned:
+            with discard_if_unreadable(path):
+                yield
+            return
+        try:
+            yield
+        except Exception as e:
+            raise MetadataError(
+                f"The backup's copy {path} cannot be used ({e}). It matches its pin, so fetching it again gives the same "
+                "file: set raw_files_from=origin to read the publisher's."
+            ) from e
 
     def _whoi_headers(self, context: MetadataContext, wanted: set[str]) -> dict[str, str | None]:
         """``{bin: .hdr text or None}``; the dashboard is asked only for bins the backup does not cover."""
@@ -264,7 +289,7 @@ class WHOIMetadata(MetadataExtractor):
         """The text of one bin's ``.hdr``; None when the dashboard says it has none (not cached)."""
         cached = context.cache_dir / "hdr" / f"{bin_id}.hdr"
         if cached.exists() and not context.refresh:
-            return cached.read_text(encoding="utf-8")
+            return cached.read_bytes().decode("utf-8")
         response = context.request("get", WHOI_HDR_URL.format(bin_id=bin_id), timeout=60, ok_statuses=(200, 404))
         if response.status_code == 404:
             return None

@@ -100,6 +100,7 @@ from tqdm import tqdm
 
 from planktonzilla.dataset_import import ecotaxa_client, source_backup, tara_pacific_layout
 from planktonzilla.dataset_import.dataset_importer import (
+    METADATA_PROBE_TIMEOUT,
     ProbeResult,
     cached_blobs,
     file_sha256,
@@ -732,9 +733,10 @@ def collect_metadata_files(importer, staging: Path, files: list) -> list[BackupF
     if not isinstance(importer, MetadataExtractor):
         return []
     archives = [backup_file.local_path for backup_file in files]
+    context = MetadataContext(importer, refresh=bool(getattr(importer, "force_download", False)))  # refresh=redownload
     return [
         BackupFile(name, path, origin, "sidecar")
-        for name, path, origin in importer.backup_metadata_files(MetadataContext(importer), archives, staging)
+        for name, path, origin in importer.backup_metadata_files(context, archives, staging)
     ]
 
 
@@ -1135,6 +1137,8 @@ def ensure_repo(api, repo_id: str, *, private: bool, token) -> None:
     """
     try:
         info = api.repo_info(repo_id, repo_type="dataset", token=token)
+    except GatedRepoError:  # a subclass of the next one, and a repo that exists: never a reason to create
+        raise
     except RepositoryNotFoundError:
         api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
         info = api.repo_info(repo_id, repo_type="dataset", token=token)
@@ -1462,6 +1466,10 @@ def _probe_source(entry, importer, cfg) -> list[ProbeResult]:
                 )
             else:
                 results.append(probe_local_file(location, kind=kind))
+        if isinstance(importer, MetadataExtractor):
+            for url in importer.backup_metadata_urls():
+                timeout = max(cfg.check_timeout, METADATA_PROBE_TIMEOUT)
+                results.append(probe_url(url, timeout=timeout, session=session, user_agent=importer.http_user_agent))
     return results
 
 
