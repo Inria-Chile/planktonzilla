@@ -250,6 +250,7 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
     and how much of the date, time, position and depth it records can be taken as is.
     """
 
+    column_placeholders: ClassVar[dict[str, frozenset]] = {}
     ecotaxa_project: ClassVar[int]
     sample_columns: ClassVar[tuple[str, ...]] = ()
     acquisition_columns: ClassVar[tuple[str, ...]] = ()
@@ -348,7 +349,10 @@ class _EcoTaxaProjectMetadata(_EcoTaxaBase):
                 record["ecotaxa_objtime"] = row["objtime"]
 
         for name in ("instrument", *self.sample_columns, *self.acquisition_columns):
-            record[self.renamed_columns.get(name, name)] = _value(row[name])
+            value = _value(row[name])
+            if value in self.column_placeholders.get(name, ()):
+                value = None
+            record[self.renamed_columns.get(name, name)] = value
         return record
 
 
@@ -381,6 +385,12 @@ class ZooScanEcoTaxaMetadata(_EcoTaxaProjectMetadata):
     renamed_columns: ClassVar[dict[str, str]] = {"software": "acquisition_software"}
     pixel_column = ("particle_pixel_size_mm", "pixel_size_um")
     pixel_scale = 1000
+    # This project also writes 999 and 9999 where nothing was noted. Per column, because
+    # elsewhere either number could be a measurement.
+    column_placeholders: ClassVar[dict[str, frozenset]] = dict.fromkeys(
+        ("ship", "bottomdepth", "tot_vol", "duration", "ship_speed", "nb_jar", "max_mesh", "zmax"),
+        frozenset({"999", "9999"}),
+    )
 
     def _time_of_day(self, objtime):
         # Nearly every sample of the project says 12:00:00: entered where no time was noted.
@@ -587,6 +597,11 @@ class ZooCAMPelgasMetadata(_EcoTaxaBase):
         source = "PELGAS ZooCAM deposit (SEANOE 94040), matched on image measurements"
         record = {key: _value(row["pelgas_objid" if column == "objid" else column]) for column, key in self.CONTEXT.items()}
         record["metadata_match"] = source
+        # The keys other sources share keep their type: an integer id, a number of micrometres.
+        record["ecotaxa_objid"] = int(record["ecotaxa_objid"]) if record["ecotaxa_objid"] is not None else None
+        record["pixel_size_um"] = _number(record["pixel_size_um"])
+        if record["sampling_gear"] is not None:
+            record["sampling_gear"] = record["sampling_gear"].replace("Âµ", "µ")  # double-encoded in the deposit
         latitude, longitude = _number(row["object_lat"]), _number(row["object_lon"])
         if latitude is not None and longitude is not None:
             record.update(Latitude=latitude, Longitude=longitude, position_source=f"{source}; recorded per sample")

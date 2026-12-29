@@ -886,7 +886,8 @@ def test_frepj_joins_a_base_that_predates_it_as_the_last_source(offline, two_sou
     rows = {r["original_path"].split("/")[-1]: r for r in after if r["dataset"] == "frepj"}
     assert {r[constants.CUSTOM_METADATA_COL] for r in after if r["dataset"] != "frepj"} == {constants.EMPTY_CUSTOM_METADATA}
     custom = json.loads(rows["40_101.png"][constants.CUSTOM_METADATA_COL])
-    assert (custom.pop("magnification"), custom.pop("site"), custom.pop("site_name")) == ("40", "akigawadam", "Akigawa Dam")
+    identity = (custom.pop("magnification"), custom.pop("site"), custom.pop("site_name"))
+    assert identity == ("40", "akigawadam", "Akigawa Dam")
     assert list(custom) == ["position_source"]
     assert rows["40_101.png"]["timestamp"] == "2018-03-15"
     assert rows["40_101.png"]["Latitude"] is not None

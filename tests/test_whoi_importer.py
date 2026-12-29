@@ -33,6 +33,7 @@ root = pyrootutils.setup_root(
 from pathlib import Path
 
 import pytest
+from omegaconf import ListConfig
 from PIL import Image
 
 import planktonzilla.dataset_import.dataset_importer as dataset_importer
@@ -216,3 +217,53 @@ def test_a_hollow_imagefolder_is_not_complete(tmp_path):
 
     _write_rgb_png(imp.imagefolder_dir / "Ciliate" / "img_0.png")
     assert imp.imagefolder_is_complete() is True
+
+
+def test_whoi_takes_the_single_path_of_one_manual_archive_as_one_release(tmp_path, monkeypatch):
+    """extract() answers one path with a str. Iterated, its characters were taken for releases,
+    the first of them "/", which was then walked and removed."""
+    imp = _whoi(tmp_path)
+    release = imp.raw_dir / "extracted" / "abc"
+    _write_rgb_png(release / "2014" / "Ciliate" / "img_0.png")
+    removed = []
+    # rmtree is replaced so that a regression records what it would remove and removes nothing.
+    monkeypatch.setattr(dataset_importer, "rmtree", lambda path, **kwargs: removed.append(Path(path)))
+    imp.imagefolder_dir.mkdir(parents=True)
+    imp.extracted_dirs = str(release)
+
+    imp._prepare_imagefolder()
+
+    assert [path.name for path in (imp.imagefolder_dir / "Ciliate").glob("*.png")] == ["img_0.png"]
+    assert removed == [release.resolve()]
+
+
+def test_whoi_never_removes_a_directory_outside_its_raw_dir(tmp_path, monkeypatch):
+    imp = _whoi(tmp_path)
+    elsewhere = tmp_path / "mine"
+    _write_rgb_png(elsewhere / "Ciliate" / "img_0.png")
+    removed = []
+    monkeypatch.setattr(dataset_importer, "rmtree", lambda path, **kwargs: removed.append(path))
+    imp.imagefolder_dir.mkdir(parents=True)
+    imp.extracted_dirs = [str(elsewhere)]
+
+    imp._prepare_imagefolder()
+
+    assert removed == []
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_manual_archives_reach_extract_as_a_str_or_a_plain_list(tmp_path, monkeypatch, as_list):
+    archives = [tmp_path / "a.zip", tmp_path / "b.zip"][: 2 if as_list else 1]
+    for archive in archives:
+        archive.touch()
+    imp = _whoi(tmp_path)
+    paths = [str(archive) for archive in archives]
+    imp.manual_download_local_file_names = ListConfig(paths) if as_list else paths[0]
+    handed = []
+    monkeypatch.setattr(dataset_importer.DownloadManager, "extract", lambda self, what: handed.append(what) or what)
+
+    # The class fixture of this file does not stub this one: it is what is under test.
+    imp._download_and_extract()
+
+    assert handed == [paths if as_list else paths[0]]
+    assert type(handed[0]) is (list if as_list else str)

@@ -2687,7 +2687,10 @@ class DatasetImporter(MetadataExtractor):
                 raise FileNotFoundError(self.manual_download_instructions())
 
             logger.info(f"Using manually downloaded file {self.manual_download_local_file_names}.")
-            downloaded_paths = self.manual_download_local_file_names
+            # A plain str or list of absolute paths: Hydra hands a ListConfig, which extract()
+            # would take for one path, and it resolves a relative one against raw_dir.
+            declared = [os.path.abspath(path) for path in self.manual_download_paths()]
+            downloaded_paths = declared[0] if isinstance(self.manual_download_local_file_names, (str, Path)) else declared
         else:
             if not self.download_uris:
                 raise ValueError(
@@ -3134,8 +3137,13 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
     """
 
     def _prepare_imagefolder(self):
+        releases = self.extracted_dirs
+        # One manual archive extracts to a single path, not a list. Iterating that str would
+        # take its characters for releases, the first of them "/".
+        if isinstance(releases, (str, Path)):
+            releases = [releases]
         for release_folder in tqdm(
-            self.extracted_dirs,
+            releases,
             desc="ImageFolder move progress",
             leave=False,
             position=0,
@@ -3155,7 +3163,10 @@ class WHOIPlanktonDatasetImporter(WHOIMetadata, DatasetImporter):
                         copy2(folder / img_file, self.imagefolder_dir / folder.name)
                     except OSError:
                         logger.debug(f"File {folder / img_file} already in {self.imagefolder_dir / folder.name}.")
-            rmtree(self.raw_dir / release_folder, ignore_errors=True)
+            # Only what was extracted under raw_dir is ours to delete.
+            consumed = (self.raw_dir / release_folder).resolve()
+            if self.raw_dir.resolve() in consumed.parents:
+                rmtree(consumed, ignore_errors=True)
 
 
 class JEDISystemsOceansCPICSDatasetImporter(JEDIOceansMetadata, DatasetImporter):

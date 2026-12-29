@@ -220,6 +220,8 @@ def test_jedi_times_are_utc_and_the_sensor_is_joined(tmp_path):
     assert "Temperature" not in records["LClass_b/20141001_230000.000.0"]
     spike = records["LClass_b/20141002_130000.000.0"]
     assert spike["Temperature"] == 20.068
+    # The archive names one class folder with a trailing underscore the CSV does not have.
+    assert extractor.metadata_key("/LClass_a_/20141001_131452.622.0.png") in records
     assert "salinity" not in spike and "conductivity" not in spike
 
 

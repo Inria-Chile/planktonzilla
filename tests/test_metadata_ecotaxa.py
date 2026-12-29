@@ -143,7 +143,16 @@ def test_zooscan_maps_old_ids_and_keeps_them_as_objid(tmp_path, monkeypatch):
     fake = FakeEcoTaxa(
         objects={
             1040: [
-                obj(104000000001, objtime="12:00:00", ship="sagitta", duration="99999", acquisid=1, instrument="zooscan"),
+                obj(
+                    104000000001,
+                    objtime="12:00:00",
+                    ship="sagitta",
+                    duration="99999",
+                    ship_speed="9999",
+                    nb_jar="999",
+                    acquisid=1,
+                    instrument="zooscan",
+                ),
                 obj(104000000002, latitude=None, longitude=None, acquisid=2),
             ]
         },
@@ -158,7 +167,7 @@ def test_zooscan_maps_old_ids_and_keeps_them_as_objid(tmp_path, monkeypatch):
     assert first["ObjID"] == "87" and first["ecotaxa_objid"] == 104000000001
     assert first["Timestamp"] == "2019-05-02" and first["ecotaxa_objtime"] == "12:00:00"
     assert (first["Latitude"], first["Depth_min"], first["Depth_max"]) == (43.5, 0.0, 75.0)
-    assert first["ship"] == "sagitta" and "duration" not in first
+    assert first["ship"] == "sagitta" and not {"duration", "ship_speed", "nb_jar"} & set(first)
     assert first["pixel_size_um"] == 10.6
     assert "position_source" in first
     assert second["Timestamp"] == "2019-05-02T10:15:30+00:00"
@@ -269,6 +278,7 @@ def test_zoocam_joins_on_measurements(tmp_path, monkeypatch, written, timestamp)
         "object_depth_min": "0",
         "object_depth_max": "NaN",
         "sample_ship": "Thalassa",
+        "sample_device": "WP2_200Âµm",
         "process_resolution_camera_micron_par_pixel": "10.3",
         **dict(zip((f"object_{name}" for name in ZOOCAM_MEASURES), map(str, measured))),
     }
@@ -279,12 +289,13 @@ def test_zoocam_joins_on_measurements(tmp_path, monkeypatch, written, timestamp)
     (cache / "pelgas_zoocam_101092.tsv").write_text("\t".join(theirs) + "\n" + "\t".join(theirs.values()) + "\n")
 
     found, missing = records(source, ["/a/11.png", "/a/12.png"])
-    assert found["ObjID"] == "11" and found["ecotaxa_objid"] == "415347546"
+    assert found["ObjID"] == "11" and found["ecotaxa_objid"] == 415347546
     assert found["Timestamp"] == timestamp
     assert ("no time of day" in found["timestamp_source"]) is (written != "2201")
     assert (found["Latitude"], found["Longitude"], found["Depth_min"]) == (43.6686, -2.3383, 0.0)
     assert "Depth_max" not in found
-    assert found["ship"] == "Thalassa" and found["pixel_size_um"] == "10.3"
+    assert found["ship"] == "Thalassa" and found["pixel_size_um"] == 10.3
+    assert found["sampling_gear"] == "WP2_200µm"
     assert missing == {"ObjID": "12"}
 
 

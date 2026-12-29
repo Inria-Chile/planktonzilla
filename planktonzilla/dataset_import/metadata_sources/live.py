@@ -290,7 +290,8 @@ class JEDIOceansMetadata(MetadataExtractor):
     def metadata_key(self, original_path: str) -> str:
         """``<class>/<file stem>``: the archive's names are unique per class folder."""
         class_dir, name = original_path.split("/")[-2:]
-        return f"{class_dir}/{name.rsplit('.', 1)[0]}"
+        # The archive has LClass_Cy.Trichodesmium_ where the published CSV has no trailing underscore.
+        return f"{class_dir.rstrip('_')}/{name.rsplit('.', 1)[0]}"
 
     def extract_metadata(self, context: MetadataContext):
         listing = context.download(JEDI_CSV_URL)
@@ -669,5 +670,5 @@ class TaraPacificMetadata(MetadataExtractor):
                 try:
                     record["Timestamp"] = datetime.fromisoformat(f"{date}T{time}").isoformat()
                 except ValueError:
-                    pass
+                    pass  # not a time of day: the date alone, set above, is kept
         return record
