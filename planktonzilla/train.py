@@ -365,6 +365,24 @@ def should_evaluate_test_split(cfg, training_args) -> bool:
     return bool(training_args.do_eval) and bool(cfg.get("eval_test", False))
 
 
+def check_upload(cfg) -> None:
+    """Refuse to start a run that is to upload a CLIP classifier, which nobody could open on the Hub.
+
+    The README has users load a model with `AutoModelForImageClassification.from_pretrained`, which builds it from its
+    config.json. A `ClipClassifier` is not a model of transformers, and has no config to save. `Trainer` fails on that
+    when it writes the model card, so the run would stop at the upload, after the whole training.
+
+    Raises:
+        ValueError: if `model_push_to_hub` is true for a model of `model.type: clip`.
+    """
+    if cfg.get("model_push_to_hub") and cfg.model.get("type") == "clip":
+        raise ValueError(
+            "model_push_to_hub=true cannot be used with a CLIP classifier (model.type: clip): it has no config.json, so "
+            "nobody could open the uploaded model with `from_pretrained`. Use model_push_to_hub=false, which keeps the "
+            "checkpoints in the output directory, or train another model: those of model.type: hf can be uploaded."
+        )
+
+
 def check_images_per_step(cfg, training_args) -> int | None:
     """Refuse a launch whose optimizer step would not see the number of images the configuration fixes.
 
@@ -756,6 +774,9 @@ def train(cfg: DictConfig) -> tuple[dict, dict]:
     # First, so that a path that holds no checkpoint to resume is refused before anything is prepared. Its weights are
     # compared with those of the model further down, once there is one.
     resume_checkpoint = check_resume_checkpoint(cfg)
+
+    # Before anything is prepared as well: the upload comes last, and would fail after the whole training.
+    check_upload(cfg)
 
     # set seed for random number generators in pytorch, numpy and python.random
 
